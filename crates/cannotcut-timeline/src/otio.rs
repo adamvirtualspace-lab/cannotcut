@@ -18,7 +18,7 @@ use crate::Error;
 use crate::model::{
     Clip, Extras, FrameRange, Item, Media, Rate, SPEEDS, Timeline, Track, TrackKind, new_id,
 };
-use crate::transform::{Transform, keyframes_from_value, keyframes_value};
+use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
 use crate::transition::{Transition, TransitionKind};
 
@@ -215,7 +215,7 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
         own.insert("transform".to_string(), clip.transform.value());
     }
     if !clip.keyframes.is_empty() {
-        own.insert("keyframes".to_string(), keyframes_value(&clip.keyframes));
+        own.insert("keys".to_string(), clip.keyframes.value());
     }
     if !own.is_empty() {
         clip_metadata.insert(OWN_METADATA.to_string(), Value::Object(own));
@@ -278,7 +278,7 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
         own["transform"] = clip.transform.value();
     }
     if !clip.keyframes.is_empty() {
-        own["keyframes"] = keyframes_value(&clip.keyframes);
+        own["keys"] = clip.keyframes.value();
     }
     if inner.name != clip.name {
         own["name"] = json!(inner.name);
@@ -436,15 +436,9 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         .and_then(|own| own.get("volume")?.as_f64())
         .filter(|volume| volume.is_finite() && *volume >= 0.0)
         .map_or(1.0, |volume| volume as f32);
-    let transform = own
+    let (transform, keyframes) = own
         .as_ref()
-        .and_then(|own| own.get("transform"))
-        .map_or(Transform::IDENTITY, Transform::from_value);
-    let keyframes = own
-        .as_ref()
-        .and_then(|own| own.get("keyframes"))
-        .map(keyframes_from_value)
-        .unwrap_or_default();
+        .map_or((Transform::IDENTITY, Keyframes::default()), placement);
     Ok(Clip {
         id: new_id(next_id),
         name,
@@ -460,6 +454,19 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         grade,
         extras,
     })
+}
+
+/// A clip's transform and keyframes, from its own metadata. Keyframes as files kept them
+/// before each number of a transform had its own are made over into the new kind.
+fn placement(own: &Value) -> (Transform, Keyframes) {
+    let transform = own
+        .get("transform")
+        .map_or(Transform::IDENTITY, Transform::from_value);
+    match (own.get("keys"), own.get("keyframes")) {
+        (Some(keys), _) => (transform, Keyframes::from_value(keys)),
+        (None, Some(whole)) => Keyframes::from_whole(whole, transform),
+        (None, None) => (transform, Keyframes::default()),
+    }
 }
 
 /// A stack of tracks on a track: a clip playing the project it makes up, kept inside this one.
@@ -515,13 +522,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         .and_then(Value::as_f64)
         .filter(|volume| volume.is_finite() && *volume >= 0.0)
         .map_or(1.0, |volume| volume as f32);
-    let transform = own
-        .get("transform")
-        .map_or(Transform::IDENTITY, Transform::from_value);
-    let keyframes = own
-        .get("keyframes")
-        .map(keyframes_from_value)
-        .unwrap_or_default();
+    let (transform, keyframes) = placement(&own);
     Ok(Clip {
         id: new_id(next_id),
         name,

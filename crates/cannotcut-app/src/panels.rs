@@ -14,7 +14,7 @@ use crate::dock::Part;
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
 use cannotcut_timeline::{Clip, Item, Title, TitleFont};
-use iced::widget::{Row, column, pane_grid, row, scrollable, stack, text_editor};
+use iced::widget::{Row, canvas, column, pane_grid, row, scrollable, stack, text_editor};
 use iced::{Padding, Point, Rectangle, Vector, mouse};
 
 /// The bar along the top of the window.
@@ -727,7 +727,9 @@ impl App {
         let timeline = self.history.timeline();
         // On the GPU, every layer, placed in the frame; drawn otherwise, the top one alone.
         let top = self.top_shown().map(|shown| &shown.picture);
-        let picture: Element<'_, Message> = match (self.composite(), top) {
+        let composite = self.composite();
+        let on_gpu = composite.is_some();
+        let picture: Element<'_, Message> = match (composite, top) {
             (Some(composite), _) => shader(composite).width(Fill).height(Fill).into(),
             (None, Some(Displayed::Image(allocation))) => image(allocation.handle().clone())
                 .content_fit(ContentFit::Contain)
@@ -741,6 +743,11 @@ impl App {
             .width(Fill)
             .height(Fill)
             .style(|_| container::background(Color::BLACK));
+        // The selected clip's handles, over its picture where the GPU viewer places it.
+        let picture: Element<'_, Message> = match self.gizmo().filter(|_| on_gpu) {
+            Some(gizmo) => stack![picture, canvas(gizmo).width(Fill).height(Fill)].into(),
+            None => picture.into(),
+        };
         let mut picture: Element<'_, Message> =
             sensor(picture).on_resize(Message::ViewerResized).into();
         if self.viewer.is_none() {
@@ -1481,7 +1488,9 @@ impl App {
         .into()
     }
 
-    /// Sliders placing the clip's picture in the frame, over the tracks below it.
+    /// Sliders placing the clip's picture in the frame, over the tracks below it: each with a
+    /// diamond to key it at the playhead, and the way to its keyframes either side while it
+    /// has some.
     fn transform_controls(&self, clip: &Clip) -> Element<'_, Message> {
         let offset = self
             .clip_at_playhead()
@@ -1490,104 +1499,99 @@ impl App {
             .transform_drag
             .as_ref()
             .map_or_else(|| clip.transform_at(offset), |(transform, _)| *transform);
+        let here = clip.source_at(offset);
+        let linked = self.scale_linked;
         let percent = |share: f32| format!("{:.0}%", share * 100.0);
-        let rows = [
-            transform_row("Position X", -1.0..=1.0, 0.005, now.x, percent(now.x), move |x| {
-                Transform { x, ..now }
-            }),
-            transform_row("Position Y", -1.0..=1.0, 0.005, now.y, percent(now.y), move |y| {
-                Transform { y, ..now }
-            }),
-            transform_row(
-                "Scale",
-                Transform::LEAST_SCALE..=MOST_SCALE,
-                0.01,
-                now.scale,
-                percent(now.scale),
-                move |scale| Transform { scale, ..now },
-            ),
-            transform_row(
-                "Rotation",
-                -180.0..=180.0,
-                1.0,
-                now.rotation,
-                format!("{:.0}°", now.rotation),
-                move |rotation| Transform { rotation, ..now },
-            ),
-            transform_row(
-                "Skew X",
-                -Transform::MOST_SKEW..=Transform::MOST_SKEW,
-                1.0,
-                now.skew_x,
-                format!("{:.0}°", now.skew_x),
-                move |skew_x| Transform { skew_x, ..now },
-            ),
-            transform_row(
-                "Skew Y",
-                -Transform::MOST_SKEW..=Transform::MOST_SKEW,
-                1.0,
-                now.skew_y,
-                format!("{:.0}°", now.skew_y),
-                move |skew_y| Transform { skew_y, ..now },
-            ),
-            transform_row(
-                "Opacity",
-                0.0..=1.0,
-                0.01,
-                now.opacity,
-                percent(now.opacity),
-                move |opacity| Transform { opacity, ..now },
-            ),
+        let degrees = |value: f32| format!("{value:.0}°");
+        let line = |property: Property, label: &'static str, range, step, shown: String| {
+            let keying = Keying {
+                keyed: clip.keyframes.is_keyed(property),
+                here: clip.keyframes.key_at(property, here).is_some(),
+                before: self.next_key(Some(property), false).is_some(),
+                after: self.next_key(Some(property), true).is_some(),
+            };
+            transform_row(property, label, range, step, now, shown, keying, linked)
+        };
+        let skew = -Transform::MOST_SKEW..=Transform::MOST_SKEW;
+        let scale = Transform::LEAST_SCALE..=gizmo::MOST_SCALE;
+        let link = button(
+            row![
+                icon(
+                    if linked { Icon::Linked } else { Icon::Unlinked },
+                    KEY_ICON_SIZE,
+                    if linked { theme::accent() } else { theme::TEXT_DIM },
+                ),
+                ui_text(if linked {
+                    "Width and height together"
+                } else {
+                    "Width and height apart"
+                })
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM),
+            ]
+            .spacing(6)
+            .align_y(Center),
+        )
+        .padding([2, 3])
+        .style(theme::quiet)
+        .on_press(Message::ScaleLinkToggled);
+        let rows: Vec<Element<'_, Message>> = vec![
+            line(Property::X, "Position X", -1.0..=1.0, 0.005, percent(now.x)),
+            line(Property::Y, "Position Y", -1.0..=1.0, 0.005, percent(now.y)),
+            line(Property::ScaleX, "Scale X", scale.clone(), 0.01, percent(now.scale_x)),
+            line(Property::ScaleY, "Scale Y", scale, 0.01, percent(now.scale_y)),
+            link.into(),
+            line(Property::Rotation, "Rotation", -180.0..=180.0, 1.0, degrees(now.rotation)),
+            line(Property::SkewX, "Skew X", skew.clone(), 1.0, degrees(now.skew_x)),
+            line(Property::SkewY, "Skew Y", skew, 1.0, degrees(now.skew_y)),
+            line(Property::Opacity, "Opacity", 0.0..=1.0, 0.01, percent(now.opacity)),
         ];
         let untouched = clip.keyframes.is_empty() && clip.transform.is_identity();
         let reset = button(theme::display("Reset"))
             .style(theme::normal)
             .on_press_maybe((!untouched).then_some(Message::TransformReset));
-        // Keyframes: one here or not, and the way to those either side.
-        let here = clip.source_at(offset);
-        let on_one = clip.keyframes.iter().any(|keyframe| keyframe.at == here);
-        let toggle = button(theme::display(if on_one {
-            "Remove keyframe"
-        } else {
-            "Add keyframe"
-        }))
-        .style(if on_one { theme::on } else { theme::normal })
-        .on_press(Message::KeyframeToggled);
+        // The way to the keyframes either side, of whichever property.
         let step = |which: Icon, forward: bool, words: &'static str| {
             hint(
-                icon_button(which, theme::TEXT)
-                    .style(theme::quiet)
+                key_button(which, ink(self.next_key(None, forward).is_some()))
                     .on_press_maybe(
-                        self.next_keyframe(forward)
-                            .map(|_| Message::KeyframeStepped(forward)),
+                        self.next_key(None, forward)
+                            .map(|_| Message::KeyStepped(None, forward)),
                     ),
                 words,
             )
         };
-        let about = match clip.keyframes.len() {
-            0 => "No keyframes: the picture stays put. Add one to move it over time.".to_string(),
-            1 => "1 keyframe. Add another elsewhere to move between them.".to_string(),
-            count => format!("{count} keyframes: the sliders set the one at the playhead."),
+        let keyed = Property::ALL
+            .iter()
+            .filter(|property| clip.keyframes.is_keyed(**property))
+            .count();
+        let about = match keyed {
+            0 => "Click a diamond to key that value here; key it again elsewhere to move it \
+                  over time. Or drag the picture's handles in the viewer."
+                .to_string(),
+            1 => "1 value keyed: changing it here keys it at the playhead.".to_string(),
+            count => format!("{count} values keyed: changing them here keys them at the playhead."),
         };
-        let keyframes = column![
-            row![
-                step(Icon::Previous, false, "Previous keyframe"),
-                toggle,
-                step(Icon::Next, true, "Next keyframe"),
-            ]
-            .spacing(4)
-            .align_y(Center),
+        let heading = row![
+            section("Transform".to_string()),
+            space().width(Fill),
+            step(Icon::Previous, false, "Previous keyframe"),
+            step(Icon::Next, true, "Next keyframe"),
+            reset,
+        ]
+        .spacing(4)
+        .align_y(Center);
+        column![
+            heading,
             ui_text(about)
                 .size(theme::text_size(DETAIL_TEXT_SIZE))
                 .font(theme::small_font())
                 .color(theme::TEXT_DIM),
         ]
-        .spacing(6);
-        column![section("Transform".to_string()), keyframes]
-            .extend(rows)
-            .push(reset)
-            .spacing(8)
-            .into()
+        .extend(rows)
+        .spacing(8)
+        .into()
     }
 
     /// The selected clip's sound: its volume, and its track's.
@@ -1839,36 +1843,104 @@ const SPEED_PRESETS: [f64; 7] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
 const SWATCH: f32 = 22.0;
 /// The longest a transition's slider goes, in seconds.
 const MOST_TRANSITION_SECONDS: f32 = 5.0;
-/// The most a picture is scaled up to: four times as big as fitted.
-const MOST_SCALE: f32 = 4.0;
 /// Wide enough for "-100%" and "-180°", so the slider beside it stays put.
-const TRANSFORM_VALUE_WIDTH: f32 = 48.0;
+const TRANSFORM_VALUE_WIDTH: f32 = 44.0;
+/// The labels of a transform's numbers, after their diamonds.
+const TRANSFORM_LABEL_WIDTH: f32 = 62.0;
+/// The keyframe diamonds and arrows beside a transform's numbers.
+const KEY_ICON_SIZE: f32 = 14.0;
+const KEY_PADDING: f32 = 3.0;
+const KEY_BUTTON_WIDTH: f32 = KEY_ICON_SIZE + 2.0 * KEY_PADDING;
 
-/// A labelled slider for one of a transform's numbers: `make` turns a value into the whole
-/// transform.
+/// How one of a clip's transform's numbers stands with its keyframes, at the playhead.
+#[derive(Clone, Copy)]
+struct Keying {
+    /// It has keyframes.
+    keyed: bool,
+    /// It has one at the playhead.
+    here: bool,
+    /// It has one before the playhead, and after it, in the clip.
+    before: bool,
+    after: bool,
+}
+
+/// A small button with nothing on it but an icon in `ink`, for keyframes.
+fn key_button<'a>(which: Icon, ink: Color) -> crate::motion::Button<'a, Message> {
+    button(icon(which, KEY_ICON_SIZE, ink))
+        .padding(KEY_PADDING)
+        .style(theme::quiet)
+}
+
+/// A labelled slider for one of a transform's numbers, `now` as it is at the playhead: its
+/// keyframe diamond, filled where it has one at the playhead; the slider; its value; and while
+/// it has keyframes, the way to those either side. With `linked`, Scale X and Scale Y move
+/// together, keeping the picture's shape.
+#[allow(clippy::too_many_arguments)]
 fn transform_row<'a>(
+    property: Property,
     label: &'a str,
     range: std::ops::RangeInclusive<f32>,
     step: f32,
-    value: f32,
+    now: Transform,
     shown: String,
-    make: impl Fn(f32) -> Transform + 'a,
+    keying: Keying,
+    linked: bool,
 ) -> Element<'a, Message> {
+    let value = property.of(&now);
     let slider = iced::widget::slider(range, value, move |value| {
-        Message::TransformChanged(make(value))
+        let mut made = now;
+        property.set(&mut made, value);
+        let other = match property {
+            Property::ScaleX => Some(Property::ScaleY),
+            Property::ScaleY => Some(Property::ScaleX),
+            _ => None,
+        };
+        if let Some(other) = other.filter(|_| linked) {
+            let ratio = value / property.of(&now).max(Transform::LEAST_SCALE);
+            let kept = (other.of(&now) * ratio).clamp(Transform::LEAST_SCALE, gizmo::MOST_SCALE);
+            other.set(&mut made, kept);
+        }
+        Message::TransformChanged(made)
     })
     .step(step)
     .on_release(Message::TransformReleased);
+    let (diamond, ink, words) = match (keying.here, keying.keyed) {
+        (true, _) => (Icon::Keyed, theme::accent(), "Remove the keyframe here"),
+        (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
+        (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
+    };
+    let diamond = hint(
+        key_button(diamond, ink).on_press(Message::KeyToggled(property)),
+        words,
+    );
+    let steps: Element<'a, Message> = if keying.keyed {
+        let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
+            hint(
+                key_button(which, crate::icons::ink(can))
+                    .on_press_maybe(can.then_some(Message::KeyStepped(Some(property), forward))),
+                words,
+            )
+        };
+        row![
+            step(Icon::Previous, false, keying.before, "Its previous keyframe"),
+            step(Icon::Next, true, keying.after, "Its next keyframe"),
+        ]
+        .into()
+    } else {
+        space().width(2.0 * KEY_BUTTON_WIDTH).into()
+    };
     row![
+        diamond,
         ui_text(label)
             .size(theme::text_size(DETAIL_TEXT_SIZE))
             .font(theme::small_font())
-            .color(theme::TEXT_DIM)
-            .width(DETAIL_LABEL_WIDTH),
+            .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
+            .width(TRANSFORM_LABEL_WIDTH),
         slider,
         ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        steps,
     ]
-    .spacing(8)
+    .spacing(4)
     .align_y(Center)
     .into()
 }

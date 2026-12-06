@@ -29,8 +29,8 @@
 - Undo and redo (up to 500 steps)
 
 **Make it look good**
-- Layer videos and move, resize, rotate or fade each one
-- Animate those changes with keyframes
+- Layer videos and move, resize, stretch, rotate, slant or fade each one, by dragging handles on the picture or in *Details*
+- Animate any of those with keyframes, each on its own
 - Add text titles and transitions (fade or wipe)
 - Speed clips up or slow them down (0.1× to 10×)
 - Change colour (brightness, contrast, saturation, warmth, tint) and add blur, sharpen or a vignette

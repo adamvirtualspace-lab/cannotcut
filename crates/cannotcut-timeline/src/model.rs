@@ -6,7 +6,7 @@ use serde_json::{Map, Value};
 use crate::Grade;
 use crate::nest::Nested;
 use crate::title::Title;
-use crate::transform::{Keyframe, Transform, transform_at};
+use crate::transform::{Keyframes, Transform, transform_at};
 use crate::transition::{Reveal, Transition, progress};
 
 /// No timeline is longer than this many frames; keeps frame arithmetic far from overflowing.
@@ -255,11 +255,12 @@ pub struct Clip {
     pub enabled: bool,
     /// How loud its sound plays: 1 as recorded, 0 silent, 2 twice as strong.
     pub volume: f32,
-    /// Where its picture sits in the frame, over the tracks below, while it has no keyframes.
+    /// Where its picture sits in the frame, over the tracks below; each number that has
+    /// keyframes goes by those instead.
     pub transform: Transform,
-    /// Where its picture sits at chosen frames of its media, in order; in between it goes from
-    /// one to the next.
-    pub keyframes: Vec<Keyframe>,
+    /// Values its transform's numbers reach at chosen frames of its media; in between each goes
+    /// from one to the next.
+    pub keyframes: Keyframes,
     /// How it comes in over the clip before it on its track, instead of cutting to it.
     pub transition_in: Option<Transition>,
     /// How fast its media plays: 1 as recorded, 2 twice as fast, 0.5 half as fast. Its sound

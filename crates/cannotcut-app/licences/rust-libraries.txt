@@ -1,6 +1,6 @@
 Rust libraries built into cannotcut
 
-224 libraries, each under the licence named beside it (where a choice
+230 libraries, each under the licence named beside it (where a choice
 is offered, any one of them). Their full texts follow the list.
 
 ab_glyph 0.2.32: Apache-2.0
@@ -119,6 +119,9 @@ flate2 1.1.10: MIT OR Apache-2.0
 float-cmp 0.9.0: MIT
     https://github.com/mikedilger/float-cmp
     Copyright (c) 2014-2020 Optimal Computing (NZ) Ltd
+float_next_after 1.0.0: MIT
+    https://gitlab.com/bronsonbdevost/next_afterf
+    Copyright (c) 2020 Scripta Qumranica Electronica
 foldhash 0.1.5: Zlib
     https://github.com/orlp/foldhash
     Copyright (c) 2024 Orson Peters
@@ -297,6 +300,16 @@ log 0.4.34: MIT OR Apache-2.0
 lru 0.16.4: MIT
     https://github.com/jeromefroe/lru-rs.git
     Copyright (c) 2016 Jerome Froelich
+lyon 1.0.19: MIT OR Apache-2.0
+    https://github.com/nical/lyon
+lyon_algorithms 1.0.22: MIT OR Apache-2.0
+    https://github.com/nical/lyon
+lyon_geom 1.0.20: MIT OR Apache-2.0
+    https://github.com/nical/lyon
+lyon_path 1.0.19: MIT OR Apache-2.0
+    https://github.com/nical/lyon
+lyon_tessellation 1.0.23: MIT OR Apache-2.0
+    https://github.com/nical/lyon
 memchr 2.8.3: Unlicense OR MIT
     https://github.com/BurntSushi/memchr
     Copyright (c) 2015 Andrew Gallant

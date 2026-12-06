@@ -9,6 +9,7 @@ mod appearance;
 mod dock;
 mod fit;
 mod frame_meter;
+mod gizmo;
 mod motion;
 mod icons;
 mod panels;
@@ -32,7 +33,7 @@ use cannotcut_media::{
 };
 use cannotcut_timeline::{
     ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
-    Framing, Keyframe, Projects, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
+    Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
     Transform, Transition, TransitionKind,
 };
 use iced::futures::channel::mpsc;
@@ -401,9 +402,14 @@ enum Message {
     VolumeChanged(f32),
     /// The volume slider was let go: the volume it shows is set.
     VolumeReleased,
-    /// The selected clip's picture placed anew, while a slider is dragged.
+    /// The selected clip's picture placed anew, while a slider or a handle on the picture is
+    /// dragged.
     TransformChanged(Transform),
     TransformReleased,
+    /// A drag of a handle on the picture given up: it stays where it was.
+    TransformCancelled,
+    /// Scale X and Scale Y to keep together, or not.
+    ScaleLinkToggled,
     /// The selected clip's picture put back as it comes: fitted, centred, covering.
     TransformReset,
     /// The selected clip to come in this way over the one before it.
@@ -434,10 +440,11 @@ enum Message {
     TitleSizeChanged(f32),
     TitleSizeReleased,
     TitleColorChosen([u8; 4]),
-    /// A keyframe at the playhead on the selected clip, added or taken away.
-    KeyframeToggled,
-    /// The playhead to the selected clip's next keyframe, or with false its previous one.
-    KeyframeStepped(bool),
+    /// A keyframe of the selected clip's property at the playhead, added or taken away.
+    KeyToggled(Property),
+    /// The playhead to the selected clip's next keyframe, or with false its previous one: of
+    /// one property, or of any.
+    KeyStepped(Option<Property>, bool),
     /// A media file's waveform has been read, or could not be.
     WaveformRead(String, Option<Arc<Waveform>>),
     /// A project chosen to go on the timeline as a clip has been loaded, or could not be.
@@ -911,6 +918,8 @@ struct App {
     /// The transform being dragged on the selected clip, and the edit it makes, shown before it
     /// is made.
     transform_drag: Option<(Transform, Edit)>,
+    /// Scale X and Scale Y go together in Details, keeping the picture's shape.
+    scale_linked: bool,
     exporting: Option<Exporting>,
     /// The export choices are on show.
     export_dialog: bool,
@@ -1154,6 +1163,7 @@ impl App {
             volume_drag: None,
             grade_drag: None,
             transform_drag: None,
+            scale_linked: true,
             transition_drag: None,
             title_drag: None,
             speed_drag: None,
@@ -2834,6 +2844,12 @@ impl App {
                     return task;
                 }
             }
+            Message::TransformCancelled => {
+                self.preview = None;
+                self.transform_drag = None;
+                self.place_again();
+            }
+            Message::ScaleLinkToggled => self.scale_linked = !self.scale_linked,
             Message::TransitionChosen(kind) => {
                 let Some((clip, ..)) = self.clip_at_playhead() else {
                     self.notice = Some(
@@ -3015,7 +3031,7 @@ impl App {
                         edits: vec![
                             Edit::SetKeyframes {
                                 clip,
-                                keyframes: Vec::new(),
+                                keyframes: Keyframes::default(),
                             },
                             Edit::SetTransform {
                                 clip,
@@ -3028,15 +3044,22 @@ impl App {
                     return task;
                 }
             }
-            Message::KeyframeToggled => {
-                if let Some(edit) = self.keyframe_toggle() {
+            Message::KeyToggled(property) => {
+                // Scale keyed together while its width and height are.
+                let scale = [Property::ScaleX, Property::ScaleY];
+                let properties = if self.scale_linked && scale.contains(&property) {
+                    &scale[..]
+                } else {
+                    &[property][..]
+                };
+                if let Some(edit) = self.key_toggle(property, properties) {
                     let task = self.edit(&edit);
                     self.place_again();
                     return task;
                 }
             }
-            Message::KeyframeStepped(forward) => {
-                if let Some(frame) = self.next_keyframe(forward) {
+            Message::KeyStepped(property, forward) => {
+                if let Some(frame) = self.next_key(property, forward) {
                     return self.move_playhead(frame);
                 }
             }
@@ -3429,82 +3452,91 @@ impl App {
         Some((clip, start, offset))
     }
 
-    /// The edit that gives the selected clip `transform` at the playhead: its only transform
-    /// while it has no keyframes, else a keyframe there, put in or changed.
+    /// The edit that gives the selected clip `transform` at the playhead. Each number that
+    /// changes goes in a keyframe there if it has keyframes, else in the clip's own transform.
     fn transform_edit(&self, transform: Transform) -> Option<Edit> {
         let (clip, _, offset) = self.clip_at_playhead()?;
-        if clip.keyframes.is_empty() {
-            return Some(Edit::SetTransform {
-                clip: clip.id,
-                transform,
-            });
-        }
+        let now = clip.transform_at(offset);
         let at = clip.source_at(offset);
-        let mut keyframes = clip.keyframes.clone();
-        match keyframes.binary_search_by_key(&at, |keyframe| keyframe.at) {
-            Ok(index) => keyframes[index].transform = transform,
-            Err(index) => keyframes.insert(index, Keyframe { at, transform }),
+        let (mut own, mut keyframes) = (clip.transform, clip.keyframes.clone());
+        for property in Property::ALL {
+            let value = property.of(&transform);
+            if value == property.of(&now) {
+                continue;
+            }
+            if keyframes.is_keyed(property) {
+                keyframes.put(property, at, value);
+            } else {
+                property.set(&mut own, value);
+            }
         }
-        Some(Edit::SetKeyframes {
-            clip: clip.id,
-            keyframes,
-        })
+        Some(placement_edit(clip.id, "Transform", own, keyframes))
     }
 
-    /// The edit that puts a keyframe at the playhead on the selected clip, holding where its
-    /// picture is now, or takes away the one there.
-    fn keyframe_toggle(&self) -> Option<Edit> {
+    /// The edit that puts keyframes of `properties` at the playhead on the selected clip,
+    /// holding their values there, or takes away those there: which, `first` decides. A
+    /// property whose last keyframe goes keeps the value it had there.
+    fn key_toggle(&self, first: Property, properties: &[Property]) -> Option<Edit> {
         let (clip, _, offset) = self.clip_at_playhead()?;
         let at = clip.source_at(offset);
-        let mut keyframes = clip.keyframes.clone();
-        match keyframes.binary_search_by_key(&at, |keyframe| keyframe.at) {
-            Ok(index) => {
-                let taken = keyframes.remove(index);
-                // The last one gone, the clip keeps where it was.
-                if keyframes.is_empty() {
-                    return Some(Edit::Many {
-                        label: "Keyframes",
-                        edits: vec![
-                            Edit::SetKeyframes {
-                                clip: clip.id,
-                                keyframes,
-                            },
-                            Edit::SetTransform {
-                                clip: clip.id,
-                                transform: taken.transform,
-                            },
-                        ],
-                    });
-                }
+        let now = clip.transform_at(offset);
+        let (mut own, mut keyframes) = (clip.transform, clip.keyframes.clone());
+        let taking = keyframes.key_at(first, at).is_some();
+        for &property in properties {
+            if !taking {
+                keyframes.put(property, at, property.of(&now));
+            } else if let Some(value) = keyframes.take(property, at)
+                && !keyframes.is_keyed(property)
+            {
+                property.set(&mut own, value);
             }
-            Err(index) => keyframes.insert(
-                index,
-                Keyframe {
-                    at,
-                    transform: clip.transform_at(offset),
-                },
-            ),
         }
-        Some(Edit::SetKeyframes {
-            clip: clip.id,
-            keyframes,
-        })
+        Some(placement_edit(clip.id, "Keyframes", own, keyframes))
     }
 
     /// The timeline frame of the selected clip's next keyframe after the playhead, or with
-    /// `forward` false the one before it.
-    fn next_keyframe(&self, forward: bool) -> Option<i64> {
+    /// `forward` false the one before it: of `property`, or of any with None.
+    fn next_key(&self, property: Option<Property>, forward: bool) -> Option<i64> {
         let (clip, start, _) = self.clip_at_playhead()?;
-        let frames = clip
-            .keyframes
-            .iter()
-            .map(|keyframe| start + clip.offset_of(keyframe.at))
+        let times = match property {
+            Some(property) => clip.keyframes.of(property).iter().map(|key| key.at).collect(),
+            None => clip.keyframes.times(),
+        };
+        let frames = times
+            .into_iter()
+            .map(|at| start + clip.offset_of(at))
             .filter(|frame| (start..start + clip.duration).contains(frame));
         if forward {
             frames.filter(|frame| *frame > self.playhead).min()
         } else {
             frames.filter(|frame| *frame < self.playhead).max()
         }
+    }
+
+    /// The handles over the selected clip's picture, while it is on screen and not playing.
+    fn gizmo(&self) -> Option<gizmo::Gizmo> {
+        if self.playback.is_some() {
+            return None;
+        }
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        // Its picture, or that of a clip in the project it plays: on screen at the playhead.
+        let layer = self.layers.iter().find(|layer| layer.key.first() == Some(&clip.id))?;
+        let frame = self.frame_shape();
+        let picture = if layer.key.len() == 1 {
+            layer.shown.as_ref()?.size
+        } else {
+            // A nested project is placed whole, as a picture the shape of the frame.
+            frame
+        };
+        let transform = self
+            .transform_drag
+            .as_ref()
+            .map_or_else(|| clip.transform_at(offset), |(transform, _)| *transform);
+        Some(gizmo::Gizmo {
+            frame,
+            picture,
+            transform,
+        })
     }
 
     /// Lets the sources that are off screen give up their decoders and most of their pictures,
@@ -5098,6 +5130,17 @@ impl App {
             parts.push(format!("{memory_mb} MB"));
         }
         parts.join("   ")
+    }
+}
+
+/// One edit giving a clip its own transform and keyframes.
+fn placement_edit(clip: ClipId, label: &'static str, transform: Transform, keyframes: Keyframes) -> Edit {
+    Edit::Many {
+        label,
+        edits: vec![
+            Edit::SetTransform { clip, transform },
+            Edit::SetKeyframes { clip, keyframes },
+        ],
     }
 }
 

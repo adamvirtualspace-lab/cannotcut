@@ -619,7 +619,7 @@ pub fn frame_to_sample(frame: i64, rate: Rate, sample_rate: u32) -> i64 {
 mod tests {
     use super::*;
     use crate::transform::Transform;
-    use crate::transform::Keyframe;
+    use crate::transform::{Keyframes, Property};
     use crate::{Edit, EditError, NewClip, Placement};
 
     const OUTER_RATE: Rate = Rate::new(30, 1);
@@ -740,7 +740,8 @@ mod tests {
         let corner = Transform {
             x: 0.4,
             y: -0.4,
-            scale: 0.2,
+            scale_x: 0.2,
+            scale_y: 0.2,
             opacity: 0.5,
             ..Transform::IDENTITY
         };
@@ -748,7 +749,8 @@ mod tests {
         // The nested project, shrunk to the left half.
         let left = Transform {
             x: -0.25,
-            scale: 0.5,
+            scale_x: 0.5,
+            scale_y: 0.5,
             ..Transform::IDENTITY
         };
         outer.apply(&Edit::SetTransform { clip: nest, transform: left }).unwrap();
@@ -796,16 +798,12 @@ mod tests {
             skew_x: 20.0,
             ..Transform::IDENTITY
         };
-        let keyframes = vec![
-            Keyframe {
-                at: 110,
-                transform: left,
-            },
-            Keyframe {
-                at: 130,
-                transform: right,
-            },
-        ];
+        let mut keyframes = Keyframes::default();
+        for (at, transform) in [(110, left), (130, right)] {
+            for property in [Property::X, Property::SkewX] {
+                keyframes.put(property, at, property.of(&transform));
+            }
+        }
         let keyed = Edit::SetKeyframes {
             clip,
             keyframes: keyframes.clone(),
@@ -821,12 +819,10 @@ mod tests {
         timeline.apply(&Edit::Split { track: 0, at: 20 }).unwrap();
         assert_eq!(own(&timeline, 20).x, 0.0);
         assert_eq!(own(&timeline, 25).x, own(&back, 25).x);
-        // Out of order, they are refused.
-        let backwards = Edit::SetKeyframes {
-            clip,
-            keyframes: keyframes.into_iter().rev().collect(),
-        };
-        assert!(timeline.apply(&backwards).is_err());
+        // A value a picture cannot be drawn with is refused.
+        keyframes.put(Property::SkewX, 140, 89.0);
+        let flat = Edit::SetKeyframes { clip, keyframes };
+        assert!(timeline.apply(&flat).is_err());
     }
 
     #[test]

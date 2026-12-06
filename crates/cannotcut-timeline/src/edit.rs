@@ -10,7 +10,7 @@ use crate::model::{
     new_id,
 };
 use crate::nest::Projects;
-use crate::transform::{Keyframe, Transform};
+use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
 use crate::transition::Transition;
 
@@ -76,7 +76,8 @@ pub enum Edit {
         track: usize,
         muted: bool,
     },
-    /// Places a clip's picture in the frame (see [`Transform`]), where it has no keyframes.
+    /// Places a clip's picture in the frame (see [`Transform`]); the numbers that have
+    /// keyframes go by those instead.
     SetTransform {
         clip: ClipId,
         transform: Transform,
@@ -98,11 +99,10 @@ pub enum Edit {
         clip: ClipId,
         transition: Option<Transition>,
     },
-    /// Gives a clip these keyframes, in place of those it had: in order of their frames, none
-    /// at the same one.
+    /// Gives a clip these keyframes, in place of those it had (see [`Keyframes::is_valid`]).
     SetKeyframes {
         clip: ClipId,
-        keyframes: Vec<Keyframe>,
+        keyframes: Keyframes,
     },
     /// Makes a track's clips keep together, or go where they are put (see
     /// [`Track::magnetic`]). The clips already on it stay where they are.
@@ -290,7 +290,7 @@ impl Timeline {
                     enabled: true,
                     volume: 1.0,
                     transform: Transform::IDENTITY,
-                    keyframes: Vec::new(),
+                    keyframes: Keyframes::default(),
                     transition_in: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,
@@ -446,9 +446,7 @@ impl Timeline {
                 Ok(None)
             }
             Edit::SetKeyframes { clip, keyframes } => {
-                let in_order = keyframes.windows(2).all(|pair| pair[0].at < pair[1].at);
-                let valid = keyframes.iter().all(|keyframe| keyframe.transform.is_valid());
-                if !in_order || !valid {
+                if !keyframes.is_valid() {
                     return Err(EditError::OutOfBounds);
                 }
                 let (track, index) = self.locate(*clip)?;
@@ -487,7 +485,7 @@ impl Timeline {
                     enabled: true,
                     volume: 1.0,
                     transform: Transform::IDENTITY,
-                    keyframes: Vec::new(),
+                    keyframes: Keyframes::default(),
                     transition_in: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,

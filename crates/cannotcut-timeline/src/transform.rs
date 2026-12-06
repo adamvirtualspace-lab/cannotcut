@@ -1,5 +1,6 @@
 //! Where a clip's picture sits in the frame, when pictures are layered: moved, scaled, slanted,
-//! turned and seen through; and how that changes over the clip, from keyframe to keyframe.
+//! turned and seen through; and how that changes over the clip, each of those numbers from
+//! keyframe to keyframe of its own.
 
 use serde_json::{Value, json};
 
@@ -13,8 +14,10 @@ pub struct Transform {
     pub x: f32,
     /// How far the centre moves down, as a share of the frame's height.
     pub y: f32,
-    /// 1 as fitted; 0.5 half as big.
-    pub scale: f32,
+    /// How wide: 1 as fitted; 0.5 half as wide.
+    pub scale_x: f32,
+    /// How high: 1 as fitted; 0.5 half as high.
+    pub scale_y: f32,
     /// Degrees, clockwise.
     pub rotation: f32,
     /// Degrees the picture's sides lean: its top goes right of its bottom.
@@ -36,7 +39,8 @@ impl Transform {
     pub const IDENTITY: Self = Self {
         x: 0.0,
         y: 0.0,
-        scale: 1.0,
+        scale_x: 1.0,
+        scale_y: 1.0,
         rotation: 0.0,
         skew_x: 0.0,
         skew_y: 0.0,
@@ -53,17 +57,11 @@ impl Transform {
 
     /// Whether every number is one a picture can be drawn with.
     pub fn is_valid(&self) -> bool {
-        let numbers = [
-            self.x,
-            self.y,
-            self.scale,
-            self.rotation,
-            self.skew_x,
-            self.skew_y,
-            self.opacity,
-        ];
-        numbers.iter().all(|value| value.is_finite())
-            && self.scale >= Self::LEAST_SCALE
+        Property::ALL
+            .iter()
+            .all(|property| property.of(self).is_finite())
+            && self.scale_x >= Self::LEAST_SCALE
+            && self.scale_y >= Self::LEAST_SCALE
             && self.skew_x.abs() <= Self::MOST_SKEW
             && self.skew_y.abs() <= Self::MOST_SKEW
             && (0.0..=1.0).contains(&self.opacity)
@@ -71,16 +69,12 @@ impl Transform {
 
     /// The way from `self` to `other`, `share` of it along (0 to 1).
     pub fn toward(&self, other: &Transform, share: f32) -> Transform {
-        let mix = |from: f32, to: f32| from + (to - from) * share;
-        Transform {
-            x: mix(self.x, other.x),
-            y: mix(self.y, other.y),
-            scale: mix(self.scale, other.scale),
-            rotation: mix(self.rotation, other.rotation),
-            skew_x: mix(self.skew_x, other.skew_x),
-            skew_y: mix(self.skew_y, other.skew_y),
-            opacity: mix(self.opacity, other.opacity),
+        let mut mixed = *self;
+        for property in Property::ALL {
+            let (from, to) = (property.of(self), property.of(other));
+            property.set(&mut mixed, from + (to - from) * share);
         }
+        mixed
     }
 
     /// Where a picture of `picture` pixels goes in a frame of `frame` pixels, fitted inside and
@@ -97,8 +91,8 @@ impl Transform {
         };
         // Slanting and turning are done where a step right is as long as a step up: in frame
         // heights. The half sides of the picture there:
-        let half_width = fitted[0] * self.scale * frame_aspect;
-        let half_height = fitted[1] * self.scale;
+        let half_width = fitted[0] * self.scale_x * frame_aspect;
+        let half_height = fitted[1] * self.scale_y;
         let lean_x = self.skew_x.to_radians().tan();
         let lean_y = self.skew_y.to_radians().tan();
         // Clockwise on the screen, where y goes up here.
@@ -118,15 +112,12 @@ impl Transform {
     }
 
     pub(crate) fn value(&self) -> Value {
-        json!({
-            "x": self.x,
-            "y": self.y,
-            "scale": self.scale,
-            "rotation": self.rotation,
-            "skew_x": self.skew_x,
-            "skew_y": self.skew_y,
-            "opacity": self.opacity,
-        })
+        Value::Object(
+            Property::ALL
+                .iter()
+                .map(|property| (property.name().to_string(), json!(property.of(self))))
+                .collect(),
+        )
     }
 
     /// A transform as kept in a file; what is missing is as it starts, and one that cannot be
@@ -138,15 +129,17 @@ impl Transform {
                 .and_then(Value::as_f64)
                 .map_or(default, |number| number as f32)
         };
-        let transform = Self {
-            x: number("x", 0.0),
-            y: number("y", 0.0),
-            scale: number("scale", 1.0),
-            rotation: number("rotation", 0.0),
-            skew_x: number("skew_x", 0.0),
-            skew_y: number("skew_y", 0.0),
-            opacity: number("opacity", 1.0),
+        // Before width and height were apart, one scale did for both.
+        let scale = number("scale", 1.0);
+        let mut transform = Self {
+            scale_x: scale,
+            scale_y: scale,
+            ..Self::IDENTITY
         };
+        for property in Property::ALL {
+            let value = number(property.name(), property.of(&transform));
+            property.set(&mut transform, value);
+        }
         if transform.is_valid() {
             transform
         } else {
@@ -215,58 +208,262 @@ impl Framing {
     }
 }
 
-/// A transform a clip reaches at one of its media's frames; between two keyframes it goes
-/// from one to the other.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Keyframe {
-    /// The frame of the clip's media, counted in timeline frames from its first, as
-    /// `Clip::source_start` is: trimming or cutting the clip leaves it where it is.
-    pub at: i64,
-    pub transform: Transform,
+/// One of the numbers of a [`Transform`], each of which has keyframes of its own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Property {
+    X,
+    Y,
+    ScaleX,
+    ScaleY,
+    Rotation,
+    SkewX,
+    SkewY,
+    Opacity,
 }
 
-/// The transform at media frame `at`, from `keyframes` (in order, none at the same frame); the
-/// first one's before them all and the last one's after. `base` with no keyframes.
-pub fn transform_at(base: Transform, keyframes: &[Keyframe], at: i64) -> Transform {
-    let after = keyframes.partition_point(|keyframe| keyframe.at <= at);
-    match (after.checked_sub(1).map(|index| keyframes[index]), keyframes.get(after)) {
-        (None, None) => base,
-        (Some(before), None) => before.transform,
-        (None, Some(next)) => next.transform,
-        (Some(before), Some(next)) => {
-            let share = (at - before.at) as f32 / (next.at - before.at).max(1) as f32;
-            before.transform.toward(&next.transform, share)
+impl Property {
+    pub const ALL: [Self; 8] = [
+        Self::X,
+        Self::Y,
+        Self::ScaleX,
+        Self::ScaleY,
+        Self::Rotation,
+        Self::SkewX,
+        Self::SkewY,
+        Self::Opacity,
+    ];
+
+    pub fn of(self, transform: &Transform) -> f32 {
+        match self {
+            Self::X => transform.x,
+            Self::Y => transform.y,
+            Self::ScaleX => transform.scale_x,
+            Self::ScaleY => transform.scale_y,
+            Self::Rotation => transform.rotation,
+            Self::SkewX => transform.skew_x,
+            Self::SkewY => transform.skew_y,
+            Self::Opacity => transform.opacity,
         }
+    }
+
+    pub fn set(self, transform: &mut Transform, value: f32) {
+        let number = match self {
+            Self::X => &mut transform.x,
+            Self::Y => &mut transform.y,
+            Self::ScaleX => &mut transform.scale_x,
+            Self::ScaleY => &mut transform.scale_y,
+            Self::Rotation => &mut transform.rotation,
+            Self::SkewX => &mut transform.skew_x,
+            Self::SkewY => &mut transform.skew_y,
+            Self::Opacity => &mut transform.opacity,
+        };
+        *number = value;
+    }
+
+    /// Its name in a project file.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::X => "x",
+            Self::Y => "y",
+            Self::ScaleX => "scale_x",
+            Self::ScaleY => "scale_y",
+            Self::Rotation => "rotation",
+            Self::SkewX => "skew_x",
+            Self::SkewY => "skew_y",
+            Self::Opacity => "opacity",
+        }
+    }
+
+    /// Whether a picture can be drawn with it at `value`.
+    pub fn allows(self, value: f32) -> bool {
+        let mut transform = Transform::IDENTITY;
+        self.set(&mut transform, value);
+        transform.is_valid()
+    }
+
+    fn index(self) -> usize {
+        self as usize
     }
 }
 
-pub(crate) fn keyframes_value(keyframes: &[Keyframe]) -> Value {
-    Value::Array(
-        keyframes
-            .iter()
-            .map(|keyframe| json!({ "at": keyframe.at, "transform": keyframe.transform.value() }))
-            .collect(),
-    )
+/// A value one of a clip's [`Property`]s reaches at one of its media's frames.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Key {
+    /// The frame of the clip's media, counted in timeline frames from its first, as
+    /// `Clip::source_start` is: trimming or cutting the clip leaves it where it is.
+    pub at: i64,
+    pub value: f32,
 }
 
-/// Keyframes as kept in a file, put in order; those without a frame are left out.
-pub(crate) fn keyframes_from_value(value: &Value) -> Vec<Keyframe> {
-    let mut keyframes: Vec<Keyframe> = value
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|keyframe| {
-            Some(Keyframe {
-                at: keyframe.get("at")?.as_i64()?,
-                transform: keyframe
-                    .get("transform")
-                    .map_or(Transform::IDENTITY, Transform::from_value),
-            })
+/// A clip's keyframes: for each [`Property`], the values it reaches at chosen frames of the
+/// media, in order. Between two of them it goes from one to the other; before the first it
+/// holds the first, after the last the last. A property with none keeps the clip's own
+/// transform's value throughout.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Keyframes([Vec<Key>; 8]);
+
+impl Keyframes {
+    /// The keys of `property`, in order.
+    pub fn of(&self, property: Property) -> &[Key] {
+        &self.0[property.index()]
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.iter().all(Vec::is_empty)
+    }
+
+    /// Whether `property` changes over the clip by keyframes.
+    pub fn is_keyed(&self, property: Property) -> bool {
+        !self.of(property).is_empty()
+    }
+
+    /// The value `property` has a key for at `at`, if it has one there.
+    pub fn key_at(&self, property: Property, at: i64) -> Option<f32> {
+        let keys = self.of(property);
+        keys.binary_search_by_key(&at, |key| key.at)
+            .ok()
+            .map(|index| keys[index].value)
+    }
+
+    /// Puts a key for `property` at `at`, or changes the one there.
+    pub fn put(&mut self, property: Property, at: i64, value: f32) {
+        let keys = &mut self.0[property.index()];
+        match keys.binary_search_by_key(&at, |key| key.at) {
+            Ok(index) => keys[index].value = value,
+            Err(index) => keys.insert(index, Key { at, value }),
+        }
+    }
+
+    /// Takes away the key for `property` at `at`, giving its value, if there was one.
+    pub fn take(&mut self, property: Property, at: i64) -> Option<f32> {
+        let keys = &mut self.0[property.index()];
+        let index = keys.binary_search_by_key(&at, |key| key.at).ok()?;
+        Some(keys.remove(index).value)
+    }
+
+    /// Takes away all of `property`'s keys.
+    pub fn clear(&mut self, property: Property) {
+        self.0[property.index()].clear();
+    }
+
+    /// Every frame some property has a key at, in order, each once.
+    pub fn times(&self) -> Vec<i64> {
+        let mut times: Vec<i64> = self.0.iter().flatten().map(|key| key.at).collect();
+        times.sort_unstable();
+        times.dedup();
+        times
+    }
+
+    /// The value the keys give `property` at `at`; None when it has none.
+    pub fn value_at(&self, property: Property, at: i64) -> Option<f32> {
+        let keys = self.of(property);
+        let after = keys.partition_point(|key| key.at <= at);
+        match (after.checked_sub(1).map(|index| keys[index]), keys.get(after)) {
+            (None, None) => None,
+            (Some(before), None) => Some(before.value),
+            (None, Some(next)) => Some(next.value),
+            (Some(before), Some(next)) => {
+                let share = (at - before.at) as f32 / (next.at - before.at).max(1) as f32;
+                Some(before.value + (next.value - before.value) * share)
+            }
+        }
+    }
+
+    /// `base` with each keyed property as its keys have it at `at`.
+    pub fn apply(&self, base: Transform, at: i64) -> Transform {
+        let mut transform = base;
+        for property in Property::ALL {
+            if let Some(value) = self.value_at(property, at) {
+                property.set(&mut transform, value);
+            }
+        }
+        transform
+    }
+
+    /// Whether every property's keys are in order, none at the same frame, and each value is
+    /// one a picture can be drawn with.
+    pub fn is_valid(&self) -> bool {
+        Property::ALL.iter().all(|&property| {
+            let keys = self.of(property);
+            keys.windows(2).all(|pair| pair[0].at < pair[1].at)
+                && keys.iter().all(|key| property.allows(key.value))
         })
-        .collect();
-    keyframes.sort_by_key(|keyframe| keyframe.at);
-    keyframes.dedup_by_key(|keyframe| keyframe.at);
-    keyframes
+    }
+
+    /// As kept in a file: each keyed property's keys as pairs of frame and value.
+    pub(crate) fn value(&self) -> Value {
+        Value::Object(
+            Property::ALL
+                .iter()
+                .filter(|property| self.is_keyed(**property))
+                .map(|&property| {
+                    let keys = self.of(property).iter().map(|key| json!([key.at, key.value]));
+                    (property.name().to_string(), Value::Array(keys.collect()))
+                })
+                .collect(),
+        )
+    }
+
+    /// Keyframes as kept in a file, put in order. Keys without a frame, a second key at the
+    /// same frame, and values a picture cannot be drawn with are left out.
+    pub(crate) fn from_value(value: &Value) -> Self {
+        let mut keyframes = Self::default();
+        for property in Property::ALL {
+            let kept = value.get(property.name()).and_then(Value::as_array);
+            let keys = &mut keyframes.0[property.index()];
+            keys.extend(kept.into_iter().flatten().filter_map(|pair| {
+                let at = pair.get(0)?.as_i64()?;
+                let value = pair.get(1)?.as_f64()? as f32;
+                property.allows(value).then_some(Key { at, value })
+            }));
+            keys.sort_by_key(|key| key.at);
+            keys.dedup_by_key(|key| key.at);
+        }
+        keyframes
+    }
+
+    /// Keyframes as files kept them before each property had its own: whole transforms at
+    /// chosen frames, the clip's own transform unused. A property that is the same in all of
+    /// them becomes the clip's own; the rest get keys at each of those frames. Gives the clip's
+    /// transform and keyframes, which place its picture as before.
+    pub(crate) fn from_whole(value: &Value, own: Transform) -> (Transform, Self) {
+        let mut whole: Vec<(i64, Transform)> = value
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|keyframe| {
+                let at = keyframe.get("at")?.as_i64()?;
+                let transform = keyframe
+                    .get("transform")
+                    .map_or(Transform::IDENTITY, Transform::from_value);
+                Some((at, transform))
+            })
+            .collect();
+        whole.sort_by_key(|(at, _)| *at);
+        whole.dedup_by_key(|(at, _)| *at);
+        let mut transform = own;
+        let mut keyframes = Self::default();
+        let Some((_, first)) = whole.first() else {
+            return (transform, keyframes);
+        };
+        for property in Property::ALL {
+            let first = property.of(first);
+            if whole.iter().all(|(_, keyframe)| property.of(keyframe) == first) {
+                property.set(&mut transform, first);
+            } else {
+                for (at, keyframe) in &whole {
+                    keyframes.put(property, *at, property.of(keyframe));
+                }
+            }
+        }
+        (transform, keyframes)
+    }
+}
+
+/// The transform at media frame `at`: `base`, with each property that has keyframes as they
+/// have it there.
+pub fn transform_at(base: Transform, keyframes: &Keyframes, at: i64) -> Transform {
+    keyframes.apply(base, at)
 }
 
 #[cfg(test)]
@@ -292,7 +489,8 @@ mod tests {
         let moved = Transform {
             x: 0.25,
             y: 0.25,
-            scale: 0.5,
+            scale_x: 0.5,
+            scale_y: 0.5,
             ..Transform::IDENTITY
         };
         let moved = moved.corners(frame, frame);
@@ -335,13 +533,15 @@ mod tests {
         let frame = (1920, 1080);
         let outer = Transform {
             x: 0.25,
-            scale: 0.5,
+            scale_x: 0.5,
+            scale_y: 0.5,
             opacity: 0.5,
             ..Transform::IDENTITY
         };
         let inner = Transform {
             x: 0.5,
-            scale: 0.5,
+            scale_x: 0.5,
+            scale_y: 0.5,
             opacity: 0.8,
             ..Transform::IDENTITY
         };
@@ -357,34 +557,77 @@ mod tests {
     }
 
     #[test]
-    fn keyframes_lead_from_one_transform_to_the_next() {
+    fn each_property_goes_from_its_own_keyframe_to_the_next() {
+        let base = Transform {
+            rotation: 30.0,
+            ..Transform::IDENTITY
+        };
+        let mut keyframes = Keyframes::default();
+        assert_eq!(transform_at(base, &keyframes, 5), base);
+        keyframes.put(Property::ScaleX, 10, 0.5);
+        keyframes.put(Property::ScaleX, 20, 1.5);
+        keyframes.put(Property::Opacity, 30, 0.0);
+        keyframes.put(Property::Opacity, 10, 1.0);
+        // Put out of order, they are kept in order.
+        assert_eq!(keyframes.of(Property::Opacity)[0].at, 10);
+        assert_eq!(keyframes.times(), vec![10, 20, 30]);
+        // Before the first, the first; after the last, the last; the unkeyed as the base.
+        let at = |frame| transform_at(base, &keyframes, frame);
+        assert_eq!(at(0).scale_x, 0.5);
+        assert_eq!(at(99).scale_x, 1.5);
+        assert_eq!(at(99).opacity, 0.0);
+        assert_eq!(at(15).rotation, 30.0);
+        assert_eq!(at(15).scale_y, 1.0);
+        assert!((at(15).scale_x - 1.0).abs() < 1e-6);
+        assert!((at(20).opacity - 0.5).abs() < 1e-6);
+        // Keys are changed where they are, and taken away.
+        keyframes.put(Property::ScaleX, 20, 2.0);
+        assert_eq!(keyframes.of(Property::ScaleX).len(), 2);
+        assert_eq!(keyframes.key_at(Property::ScaleX, 20), Some(2.0));
+        assert_eq!(keyframes.take(Property::ScaleX, 20), Some(2.0));
+        assert_eq!(keyframes.take(Property::ScaleX, 20), None);
+        assert!(keyframes.is_valid());
+        keyframes.put(Property::SkewX, 0, 80.0);
+        assert!(!keyframes.is_valid());
+        keyframes.clear(Property::SkewX);
+        let kept = Keyframes::from_value(&keyframes.value());
+        assert_eq!(kept, keyframes);
+    }
+
+    #[test]
+    fn whole_transform_keyframes_of_older_files_place_pictures_as_before() {
         let small = Transform {
-            scale: 0.5,
+            scale_x: 0.5,
+            scale_y: 0.5,
+            x: 0.25,
             ..Transform::IDENTITY
         };
         let big = Transform {
-            scale: 1.5,
+            scale_x: 1.5,
+            scale_y: 1.5,
+            x: 0.25,
             opacity: 0.0,
             ..Transform::IDENTITY
         };
-        let keyframes = [
-            Keyframe {
-                at: 10,
-                transform: small,
-            },
-            Keyframe {
-                at: 20,
-                transform: big,
-            },
-        ];
-        assert_eq!(transform_at(Transform::IDENTITY, &[], 5), Transform::IDENTITY);
-        assert_eq!(transform_at(Transform::IDENTITY, &keyframes, 0), small);
-        assert_eq!(transform_at(Transform::IDENTITY, &keyframes, 10), small);
-        let middle = transform_at(Transform::IDENTITY, &keyframes, 15);
-        assert!((middle.scale - 1.0).abs() < 1e-6 && (middle.opacity - 0.5).abs() < 1e-6);
-        assert_eq!(transform_at(Transform::IDENTITY, &keyframes, 99), big);
-        let kept = keyframes_from_value(&keyframes_value(&keyframes));
-        assert_eq!(kept, keyframes);
+        let old = json!([
+            { "at": 20, "transform": big.value() },
+            { "at": 10, "transform": small.value() },
+        ]);
+        // The clip's own transform went unused while it had keyframes.
+        let unused = Transform {
+            rotation: 45.0,
+            ..Transform::IDENTITY
+        };
+        let (transform, keyframes) = Keyframes::from_whole(&old, unused);
+        assert_eq!(transform_at(transform, &keyframes, 0), small);
+        assert_eq!(transform_at(transform, &keyframes, 99), big);
+        let middle = transform_at(transform, &keyframes, 15);
+        assert!((middle.scale_x - 1.0).abs() < 1e-6 && (middle.opacity - 0.5).abs() < 1e-6);
+        // What did not change is not keyed.
+        assert!(!keyframes.is_keyed(Property::X));
+        assert!(!keyframes.is_keyed(Property::Rotation));
+        assert!(keyframes.is_keyed(Property::ScaleY));
+        assert_eq!(transform.x, 0.25);
     }
 
     #[test]
@@ -392,14 +635,29 @@ mod tests {
         let transform = Transform {
             x: -0.1,
             y: 0.2,
-            scale: 1.5,
+            scale_x: 1.5,
+            scale_y: 0.75,
             rotation: -30.0,
             skew_x: 10.0,
             skew_y: -5.0,
             opacity: 0.75,
         };
         assert_eq!(Transform::from_value(&transform.value()), transform);
-        let broken = json!({ "scale": 0.0 });
+        let broken = json!({ "scale_x": 0.0 });
         assert_eq!(Transform::from_value(&broken), Transform::IDENTITY);
+        // One scale, as older files kept it, is the width's and the height's.
+        let older = Transform::from_value(&json!({ "scale": 0.5, "x": 0.1 }));
+        assert_eq!((older.scale_x, older.scale_y, older.x), (0.5, 0.5, 0.1));
+    }
+
+    #[test]
+    fn a_picture_stretches_one_way() {
+        let frame = (1000, 1000);
+        let wide = Transform {
+            scale_x: 0.5,
+            scale_y: 0.25,
+            ..Transform::IDENTITY
+        };
+        assert_near(wide.corners(frame, frame).apply([1.0, 1.0]), [0.5, 0.25]);
     }
 }
