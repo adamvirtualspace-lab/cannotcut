@@ -438,7 +438,9 @@ impl Timeline {
                 let (track, index) = self.locate(*clip)?;
                 if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
                     let most = clip.duration;
-                    if transition.is_some_and(|way| way.duration < 1 || way.duration > most) {
+                    if transition.is_some_and(|way| {
+                        way.duration < 1 || way.duration > most || !way.recipe.is_valid()
+                    }) {
                         return Err(EditError::OutOfBounds);
                     }
                     clip.transition_in = *transition;

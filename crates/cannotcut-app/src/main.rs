@@ -34,7 +34,7 @@ use cannotcut_media::{
 use cannotcut_timeline::{
     ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
-    Transform, Transition, TransitionKind,
+    Recipe, Transform, Transition,
 };
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
@@ -413,7 +413,19 @@ enum Message {
     /// The selected clip's picture put back as it comes: fitted, centred, covering.
     TransformReset,
     /// The selected clip to come in this way over the one before it.
-    TransitionChosen(TransitionKind),
+    TransitionChosen(Recipe),
+    /// One of the selected clip's way in's settings, while its slider is dragged: shown, not
+    /// yet an edit.
+    TransitionRecipeChanged(Recipe),
+    TransitionRecipeReleased,
+    /// The selected clip's way in set to this, at once.
+    TransitionRecipeSet(Recipe),
+    /// The name to keep the selected clip's way in under, as typed.
+    PresetNameChanged(String),
+    /// The selected clip's way in kept among the user's own, under the name typed.
+    PresetSaved,
+    /// One of the user's own ways in, by its place among them, forgotten.
+    PresetDeleted(usize),
     /// How long the selected clip's transition is, in seconds, while its slider is dragged.
     TransitionLengthChanged(f32),
     TransitionLengthReleased,
@@ -905,6 +917,10 @@ struct App {
     volume_drag: Option<f32>,
     /// The length being dragged for the selected clip's transition, in frames.
     transition_drag: Option<i64>,
+    /// The selected clip's way in while one of its sliders is dragged.
+    recipe_drag: Option<Recipe>,
+    /// The name typed to keep a way in under.
+    preset_name: String,
     /// The edit a text clip's size slider makes, shown before it is made.
     title_drag: Option<Edit>,
     /// The speed being dragged for the selected clip.
@@ -1165,6 +1181,8 @@ impl App {
             transform_drag: None,
             scale_linked: true,
             transition_drag: None,
+            recipe_drag: None,
+            preset_name: String::new(),
             title_drag: None,
             speed_drag: None,
             typing: None,
@@ -2850,7 +2868,7 @@ impl App {
                 self.place_again();
             }
             Message::ScaleLinkToggled => self.scale_linked = !self.scale_linked,
-            Message::TransitionChosen(kind) => {
+            Message::TransitionChosen(recipe) => {
                 let Some((clip, ..)) = self.clip_at_playhead() else {
                     self.notice = Some(
                         "Select the clip a transition brings in, then pick it again".to_string(),
@@ -2863,7 +2881,7 @@ impl App {
                     .map_or((TRANSITION_SECONDS * rate).round() as i64, |way| way.duration)
                     .clamp(1, clip.duration.max(1));
                 let transition = Some(Transition {
-                    kind,
+                    recipe,
                     duration: length,
                 });
                 let edit = Edit::SetTransition {
@@ -2873,6 +2891,58 @@ impl App {
                 let task = self.edit(&edit);
                 self.place_again();
                 return task;
+            }
+            Message::TransitionRecipeChanged(recipe) => {
+                // Shown in the viewer while dragging; made an edit once let go.
+                if let Some(edit) = self.recipe_edit(recipe) {
+                    let mut timeline = self.history.timeline().clone();
+                    if timeline.apply(&edit).is_ok() {
+                        self.recipe_drag = Some(recipe);
+                        self.preview = Some(Preview {
+                            timeline,
+                            look_at: None,
+                        });
+                        self.place_again();
+                    }
+                }
+            }
+            Message::TransitionRecipeReleased => {
+                self.preview = None;
+                if let Some(edit) = self.recipe_drag.take().and_then(|recipe| self.recipe_edit(recipe)) {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
+                }
+                self.place_again();
+            }
+            Message::TransitionRecipeSet(recipe) => {
+                if let Some(edit) = self.recipe_edit(recipe) {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
+                }
+            }
+            Message::PresetNameChanged(name) => self.preset_name = name,
+            Message::PresetSaved => {
+                let name = self.preset_name.trim().to_string();
+                let recipe = self
+                    .clip_at_playhead()
+                    .and_then(|(clip, ..)| clip.transition_in)
+                    .map(|way| way.recipe);
+                if let (false, Some(recipe)) = (name.is_empty(), recipe) {
+                    // A name kept again is the newer one.
+                    let presets = &mut self.settings.transition_presets;
+                    presets.retain(|(kept, _)| *kept != name);
+                    presets.push((name, recipe));
+                    self.settings.save_transition_presets();
+                    self.preset_name.clear();
+                }
+            }
+            Message::PresetDeleted(place) => {
+                if place < self.settings.transition_presets.len() {
+                    self.settings.transition_presets.remove(place);
+                    self.settings.save_transition_presets();
+                }
             }
             Message::TransitionLengthChanged(seconds) => {
                 let rate = self.history.timeline().rate().as_f64();
@@ -3511,6 +3581,17 @@ impl App {
         } else {
             frames.filter(|frame| *frame < self.playhead).max()
         }
+    }
+
+    /// The edit that gives the selected clip's way in `recipe`, keeping its length; None when
+    /// it has none.
+    fn recipe_edit(&self, recipe: Recipe) -> Option<Edit> {
+        let (clip, ..) = self.clip_at_playhead()?;
+        let way = clip.transition_in?;
+        Some(Edit::SetTransition {
+            clip: clip.id,
+            transition: Some(Transition { recipe, ..way }),
+        })
     }
 
     /// The handles over the selected clip's picture, while it is on screen and not playing.

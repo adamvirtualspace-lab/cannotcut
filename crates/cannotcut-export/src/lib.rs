@@ -174,6 +174,8 @@ fn make(
     let mut titles: Vec<(Title, FilmPicture)> = Vec::new();
     let mut reported = Instant::now();
 
+    // Shapes that reveal a picture are drawn in a frame this many times as wide as high.
+    let aspect = film_size.0 as f32 / film_size.1.max(1) as f32;
     for index in 0..total {
         if cancelled.load(Ordering::Relaxed) {
             return Err("cancelled".to_string());
@@ -211,8 +213,11 @@ fn make(
                 let area = [0, 0, film.width & !1, film.height & !1];
                 let corners = shot.framing.corners(film_size, (area[2], area[3])).0;
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
-                let wipe = shot.reveal.wipe.map(|wipe| (wipe.direction, wipe.threshold));
-                writer.picture().lay_over(picture, area, corners, opacity, wipe);
+                let (mask, wash) = (shot.reveal.mask, shot.reveal.wash);
+                let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
+                let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
+                let wash = wash.map(|wash| (wash.color, wash.amount));
+                writer.picture().lay_over(picture, area, corners, opacity, shown, wash);
                 continue;
             }
             let reader = match readers.iter().position(|(key, _)| *key == shot.key) {
@@ -256,8 +261,11 @@ fn make(
                 }
                 let corners = shot.framing.corners(film_size, (area[2], area[3])).0;
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
-                let wipe = shot.reveal.wipe.map(|wipe| (wipe.direction, wipe.threshold));
-                writer.picture().lay_over(&spare, area, corners, opacity, wipe);
+                let (mask, wash) = (shot.reveal.mask, shot.reveal.wash);
+                let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
+                let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
+                let wash = wash.map(|wash| (wash.color, wash.amount));
+                writer.picture().lay_over(&spare, area, corners, opacity, shown, wash);
             }
         }
         writer.write_picture(index).map_err(|error| error.to_string())?;

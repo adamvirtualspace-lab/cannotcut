@@ -20,7 +20,7 @@ use crate::model::{
 };
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
-use crate::transition::{Transition, TransitionKind};
+use crate::transition::{Recipe, Transition};
 
 /// The metadata key under which cannotcut keeps what the format has no field for.
 const OWN_METADATA: &str = "cannotcut";
@@ -238,30 +238,36 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
 fn write_transition(transition: &Transition, rate: Rate) -> Value {
     json!({
         "OTIO_SCHEMA": "Transition.1",
-        "name": transition.kind.name(),
-        "metadata": { OWN_METADATA: { "kind": transition.kind.key() } },
-        "transition_type": transition.kind.otio_type(),
+        "name": transition.recipe.name(),
+        "metadata": { OWN_METADATA: { "recipe": transition.recipe.value() } },
+        "transition_type": transition.recipe.otio_type(),
         "in_offset": time(0, rate),
         "out_offset": time(transition.duration, rate),
     })
 }
 
-/// A transition from a file: ours by its kind; others' as a dissolve, as long as both its
-/// offsets together.
+/// A transition from a file: ours by its recipe, or by its kind as older files kept it;
+/// others' as a dissolve, as long as both its offsets together.
 fn read_transition(transition: &Object, rate: Rate) -> Result<Transition, Error> {
-    let kind = transition
+    let own = transition
         .get("metadata")
-        .and_then(|metadata| metadata.get(OWN_METADATA))
-        .and_then(|own| own.get("kind"))
-        .and_then(Value::as_str)
-        .and_then(TransitionKind::from_key)
-        .unwrap_or(TransitionKind::Dissolve);
+        .and_then(|metadata| metadata.get(OWN_METADATA));
+    let older = || {
+        own.and_then(|own| own.get("kind"))
+            .and_then(Value::as_str)
+            .and_then(Recipe::from_old_key)
+    };
+    let recipe = own
+        .and_then(|own| own.get("recipe"))
+        .map(Recipe::from_value)
+        .or_else(older)
+        .unwrap_or(Recipe::DISSOLVE);
     let offset = |name: &str| -> Result<i64, Error> {
         Ok(read_time(transition.get(name))?
             .map_or(0, |(value, from_rate)| frames(value, from_rate, rate)))
     };
     Ok(Transition {
-        kind,
+        recipe,
         duration: offset("in_offset")?.max(0) + offset("out_offset")?.max(0),
     })
 }

@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use crate::Error;
 use crate::model::{Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind};
-use crate::transform::Framing;
-use crate::transition::Reveal;
+use crate::transform::{Framing, Transform};
+use crate::transition::{Phase, Reveal};
 
 /// The extension of project files, which a clip's media can be.
 pub(crate) const PROJECT_EXTENSION: &str = "otio";
@@ -391,8 +391,8 @@ impl Timeline {
     /// clip's transform within those of the clips it is seen through.
     pub fn shots_at(&self, frame: i64) -> Vec<Shot<'_>> {
         let mut shots = Vec::new();
-        for (clip, offset, reveal) in self.pictures_at(frame) {
-            shots_through(clip, offset, self.rate, reveal, &mut shots);
+        for (clip, offset, phase) in self.pictures_at(frame) {
+            shots_through(clip, offset, self.rate, phase, &mut shots);
         }
         shots
     }
@@ -519,32 +519,39 @@ fn shots_through<'a>(
     clip: &'a Clip,
     offset: i64,
     rate: Rate,
-    reveal: Reveal,
+    phase: Phase,
     shots: &mut Vec<Shot<'a>>,
 ) {
     let frame = clip.media_frame(offset, rate);
+    // A way in moves the picture as placed by its clip, so its motion goes outside the clip's
+    // own transform; its blur goes on top of the clip's own.
+    let moving = (phase.motion != Transform::IDENTITY).then_some(phase.motion);
     let Some(nested) = &clip.media.project else {
+        let mut grade = clip.picture_grade();
+        grade.blur += phase.blur;
         shots.push(Shot {
             key: vec![clip.id],
             clip,
             media_frame: frame,
             folder: None,
-            framing: Framing(vec![clip.transform_at(offset)], clip.picture_grade()),
-            reveal,
+            framing: Framing(moving.into_iter().chain([clip.transform_at(offset)]).collect(), grade),
+            reveal: phase.reveal,
         });
         return;
     };
     let outer = clip.transform_at(offset);
     let first = shots.len();
-    for (inner, inner_offset, inner_reveal) in nested.timeline.pictures_at(frame) {
-        shots_through(inner, inner_offset, nested.timeline.rate(), inner_reveal, shots);
+    for (inner, inner_offset, inner_phase) in nested.timeline.pictures_at(frame) {
+        shots_through(inner, inner_offset, nested.timeline.rate(), inner_phase, shots);
     }
     for shot in &mut shots[first..] {
-        shot.reveal = shot.reveal.within(&reveal);
+        shot.reveal = shot.reveal.within(&phase.reveal);
         shot.key.insert(0, clip.id);
         // The innermost project file the media sits in decides where its relative path starts.
         shot.folder = shot.folder.or(nested.folder.as_deref());
         shot.framing.0.insert(0, outer);
+        shot.framing.0.splice(0..0, moving);
+        shot.framing.1.blur += phase.blur;
     }
 }
 
@@ -826,12 +833,84 @@ mod tests {
     }
 
     #[test]
+    fn a_push_moves_and_blurs_both_clips_beyond_their_own_placing() {
+        let mut timeline = Timeline::new("pushed", OUTER_RATE);
+        let a = place(&mut timeline, 0, 0, part("a", file("a.mp4", OUTER_RATE, 900), 0, 30));
+        let b = place(&mut timeline, 0, 30, part("b", file("b.mp4", OUTER_RATE, 900), 0, 30));
+        let small = Transform {
+            scale_x: 0.5,
+            scale_y: 0.5,
+            ..Transform::IDENTITY
+        };
+        timeline.apply(&Edit::SetTransform { clip: a, transform: small }).unwrap();
+        let push = crate::Transition {
+            recipe: crate::Recipe {
+                motion: crate::Motion::Push,
+                from: crate::Side::Right,
+                blur: 1.0,
+                ..crate::Recipe::DISSOLVE
+            },
+            duration: 9,
+        };
+        timeline.apply(&Edit::SetTransition { clip: b, transition: Some(push) }).unwrap();
+        // Halfway, more or less: the clip going out is moving left, still half its size, and
+        // blurred.
+        let shots = timeline.shots_at(34);
+        assert_eq!(shots[0].key, vec![a]);
+        let going = &shots[0].framing;
+        assert_eq!(going.0.len(), 2);
+        assert!(going.0[0].x < 0.0 && going.0[1] == small);
+        assert!(going.1.blur > 0.5);
+        // The one coming in follows from the right.
+        assert!(shots[1].framing.0[0].x > 0.0);
+        // After it, nothing is left of either.
+        let after = timeline.shots_at(40);
+        assert_eq!(after[0].framing.0, vec![Transform::IDENTITY]);
+        assert_eq!(after[0].framing.1.blur, 0.0);
+        let back = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        let second = back.tracks().next().unwrap().clips().nth(1).unwrap().1;
+        assert_eq!(second.transition_in, Some(push));
+    }
+
+    #[test]
+    fn transitions_named_by_older_files_come_in_as_they_did() {
+        let mut timeline = Timeline::new("older", OUTER_RATE);
+        place(&mut timeline, 0, 0, part("a", file("a.mp4", OUTER_RATE, 900), 0, 30));
+        let b = place(&mut timeline, 0, 30, part("b", file("b.mp4", OUTER_RATE, 900), 0, 30));
+        let way = crate::Transition {
+            recipe: crate::Recipe::DISSOLVE,
+            duration: 9,
+        };
+        timeline.apply(&Edit::SetTransition { clip: b, transition: Some(way) }).unwrap();
+        // Older files named the way in where its recipe is kept now.
+        fn name_it(value: &mut serde_json::Value) {
+            match value {
+                serde_json::Value::Object(object) => {
+                    if object.remove("recipe").is_some() {
+                        object.insert("kind".to_string(), "wipe_right".into());
+                    }
+                    object.values_mut().for_each(name_it);
+                }
+                serde_json::Value::Array(values) => values.iter_mut().for_each(name_it),
+                _ => {}
+            }
+        }
+        let mut older: serde_json::Value = serde_json::from_str(&timeline.to_otio()).unwrap();
+        name_it(&mut older);
+        let back = Timeline::from_otio(&older.to_string()).unwrap();
+        let second = back.tracks().next().unwrap().clips().nth(1).unwrap().1;
+        let wipe = crate::Recipe::from_old_key("wipe_right").unwrap();
+        assert_eq!(second.transition_in.map(|way| way.recipe), Some(wipe));
+        assert_eq!(wipe.name(), "Wipe from right");
+    }
+
+    #[test]
     fn a_clip_comes_in_over_the_one_before_by_its_transition() {
         let mut timeline = Timeline::new("ways in", OUTER_RATE);
         let a = place(&mut timeline, 0, 0, part("a", file("a.mp4", OUTER_RATE, 900), 0, 30));
         let b = place(&mut timeline, 0, 30, part("b", file("b.mp4", OUTER_RATE, 900), 0, 30));
         let wipe = crate::Transition {
-            kind: crate::TransitionKind::WipeFromLeft,
+            recipe: crate::Recipe::from_old_key("wipe_left").unwrap(),
             duration: 9,
         };
         let set = Edit::SetTransition {
@@ -845,8 +924,9 @@ mod tests {
         assert_eq!((shots[0].key.clone(), shots[0].media_frame), (vec![a], 32));
         assert!(shots[0].reveal.is_full());
         assert_eq!(shots[1].key, vec![b]);
-        let wiped = shots[1].reveal.wipe.expect("a wipe");
-        assert!((wiped.threshold - (-1.0 + 2.0 * 0.3)).abs() < 1e-6);
+        // Three frames of ten in: the edge is three tenths of the way across.
+        let seen = |x| shots[1].reveal.seen([x, 0.0], 16.0 / 9.0);
+        assert_eq!((seen(-0.45), seen(-0.35)), (1.0, 0.0));
         // After it, the new clip alone.
         assert_eq!(timeline.shots_at(39).len(), 1);
         assert_eq!(timeline.next_picture_change(30), Some(39));
@@ -869,7 +949,7 @@ mod tests {
         let mut alone = Timeline::new("alone", OUTER_RATE);
         let c = place(&mut alone, 0, 10, part("c", file("c.mp4", OUTER_RATE, 900), 0, 30));
         let fade = crate::Transition {
-            kind: crate::TransitionKind::Dissolve,
+            recipe: crate::Recipe::DISSOLVE,
             duration: 3,
         };
         alone.apply(&Edit::SetTransition { clip: c, transition: Some(fade) }).unwrap();

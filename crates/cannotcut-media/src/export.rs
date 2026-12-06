@@ -239,16 +239,18 @@ impl FilmPicture {
     /// pixels: where a [`ClipReader`] drew its picture, fitted inside the frame), placed by
     /// `corners` (a 2x2 matrix column by column and an offset, from -1 to 1 across the picture
     /// to -1 to 1 across the frame, y up; see `Transform::corners`), and seen as much as
-    /// `opacity` says, 0 to 1; with `wipe` (a direction and a threshold), only where a point of
-    /// the frame (-1 to 1 across it, y up) has `direction · point <= threshold`. Both pictures
-    /// are the film's size and format.
+    /// `opacity` says, 0 to 1; with `mask`, as much as it gives at each point of the frame (-1
+    /// to 1 across it, y up), 0 to 1; with `wash` (red, green and blue, 0 to 1, and how much),
+    /// its colours gone that far towards that one. Both pictures are the film's size and
+    /// format.
     pub fn lay_over(
         &mut self,
         layer: &FilmPicture,
         area: [u32; 4],
         corners: [f32; 6],
         opacity: f32,
-        wipe: Option<([f32; 2], f32)>,
+        mask: Option<&dyn Fn(f32, f32) -> f32>,
+        wash: Option<([f32; 3], f32)>,
     ) {
         let [column_x0, column_x1, column_y0, column_y1, offset_x, offset_y] = corners;
         let determinant = column_x0 * column_y1 - column_y0 * column_x1;
@@ -278,8 +280,18 @@ impl FilmPicture {
             };
             opacity * bilinear(read, x, y) / 255.0
         };
+        // The wash's colour as this picture keeps colours, and how far towards it.
+        let (washed, wash_amount) = wash.map_or(([0.0; 3], 0.0), |(rgb, amount)| {
+            (yuv_of(rgb), amount.clamp(0.0, 1.0))
+        });
         // `scale` is 1 for luma, 2 for chroma: a chroma sample covers two pixels each way.
-        let lay = |target: &mut frame::Video, plane: usize, scale: f32, interleaved: bool| {
+        // `towards` is the wash's value for each value of a sample: luma, or the chroma
+        // plane's one or two.
+        let lay = |target: &mut frame::Video,
+                   plane: usize,
+                   scale: f32,
+                   interleaved: bool,
+                   towards: [f32; 2]| {
             let stride = target.stride(plane);
             let rows = (height / scale).ceil() as usize;
             let columns = (width / scale).ceil() as usize;
@@ -310,9 +322,8 @@ impl FilmPicture {
                 let y = frame_y - offset_y;
                 for column in first_column..last_column {
                     let frame_x = (column as f32 + 0.5) * scale / width * 2.0 - 1.0;
-                    if wipe.is_some_and(|(direction, threshold)| {
-                        direction[0] * frame_x + direction[1] * frame_y > threshold
-                    }) {
+                    let shown = mask.map_or(1.0, |mask| mask(frame_x, frame_y));
+                    if shown <= 0.0 {
                         continue;
                     }
                     let x = frame_x - offset_x;
@@ -324,11 +335,12 @@ impl FilmPicture {
                     // The sample of the layer it comes from, between four of them.
                     let source_x = left + (local_x + 1.0) / 2.0 * area_width - 0.5;
                     let source_y = top + (1.0 - local_y) / 2.0 * area_height - 0.5;
-                    let seen = seen((source_x + 0.5) * scale - 0.5, (source_y + 0.5) * scale - 0.5);
+                    let seen = shown
+                        * seen((source_x + 0.5) * scale - 0.5, (source_y + 0.5) * scale - 0.5);
                     if seen <= 0.0 {
                         continue;
                     }
-                    for value in 0..values {
+                    for (value, towards) in towards.iter().enumerate().take(values) {
                         let read = |sample_x: f32, sample_y: f32| {
                             let sample_x = sample_x.clamp(left, left + area_width - 1.0);
                             let sample_y = sample_y.clamp(top, top + area_height - 1.0);
@@ -337,7 +349,8 @@ impl FilmPicture {
                                 + value;
                             f32::from(source[at])
                         };
-                        let sampled = bilinear(read, source_x, source_y);
+                        let mut sampled = bilinear(read, source_x, source_y);
+                        sampled += (towards - sampled) * wash_amount;
                         let at = row * stride + column * values + value;
                         let under = f32::from(data[at]);
                         let laid = under + (sampled - under) * seen;
@@ -347,12 +360,13 @@ impl FilmPicture {
             }
         };
         let nv12 = self.frame.format() == Pixel::NV12;
-        lay(&mut self.frame, 0, 1.0, false);
+        let [y, cb, cr] = washed;
+        lay(&mut self.frame, 0, 1.0, false, [y, y]);
         if nv12 {
-            lay(&mut self.frame, 1, 2.0, true);
+            lay(&mut self.frame, 1, 2.0, true, [cb, cr]);
         } else {
-            lay(&mut self.frame, 1, 2.0, false);
-            lay(&mut self.frame, 2, 2.0, false);
+            lay(&mut self.frame, 1, 2.0, false, [cb, cb]);
+            lay(&mut self.frame, 2, 2.0, false, [cr, cr]);
         }
     }
 
@@ -1002,6 +1016,17 @@ fn audio_frame(samples: usize, sample_rate: u32) -> Result<frame::Audio, Error> 
         }
     }
     Ok(frame)
+}
+
+/// A colour (red, green and blue, 0 to 1) as films keep it: BT.709 luma and chroma, in the
+/// limited range, 0 to 255.
+fn yuv_of([red, green, blue]: [f32; 3]) -> [f32; 3] {
+    let luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+    [
+        f32::from(BLACK_LUMA) + 219.0 * luma,
+        f32::from(BLACK_CHROMA) + 112.0 * (blue - luma) / (1.0 - 0.0722),
+        f32::from(BLACK_CHROMA) + 112.0 * (red - luma) / (1.0 - 0.2126),
+    ]
 }
 
 #[cfg(test)]

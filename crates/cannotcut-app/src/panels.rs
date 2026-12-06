@@ -13,7 +13,9 @@ use super::*;
 use crate::dock::Part;
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
-use cannotcut_timeline::{Clip, Item, Title, TitleFont};
+use cannotcut_timeline::{
+    Clip, Dip, Ease, GROUPS, Item, MOST_BLUR, Motion, Recipe, Shape, Side as From, Title, TitleFont, presets,
+};
 use iced::widget::{Row, canvas, column, pane_grid, row, scrollable, stack, text_editor};
 use iced::{Padding, Point, Rectangle, Vector, mouse};
 
@@ -1414,40 +1416,72 @@ impl App {
         .into()
     }
 
-    /// The ways a clip can come in over the one before it: picking one gives it to the selected
-    /// clip.
+    /// The ways a clip can come in over the one before it, the user's own first, then the
+    /// built-in ones by group: picking one gives it to the selected clip.
     fn transition_list(&self) -> Element<'_, Message> {
-        let chosen = self.clip_at_playhead().and_then(|(clip, ..)| clip.transition_in);
+        let chosen = self
+            .clip_at_playhead()
+            .and_then(|(clip, ..)| clip.transition_in)
+            .map(|way| way.recipe);
         let can = self.selected_clip().is_some();
-        let entries = TransitionKind::ALL.map(|kind| {
-            let lit = chosen.is_some_and(|way| way.kind == kind);
-            let entry = row![
+        let entry = |name: String, recipe: Recipe| -> Element<'_, Message> {
+            let lit = chosen == Some(recipe);
+            let words = row![
                 icon(Icon::Transitions, ENTRY_ICON_SIZE, theme::TEXT_DIM),
-                ui_text(kind.name()),
+                ui_text(name).wrapping(text::Wrapping::None),
             ]
             .spacing(BAR_PADDING)
             .align_y(Center);
-            button(entry)
+            button(words)
                 .width(Fill)
                 .style(if lit { theme::on } else { theme::quiet })
-                .on_press_maybe(can.then_some(Message::TransitionChosen(kind)))
+                .on_press_maybe(can.then_some(Message::TransitionChosen(recipe)))
                 .into()
-        });
+        };
+        let heading = |words: &str| -> Element<'_, Message> {
+            ui_text(words.to_string())
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .into()
+        };
         let about = if can {
-            "Pick how the selected clip comes in over the clip before it."
+            "Pick how the selected clip comes in over the clip before it. Change it, and keep \
+             your own, in Details."
         } else {
             "Select a clip, then pick how it comes in over the clip before it."
         };
-        column![
-            ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
-            Column::with_children(entries).spacing(2),
+        let mut list = column![
+            ui_text(about)
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM),
         ]
-        .spacing(PANEL_PADDING)
-        .padding(PANEL_PADDING)
-        .into()
+        .spacing(4);
+        let own = &self.settings.transition_presets;
+        if !own.is_empty() {
+            list = list.push(heading("My presets"));
+            for (place, (name, recipe)) in own.iter().enumerate() {
+                let forget = hint(
+                    icon_button(Icon::Delete, theme::TEXT_DIM)
+                        .style(theme::quiet)
+                        .on_press(Message::PresetDeleted(place)),
+                    "Forget this preset",
+                );
+                list = list.push(row![entry(name.clone(), *recipe), forget].align_y(Center));
+            }
+        }
+        for group in GROUPS {
+            list = list.push(heading(group));
+            for preset in presets().iter().filter(|preset| preset.group == group) {
+                list = list.push(entry(preset.name.to_string(), preset.recipe));
+            }
+        }
+        list.padding(PANEL_PADDING).into()
     }
 
-    /// The selected clip's way in: which, how long, or none.
+    /// The selected clip's way in: which, how long, each of its settings, the way to keep it
+    /// under a name, or none.
     fn transition_controls(&self, clip: &Clip) -> Element<'_, Message> {
         let mut rows = column![section("Transition in".to_string())].spacing(8);
         let Some(way) = clip.transition_in else {
@@ -1464,22 +1498,119 @@ impl App {
         let slider = iced::widget::slider(range, seconds, Message::TransitionLengthChanged)
         .step(1.0 / rate)
         .on_release(Message::TransitionLengthReleased);
-        rows = rows.push(ui_text(way.kind.name()));
-        rows = rows.push(
+        let recipe = self.recipe_drag.unwrap_or(way.recipe);
+        let own_name = self
+            .settings
+            .transition_presets
+            .iter()
+            .find(|(_, kept)| *kept == recipe)
+            .map(|(name, _)| name.clone());
+        rows = rows.push(ui_text(own_name.unwrap_or_else(|| recipe.name())));
+        let label = |words: &'static str| {
+            ui_text(words)
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .width(DETAIL_LABEL_WIDTH)
+        };
+        let value = |words: String| {
+            ui_text(words)
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .width(TRANSFORM_VALUE_WIDTH)
+        };
+        let line = |words: &'static str, control: Element<'static, Message>| -> Element<'static, Message> {
+            row![label(words), control].spacing(8).align_y(Center).into()
+        };
+        let dragged = |words: &'static str,
+                       range: std::ops::RangeInclusive<f32>,
+                       now: f32,
+                       shown: String,
+                       make: fn(Recipe, f32) -> Recipe|
+         -> Element<'static, Message> {
             row![
-                ui_text("Length")
-                    .size(theme::text_size(DETAIL_TEXT_SIZE))
-                    .font(theme::small_font())
-                    .color(theme::TEXT_DIM)
-                    .width(DETAIL_LABEL_WIDTH),
-                slider,
-                ui_text(format!("{seconds:.2} s"))
-                    .size(theme::text_size(DETAIL_TEXT_SIZE))
-                    .width(TRANSFORM_VALUE_WIDTH),
+                label(words),
+                iced::widget::slider(range, now, move |value| {
+                    Message::TransitionRecipeChanged(make(recipe, value))
+                })
+                .step(0.01f32)
+                .on_release(Message::TransitionRecipeReleased),
+                value(shown),
             ]
             .spacing(8)
-            .align_y(Center),
+            .align_y(Center)
+            .into()
+        };
+        rows = rows.push(
+            row![label("Length"), slider, value(format!("{seconds:.2} s"))]
+                .spacing(8)
+                .align_y(Center),
         );
+        rows = rows.push(line(
+            "Motion",
+            recipe_choice(&Motion::ALL, recipe.motion, recipe, |recipe, motion| Recipe { motion, ..recipe }),
+        ));
+        rows = rows.push(line(
+            "Shape",
+            recipe_choice(&Shape::ALL, recipe.shape, recipe, |recipe, shape| Recipe { shape, ..recipe }),
+        ));
+        if recipe.motion.has_side() || recipe.shape.has_side() {
+            rows = rows.push(line(
+                "Comes in",
+                recipe_choice(&From::ALL, recipe.from, recipe, |recipe, from| Recipe { from, ..recipe }),
+            ));
+        }
+        if recipe.shape != Shape::None {
+            rows = rows.push(dragged(
+                "Edge",
+                0.0..=1.0,
+                recipe.softness,
+                format!("{:.0}%", recipe.softness * 100.0),
+                |recipe, softness| Recipe { softness, ..recipe },
+            ));
+        }
+        let fades = button(
+            ui_text(if recipe.dissolve { "Fades in" } else { "Doesn't fade" })
+                .size(theme::text_size(DETAIL_TEXT_SIZE)),
+        )
+        .style(if recipe.dissolve { theme::on } else { theme::normal })
+        .on_press(Message::TransitionRecipeSet(Recipe {
+            dissolve: !recipe.dissolve,
+            ..recipe
+        }));
+        rows = rows.push(line("Fade", fades.into()));
+        rows = rows.push(line(
+            "Dip",
+            recipe_choice(&Dip::ALL, recipe.dip, recipe, |recipe, dip| Recipe { dip, ..recipe }),
+        ));
+        rows = rows.push(dragged(
+            "Flash",
+            0.0..=1.0,
+            recipe.flash,
+            format!("{:.0}%", recipe.flash * 100.0),
+            |recipe, flash| Recipe { flash, ..recipe },
+        ));
+        rows = rows.push(dragged(
+            "Blur",
+            0.0..=MOST_BLUR,
+            recipe.blur,
+            format!("{:.0}%", recipe.blur / MOST_BLUR * 100.0),
+            |recipe, blur| Recipe { blur, ..recipe },
+        ));
+        rows = rows.push(line(
+            "Speed",
+            recipe_choice(&Ease::ALL, recipe.ease, recipe, |recipe, ease| Recipe { ease, ..recipe }),
+        ));
+        let named = !self.preset_name.trim().is_empty();
+        let name = iced::widget::text_input("Name it to keep it", &self.preset_name)
+            .on_input(Message::PresetNameChanged)
+            .on_submit_maybe(named.then_some(Message::PresetSaved))
+            .font(theme::body_font())
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .padding([4, 8]);
+        let keep = button(theme::display("Save as preset"))
+            .style(theme::normal)
+            .on_press_maybe(named.then_some(Message::PresetSaved));
+        rows = rows.push(row![name, keep].spacing(8).align_y(Center));
         rows.push(
             button(theme::display("Remove"))
                 .style(theme::normal)
@@ -1862,6 +1993,26 @@ struct Keying {
     /// It has one before the playhead, and after it, in the clip.
     before: bool,
     after: bool,
+}
+
+/// A list to pick one of a way in's settings from, `now` as it is in `recipe`: picking one
+/// sets the way in to what `make` makes of it.
+fn recipe_choice<T>(
+    list: &'static [T],
+    now: T,
+    recipe: Recipe,
+    make: fn(Recipe, T) -> Recipe,
+) -> Element<'static, Message>
+where
+    T: ToString + PartialEq + Clone + 'static,
+{
+    pick_list(list, Some(now), move |picked| {
+        Message::TransitionRecipeSet(make(recipe, picked))
+    })
+    .font(theme::body_font())
+    .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+    .width(Fill)
+    .into()
 }
 
 /// A small button with nothing on it but an icon in `ink`, for keyframes.

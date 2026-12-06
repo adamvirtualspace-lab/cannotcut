@@ -14,7 +14,7 @@ use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Rectangle, Size, mouse, wgpu};
 
 /// A 4x4 matrix and four vectors of four; see `Uniforms` in the shader.
-const UNIFORM_FLOATS: usize = 44;
+const UNIFORM_FLOATS: usize = 52;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * size_of::<f32>();
 /// The value 8-bit chroma samples take for "no colour", as sampled from a texture.
 const NEUTRAL_CHROMA: f32 = 128.0 / 255.0;
@@ -115,9 +115,15 @@ impl shader::Primitive for Composite {
                 frame_share,
                 corners,
                 opacity: framing.opacity() * reveal.fade,
-                // Without a wipe, every point of the frame passes.
-                wipe: reveal.wipe.map_or([0.0, 0.0, 1.0], |wipe| {
-                    [wipe.direction[0], wipe.direction[1], wipe.threshold]
+                // Without a shape, every point of the frame shows it.
+                mask: reveal.mask.map_or([0.0; 4], |mask| {
+                    let aspect = self.frame.0 as f32 / self.frame.1.max(1) as f32;
+                    [mask.shape.number() as f32, mask.progress, mask.softness, aspect]
+                }),
+                travel: reveal.mask.map_or([0.0; 2], |mask| mask.travel),
+                wash: reveal.wash.map_or([0.0; 4], |wash| {
+                    let [red, green, blue] = wash.color;
+                    [red, green, blue, wash.amount]
                 }),
                 grade: framing.1.uniforms(),
             };
@@ -162,8 +168,12 @@ struct Placed {
     /// corner from -1 to 1 across the picture to -1 to 1 across the frame (y up).
     corners: [f32; 6],
     opacity: f32,
-    /// A wipe's direction and threshold (see `Wipe`).
-    wipe: [f32; 3],
+    /// The shape it shows in during a way in: its number, how far grown, its softness, and
+    /// the frame's width over its height; then the way it travels (see `Mask`).
+    mask: [f32; 4],
+    travel: [f32; 2],
+    /// A colour its own go towards, and how far.
+    wash: [f32; 4],
     /// Its colour and filters, as `Grade::uniforms` gives them.
     grade: [f32; 8],
 }
@@ -381,11 +391,13 @@ impl Pipeline {
         uniforms[22..24].copy_from_slice(&placed.frame_share);
         uniforms[24] = placed.opacity;
         uniforms[25] = f32::from(u8::from(self.linear_target));
-        uniforms[28..31].copy_from_slice(&placed.wipe);
+        uniforms[28..32].copy_from_slice(&placed.mask);
         uniforms[32..40].copy_from_slice(&placed.grade);
         // For blurring and sharpening: the picture's height over its width, and a pixel's size.
         let (width, height) = (picture.width.max(1) as f32, picture.height.max(1) as f32);
         uniforms[40..43].copy_from_slice(&[height / width, 1.0 / width, 1.0 / height]);
+        uniforms[44..46].copy_from_slice(&placed.travel);
+        uniforms[48..52].copy_from_slice(&placed.wash);
         let mut bytes = [0; UNIFORM_BYTES];
         for (chunk, value) in bytes.chunks_exact_mut(size_of::<f32>()).zip(uniforms) {
             chunk.copy_from_slice(&value.to_ne_bytes());

@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::Mutex;
 
 use cannotcut_export::{Options as ExportOptions, Quality, Resolution};
+use cannotcut_timeline::Recipe;
 use serde_json::{Map, Value, json};
 
 use crate::theme::{self, Look, UiFont};
@@ -16,6 +17,7 @@ const SOUND_OUTPUT: &str = "sound_output";
 const EXPORT: &str = "export";
 const LAYOUT: &str = "layout";
 const APPEARANCE: &str = "appearance";
+const TRANSITIONS: &str = "transition_presets";
 const MEDIA_WIDTH: &str = "media_width";
 const DETAILS_WIDTH: &str = "details_width";
 const TIMELINE_SHARE: &str = "timeline_share";
@@ -54,6 +56,8 @@ pub struct Settings {
     pub layout: Layout,
     /// The accent colour and fonts chosen; as they start, unless chosen.
     pub look: Look,
+    /// Ways in kept under names of the user's own, in the order they were kept.
+    pub transition_presets: Vec<(String, Recipe)>,
 }
 
 impl Settings {
@@ -104,6 +108,16 @@ impl Settings {
                 settings.look.motion = motion;
             }
         }
+        if let Some(Value::Array(kept)) = saved.get(TRANSITIONS) {
+            settings.transition_presets = kept
+                .iter()
+                .filter_map(|preset| {
+                    let name = preset.get("name")?.as_str()?.trim();
+                    let recipe = Recipe::from_value(preset.get("recipe")?);
+                    (!name.is_empty()).then(|| (name.to_string(), recipe))
+                })
+                .collect();
+        }
         if let Some(layout) = saved.get(LAYOUT) {
             let size = |name: &str| {
                 let size = layout.get(name).and_then(Value::as_f64)? as f32;
@@ -147,6 +161,16 @@ impl Settings {
                 "motion": self.look.motion,
             }),
         );
+    }
+
+    /// Keeps the user's own ways in in the file.
+    pub fn save_transition_presets(&self) {
+        let kept: Vec<Value> = self
+            .transition_presets
+            .iter()
+            .map(|(name, recipe)| json!({ "name": name, "recipe": recipe.value() }))
+            .collect();
+        save(TRANSITIONS, Value::Array(kept));
     }
 
     /// Keeps the export choices in the file.

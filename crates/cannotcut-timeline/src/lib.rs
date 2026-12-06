@@ -26,7 +26,10 @@ pub use model::{
 pub use nest::{Nested, Projects, Shot, Sound, frame_to_sample};
 pub use transform::{Affine, Framing, Key, Keyframes, Property, Transform, transform_at};
 pub use title::{Title, TitleFont};
-pub use transition::{Reveal, Transition, TransitionKind, Wipe};
+pub use transition::{
+    Dip, Ease, GROUPS, MOST_BLUR, Mask, Motion, Phase, Preset, Recipe, Reveal, Shape, Side,
+    Transition, Wash, presets,
+};
 
 /// A timeline file could not be read or written.
 #[derive(Debug)]

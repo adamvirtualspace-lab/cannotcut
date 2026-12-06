@@ -7,7 +7,7 @@ use crate::Grade;
 use crate::nest::Nested;
 use crate::title::Title;
 use crate::transform::{Keyframes, Transform, transform_at};
-use crate::transition::{Reveal, Transition, progress};
+use crate::transition::{Phase, Transition, progress};
 
 /// No timeline is longer than this many frames; keeps frame arithmetic far from overflowing.
 pub(crate) const MAX_FRAMES: i64 = 1 << 40;
@@ -467,7 +467,7 @@ impl Track {
     /// The pictures of this track at `frame`, bottom first: the clip there, and while it comes
     /// in by a transition, the clip before it carrying on beneath it; each with how far into
     /// it the frame is and how much of it is seen.
-    pub(crate) fn pictures_at(&self, frame: i64) -> Vec<(&Clip, i64, Reveal)> {
+    pub(crate) fn pictures_at(&self, frame: i64) -> Vec<(&Clip, i64, Phase)> {
         let mut before: Option<(i64, &Clip)> = None;
         for (start, item) in self.placed() {
             if start > frame {
@@ -489,15 +489,15 @@ impl Track {
             }
             let offset = frame - start;
             let Some(transition) = clip.transition_in.filter(|way| offset < way.duration) else {
-                return vec![(clip, offset, Reveal::FULL)];
+                return vec![(clip, offset, Phase::FULL)];
             };
-            let coming = transition.kind.reveal(progress(&transition, offset));
+            let (going, coming) = transition.recipe.phases(progress(&transition, offset));
             let mut pictures = Vec::new();
             if let Some((before_start, before)) = before
                 .filter(|(before_start, before)| before_start + before.duration == start)
                 .filter(|(_, before)| before.enabled)
             {
-                pictures.push((before, frame - before_start, Reveal::FULL));
+                pictures.push((before, frame - before_start, going));
             }
             pictures.push((clip, offset, coming));
             return pictures;
@@ -653,7 +653,7 @@ impl Timeline {
 impl Timeline {
     /// The clips seen at `frame`, bottom track first, with how far into each the frame is and
     /// how much of each is seen.
-    pub(crate) fn pictures_at(&self, frame: i64) -> Vec<(&Clip, i64, Reveal)> {
+    pub(crate) fn pictures_at(&self, frame: i64) -> Vec<(&Clip, i64, Phase)> {
         self.tracks()
             .filter(|track| track.enabled && track.kind == TrackKind::Video)
             .flat_map(|track| track.pictures_at(frame))

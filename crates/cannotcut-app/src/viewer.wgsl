@@ -12,8 +12,9 @@ struct Uniforms {
     // x: how much of the layer is seen, 0 to 1. y: above zero when the target stores linear
     // light and encodes it again on write.
     opacity_and_target: vec4<f32>,
-    // During a wipe the layer shows where dot(xy, the point of the frame) is at most z.
-    wipe: vec4<f32>,
+    // During a way in, the shape the layer shows in (see `Mask::seen`): x its number, 0 for
+    // none; y how far it has grown; z its edge's softness; w the frame's width over its height.
+    mask: vec4<f32>,
     // Its colour (see `Grade::uniforms`): contrast, the brightness's shift of luma, saturation,
     // and the shift of Cb.
     grade_color: vec4<f32>,
@@ -21,6 +22,10 @@ struct Uniforms {
     grade_filters: vec4<f32>,
     // The picture's height over its width, and a pixel's width and height in texture units.
     picture: vec4<f32>,
+    // xy: the way a one-way shape travels, in the frame's units.
+    mask_travel: vec4<f32>,
+    // A colour (rgb) the layer's own go towards, and how far (a).
+    wash: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -104,16 +109,44 @@ fn graded(uv: vec2<f32>) -> vec3<f32> {
     return vec3<f32>(y * kept, chroma * kept + 0.5);
 }
 
+// How much of the layer the point `p` of the frame shows during a way in, 0 to 1: as
+// `Mask::seen` works it for an export.
+fn mask_seen(p: vec2<f32>) -> f32 {
+    let mask = uniforms.mask;
+    let shape = i32(mask.x + 0.5);
+    if shape == 0 {
+        return 1.0;
+    }
+    let aspect = mask.w;
+    let along = dot(uniforms.mask_travel.xy, p);
+    var reached = 0.0;
+    switch shape {
+        case 1: { reached = (along + 1.0) / 2.0; }
+        case 2: { reached = length(vec2<f32>(p.x * aspect, p.y)) / length(vec2<f32>(aspect, 1.0)); }
+        case 3: {
+            let angle = atan2(p.x * aspect, p.y);
+            reached = select(angle, angle + TAU, angle < 0.0) / TAU;
+        }
+        case 4: { reached = fract((along + 1.0) / 2.0 * 8.0); }
+        case 5: { reached = (abs(p.x) + abs(p.y)) / 2.0; }
+        case 6: { reached = abs(along); }
+        default: {}
+    }
+    let soft = max(mask.z, 0.001);
+    return clamp((mask.y * (1.0 + soft) - reached) / soft, 0.0, 1.0);
+}
+
 @fragment
 fn fragment(in: Corner) -> @location(0) vec4<f32> {
     // Sampled first: a texture is only sampled where every fragment around still runs.
     let yuv = graded(in.uv);
-    let seen = textureSampleLevel(alpha, smooth_sampler, in.uv, 0.0).r;
-    if dot(uniforms.wipe.xy, in.in_frame) > uniforms.wipe.z {
+    let seen = textureSampleLevel(alpha, smooth_sampler, in.uv, 0.0).r * mask_seen(in.in_frame);
+    if seen <= 0.0 {
         discard;
     }
     var rgb = (uniforms.to_rgb * vec4<f32>(yuv, 1.0)).rgb;
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    rgb = mix(rgb, uniforms.wash.rgb, uniforms.wash.a);
     if uniforms.opacity_and_target.y > 0.0 {
         rgb = srgb_to_linear(rgb);
     }
