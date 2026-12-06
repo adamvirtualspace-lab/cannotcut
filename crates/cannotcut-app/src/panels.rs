@@ -2322,10 +2322,16 @@ impl App {
 
     /// Along the bottom: what went wrong, if anything, and the readouts.
     fn status_line(&self) -> Element<'_, Message> {
-        let notice = self.notice.clone().map(|notice| {
+        // What went wrong, or else what an AI agent did last, in the accent colour.
+        let said = match (&self.notice, &self.agent_note) {
+            (Some(notice), _) => Some((notice.clone(), theme::DANGER)),
+            (None, Some(note)) => Some((note.clone(), theme::accent())),
+            (None, None) => None,
+        };
+        let notice = said.map(|(notice, color)| {
             ui_text(notice)
                 .size(theme::text_size(STATUS_TEXT_SIZE)).font(theme::small_font())
-                .color(theme::DANGER)
+                .color(color)
                 .wrapping(text::Wrapping::None)
         });
         let readout = container(

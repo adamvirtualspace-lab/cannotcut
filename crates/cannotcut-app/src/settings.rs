@@ -1,5 +1,7 @@
-//! What cannotcut remembers between runs, in `settings.json`: `%APPDATA%\cannotcut` on Windows,
-//! `$XDG_CONFIG_HOME/cannotcut` or `~/.config/cannotcut` elsewhere.
+//! What cannotcut remembers between runs, in `settings.json`, in the folder
+//! `cannotcut_control::settings_folder` gives: beside the program for a portable copy, else
+//! `%APPDATA%\cannotcut` on Windows, `$XDG_CONFIG_HOME/cannotcut` or `~/.config/cannotcut`
+//! elsewhere.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -263,12 +265,5 @@ fn read() -> Option<Map<String, Value>> {
 }
 
 fn path() -> Option<PathBuf> {
-    let folder = if cfg!(windows) {
-        PathBuf::from(std::env::var_os("APPDATA")?)
-    } else if let Some(config) = std::env::var_os("XDG_CONFIG_HOME") {
-        PathBuf::from(config)
-    } else {
-        PathBuf::from(std::env::var_os("HOME")?).join(".config")
-    };
-    Some(folder.join("cannotcut").join(FILE))
+    Some(cannotcut_control::settings_folder()?.join(FILE))
 }

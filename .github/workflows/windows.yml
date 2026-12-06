@@ -1,6 +1,6 @@
 # Builds cannotcut on a clean Windows machine for every push and pull request: checks that the
-# Rust licence list matches Cargo.lock, runs the tests, and packages the app with package.ps1.
-# The packaged folder is kept as a download on the run's page (Artifacts) for 30 days.
+# Rust licence list matches Cargo.lock, runs the tests, and packages the app with package.ps1:
+# a portable zip and an installer, kept as a download on the run's page (Artifacts) for 30 days.
 
 name: Windows
 
@@ -25,6 +25,9 @@ env:
   FFMPEG_ASSET: ffmpeg-n8.1-latest-win64-lgpl-shared-8.1.zip
   # The runner image has LLVM installed; ffmpeg-sys-next's bindgen needs its libclang.
   LIBCLANG_PATH: C:\Program Files\LLVM\bin
+  # Inno Setup, which makes the installer: this release, checked against its published digest.
+  INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_4/innosetup-6.7.4.exe
+  INNO_SHA256: a549929319f9120716677c685535ca4671e4b937b5fdc87e2585f32d8eb30e8c
 
 jobs:
   build:
@@ -65,6 +68,20 @@ jobs:
           (Join-Path $dir "bin") >> $env:GITHUB_PATH
           "Using $env:FFMPEG_ASSET ($actual)"
 
+      - name: Inno Setup
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $setup = Join-Path $env:RUNNER_TEMP "innosetup.exe"
+          Invoke-WebRequest -Uri $env:INNO_URL -OutFile $setup
+          $actual = (Get-FileHash $setup -Algorithm SHA256).Hash.ToLower()
+          if ($actual -ne $env:INNO_SHA256) { throw "Inno Setup is $actual, expected $env:INNO_SHA256" }
+          $dir = Join-Path $env:RUNNER_TEMP "inno"
+          Start-Process $setup -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/CURRENTUSER", "/SP-", "/DIR=$dir" -Wait
+          $iscc = Join-Path $dir "ISCC.exe"
+          if (-not (Test-Path $iscc)) { throw "Inno Setup did not install" }
+          "ISCC=$iscc" >> $env:GITHUB_ENV
+
       - name: Fetch crates
         run: cargo fetch --locked
 
@@ -81,6 +98,8 @@ jobs:
       - uses: actions/upload-artifact@v7
         with:
           name: cannotcut-windows-${{ github.sha }}
-          path: target/dist/cannotcut-*-windows/
+          path: |
+            target/dist/cannotcut-*-portable.zip
+            target/dist/cannotcut-*-setup.exe
           if-no-files-found: error
           retention-days: 30

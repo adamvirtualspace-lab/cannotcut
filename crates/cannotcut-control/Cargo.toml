@@ -1,0 +1,11 @@
+[package]
+name = "cannotcut-control"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+cannotcut-export.workspace = true
+cannotcut-media.workspace = true
+cannotcut-timeline.workspace = true
+serde_json.workspace = true

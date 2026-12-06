@@ -171,11 +171,7 @@ impl Session {
             .ok_or_else(|| Error("clip has no video stream".to_string()))?;
         let stream_index = stream.index();
         let time_base = raw_rational(stream.time_base());
-        let frame_rate = [stream.avg_frame_rate(), stream.rate()]
-            .into_iter()
-            .map(raw_rational)
-            .find(|rate| rate.num > 0 && rate.den > 0)
-            .unwrap_or(FALLBACK_FRAME_RATE);
+        let (frame_rate, frame_count) = timing(&input, &stream);
         let frame_time = ffi::AVRational {
             num: frame_rate.den,
             den: frame_rate.num,
@@ -183,11 +179,6 @@ impl Session {
         let start_pts = match stream.start_time() {
             ffi::AV_NOPTS_VALUE => 0,
             start => start,
-        };
-        let frame_count = match stream.frames() {
-            count if count > 0 => count as u64,
-            _ => unsafe { ffi::av_rescale_q(input.duration(), MICROSECONDS, frame_time) }.max(1)
-                as u64,
         };
         let keyframes = keyframe_times(&stream);
 
@@ -777,6 +768,25 @@ fn picture_bytes(picture: &frame::Video) -> usize {
     (0..picture.planes())
         .map(|plane| picture.data(plane).len())
         .sum()
+}
+
+/// A video stream's frame rate, and how many frames it holds, as far as the file says.
+pub(crate) fn timing(input: &format::context::Input, stream: &ffmpeg::Stream) -> (ffi::AVRational, u64) {
+    let frame_rate = [stream.avg_frame_rate(), stream.rate()]
+        .into_iter()
+        .map(raw_rational)
+        .find(|rate| rate.num > 0 && rate.den > 0)
+        .unwrap_or(FALLBACK_FRAME_RATE);
+    let frame_time = ffi::AVRational {
+        num: frame_rate.den,
+        den: frame_rate.num,
+    };
+    let frame_count = match stream.frames() {
+        count if count > 0 => count as u64,
+        _ => unsafe { ffi::av_rescale_q(input.duration(), MICROSECONDS, frame_time) }.max(1)
+            as u64,
+    };
+    (frame_rate, frame_count)
 }
 
 pub(crate) fn init() {

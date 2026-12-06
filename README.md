@@ -1,3 +1,5 @@
+<p align="center"><img src="crates/cannotcut-app/assets/icon-256.png" alt="" width="96"></p>
+
 <h1 align="center">cannotcut</h1>
 
 <p align="center">
@@ -18,8 +20,11 @@
 ## Get it
 
 1. Open the [latest build](https://github.com/adamvirtualspace-lab/cannotcut/actions/workflows/windows.yml?query=branch%3Amain) (pick the newest green run).
-2. Download **cannotcut-windows-…** under *Artifacts* and unzip it.
-3. Run `cannotcut.exe`. Keep the `.dll` files next to it.
+2. Download **cannotcut-windows-…** under *Artifacts* and unzip it. Inside are two ways to get cannotcut:
+   - **`cannotcut-…-setup.exe`**: the installer. No admin needed; it adds cannotcut to the Start menu (and the desktop, if you like) and to *Settings → Apps* for uninstalling.
+   - **`cannotcut-…-portable.zip`**: unzip it anywhere, even a USB stick, and run `cannotcut.exe`. It keeps its settings in its own folder and leaves nothing on the computer.
+
+Windows may warn that the installer is from an unknown publisher, because it isn't code-signed. Click *More info → Run anyway*.
 
 ## What it can do
 
@@ -42,6 +47,9 @@
 - Export to MP4, up to 4K
 - Save projects as `.otio` files, which other editors can open too
 
+**Let an AI agent edit**
+- Claude Code, opencode or any MCP client can add clips and text, trim, grade, animate, add transitions and keyframes, look at frames, and export (see [below](#let-an-ai-agent-edit))
+
 **Make it yours**
 - Move panels around, hide them, or drag them into their own windows
 - Pick your accent colour, font, and UI size in *Menu → Appearance*
@@ -63,6 +71,23 @@
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save |
 | <kbd>Ctrl</kbd>+<kbd>[</kbd> / <kbd>]</kbd> | Hide or show the left / right panel |
 | <kbd>Ctrl</kbd>+mouse wheel | Zoom the timeline |
+
+## Let an AI agent edit
+
+`cannotcut-mcp.exe` (next to `cannotcut.exe`) is an [MCP](https://modelcontextprotocol.io) server. Add it to your agent:
+
+- **Claude Code:** `claude mcp add cannotcut -- "C:\path\to\cannotcut-mcp.exe"`
+- **opencode:** in `opencode.json`:
+  ```json
+  { "mcp": { "cannotcut": { "type": "local", "command": ["C:\\path\\to\\cannotcut-mcp.exe"] } } }
+  ```
+
+Then ask it things like *"add intro.mp4, put a title over the first 3 seconds that types itself in, and make it warmer"*.
+
+- **With cannotcut open**, the agent edits what's in the window. You watch it happen, and <kbd>Ctrl</kbd>+<kbd>Z</kbd> undoes it. It doesn't save unless asked.
+- **With cannotcut closed**, it edits a `.otio` project file and saves after every change.
+
+The agent can only reach cannotcut from your own computer, never over the network.
 
 ## Build it yourself
 
@@ -109,7 +134,8 @@ The first build takes 10–15 minutes. After that it's quick.
 <summary><b>For developers</b></summary>
 
 - Run the tests: `cargo test --workspace`
-- Make a zip to share: `powershell -ExecutionPolicy Bypass -File package.ps1` (lands in `target\dist`)
+- Make the installer and portable zip: `powershell -ExecutionPolicy Bypass -File package.ps1` (lands in `target\dist`). The installer needs [Inno Setup 6](https://jrsoftware.org/isdl.php); without it you get just the zip
+- Changed the icon? Edit and run `python crates/cannotcut-app/assets/make_icon.py` (needs Pillow)
 - Changed dependencies? Update the licence list: `python crates/cannotcut-app/licences/rust_libraries.py`
 - Command-line options: a project or media files to open, `--at=<frame>`, `--play`, `--export=<file.mp4>`, `--no-sound`, `--cpu-viewer`
 - Set `CANNOTCUT_FRAME_LOG=<file>` to log how long each frame takes to draw
@@ -121,6 +147,9 @@ The first build takes 10–15 minutes. After that it's quick.
 | `crates/cannotcut-media` | Reading and writing video (FFmpeg) |
 | `crates/cannotcut-audio` | Mixing and playing sound |
 | `crates/cannotcut-export` | Exporting to MP4 |
+| `crates/cannotcut-control` | What AI agents can ask for, and how they reach the editor |
+| `crates/cannotcut-mcp` | The MCP server agents start |
+| `installer` | The Inno Setup script for the installer |
 
 </details>
 

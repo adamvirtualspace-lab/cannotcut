@@ -1,0 +1,365 @@
+//! The answers that only look: the project, a clip, what can be set, a media file.
+
+use std::path::Path;
+
+use cannotcut_timeline::{
+    Clip, Curve, Dip, Ease, Field, GROUPS, Grade, Keyed, Keyframes, MOST_BLUR, MOST_DISTANCE,
+    MOST_RADIUS, MOST_WIDTH, Motion, Order, Property, Section, Shape, Side, Slot, StyleProperty,
+    TEXT_PROPERTIES, Timeline, Title, TitleFont, TrackKind, Unit, presets, text_presets,
+};
+use serde_json::{Map, Value, json};
+
+use crate::Host;
+use crate::args::find;
+
+/// How things stand, as the answers that change them give it back.
+pub fn state(host: &dyn Host) -> Value {
+    let state = host.state();
+    let mut value = json!({
+        "mode": state.mode,
+        "path": state.path,
+        "saved": state.saved,
+        "undo": state.undo,
+        "redo": state.redo,
+    });
+    if let Some(playhead) = state.playhead {
+        value["playhead"] = json!(playhead);
+    }
+    if !state.inside.is_empty() {
+        value["inside_compound_clips"] = json!(state.inside);
+    }
+    value
+}
+
+/// The project and every track and clip in it, in brief.
+pub fn project(host: &dyn Host) -> Value {
+    let timeline = host.timeline();
+    let rate = timeline.rate();
+    let tracks: Vec<Value> = timeline
+        .tracks()
+        .enumerate()
+        .map(|(index, track)| {
+            let clips: Vec<Value> = track.clips().map(|(start, clip)| clip_brief(clip, start, track.kind)).collect();
+            json!({
+                "track": index,
+                "kind": kind_name(track.kind),
+                "name": track.name,
+                "magnetic": track.magnetic,
+                "muted": track.muted,
+                "end": track.duration(),
+                "clips": clips,
+            })
+        })
+        .collect();
+    json!({
+        "state": state(host),
+        "name": timeline.name,
+        "fps": rate.as_f64(),
+        "rate": [rate.num, rate.den],
+        "duration_frames": timeline.duration(),
+        "duration_seconds": seconds(timeline, timeline.duration()),
+        "light_angle": timeline.light(),
+        "tracks": tracks,
+        "notes": "Times are in frames of the project. Track 0 is the bottom (main) track; higher tracks cover lower ones. Clips are named by their number.",
+    })
+}
+
+fn kind_name(kind: TrackKind) -> &'static str {
+    match kind {
+        TrackKind::Video => "video",
+        TrackKind::Audio => "audio",
+    }
+}
+
+fn clip_kind(clip: &Clip, track: TrackKind) -> &'static str {
+    if clip.media.title.is_some() {
+        "text"
+    } else if clip.media.is_project() {
+        "compound"
+    } else {
+        kind_name(track)
+    }
+}
+
+fn seconds(timeline: &Timeline, frames: i64) -> f64 {
+    (frames as f64 / timeline.rate().as_f64() * 1000.0).round() / 1000.0
+}
+
+fn clip_brief(clip: &Clip, start: i64, track: TrackKind) -> Value {
+    let mut brief = json!({
+        "clip": clip.id.number(),
+        "name": clip.name,
+        "kind": clip_kind(clip, track),
+        "start": start,
+        "end": start + clip.duration,
+        "duration": clip.duration,
+    });
+    if let Some(title) = &clip.media.title {
+        brief["text"] = json!(title.text);
+    } else if let Some(path) = clip.media.path() {
+        brief["media"] = json!(path);
+    }
+    let mut has = Vec::new();
+    if !clip.transform.is_identity() || !clip.keyframes.is_empty() {
+        has.push("transform");
+    }
+    if !clip.grade.is_neutral() || !clip.grade_keys.is_empty() {
+        has.push("colour");
+    }
+    if clip.style.is_on() || !clip.style_keys.is_empty() {
+        has.push("style");
+    }
+    if !clip.animation.is_none() {
+        has.push("text_animation");
+    }
+    if clip.transition_in.is_some() {
+        has.push("transition");
+    }
+    if clip.speed != 1.0 {
+        has.push("speed");
+    }
+    if clip.volume != 1.0 {
+        has.push("volume");
+    }
+    if !has.is_empty() {
+        brief["has"] = json!(has);
+    }
+    brief
+}
+
+/// Everything about one clip.
+pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value, String> {
+    let (track, clip, start) = find(timeline, id)?;
+    let kind = timeline.track(track).map_or(TrackKind::Video, |track| track.kind);
+    let mut value = clip_brief(clip, start, kind);
+    value["track"] = json!(track);
+    value["source_start"] = json!(clip.source_start);
+    value["speed"] = json!(clip.speed);
+    value["volume"] = json!(clip.volume);
+    value["enabled"] = json!(clip.enabled);
+    value["transform"] = clip.transform.value();
+    value["colour"] = clip.grade.value();
+    value["style"] = clip.style.value();
+    if let Some(title) = &clip.media.title {
+        value["title"] = title.value();
+        value["text_animation"] = clip.animation.value();
+    }
+    if let Some(transition) = &clip.transition_in {
+        value["transition"] = json!({
+            "name": transition.recipe.name(),
+            "duration": transition.duration,
+            "recipe": transition.recipe.value(),
+        });
+    }
+    let mut keys = Map::new();
+    keys_of(&clip.keyframes, "transform", clip, start, &mut keys);
+    keys_of(&clip.style_keys, "style", clip, start, &mut keys);
+    keys_of(&clip.grade_keys, "colour", clip, start, &mut keys);
+    keys_of(&clip.animation_keys, "text", clip, start, &mut keys);
+    value["keyframes"] = Value::Object(keys);
+    value["notes"] = json!(
+        "Keyframes are [frame, value] pairs at frames of the project. A keyed number goes by its keyframes, not by the value set on the clip."
+    );
+    Ok(value)
+}
+
+/// `keyframes`' keyed numbers, by `family.name`, each a list of [frame, value] at frames of
+/// the project.
+fn keys_of<P: Keyed>(keyframes: &Keyframes<P>, family: &str, clip: &Clip, start: i64, into: &mut Map<String, Value>) {
+    for &property in P::EVERY {
+        if !keyframes.is_keyed(property) {
+            continue;
+        }
+        let keys: Vec<Value> = keyframes
+            .of(property)
+            .iter()
+            .map(|key| json!([start + clip.offset_of(key.at), key.value]))
+            .collect();
+        into.insert(format!("{family}.{}", property.key_name()), Value::Array(keys));
+    }
+}
+
+/// What can be set, for one `topic` or all of them.
+pub fn options(topic: &str) -> Result<Value, String> {
+    let mut all = Map::new();
+    let every = topic == "all";
+    let mut known = false;
+    if every || topic == "transform" {
+        known = true;
+        let numbers: Map<String, Value> = Property::ALL
+            .iter()
+            .map(|property| {
+                let about = match property {
+                    Property::X => "how far the centre moves right, as a share of the frame's width (0 centred)",
+                    Property::Y => "how far the centre moves down, as a share of the frame's height (0 centred)",
+                    Property::ScaleX => "width: 1 as fitted to the frame, 0.5 half",
+                    Property::ScaleY => "height: 1 as fitted to the frame, 0.5 half",
+                    Property::Rotation => "degrees, clockwise",
+                    Property::SkewX => "degrees the sides lean",
+                    Property::SkewY => "degrees the top and bottom lean",
+                    Property::Opacity => "0 unseen to 1 covering what is below",
+                };
+                (property.name().to_string(), json!(about))
+            })
+            .collect();
+        all.insert(
+            "transform".to_string(),
+            json!({
+                "numbers": numbers,
+                "neutral": cannotcut_timeline::Transform::IDENTITY.value(),
+                "set_with": "set_transform (\"scale\" sets both scale_x and scale_y); keyframes as \"transform.<name>\"",
+            }),
+        );
+    }
+    if every || topic == "colour" || topic == "color" {
+        known = true;
+        let sliders: Vec<Value> = Grade::SETTINGS
+            .iter()
+            .map(|setting| {
+                json!({
+                    "key": setting.key,
+                    "name": setting.name,
+                    "section": section_name(setting.section),
+                    "min": setting.min,
+                    "max": setting.max,
+                    "neutral": setting.neutral,
+                })
+            })
+            .collect();
+        all.insert(
+            "colour".to_string(),
+            json!({
+                "sliders": sliders,
+                "wheels": "three wheels, lift (shadows), gamma (midtones) and gain (highlights): [x, y] each within the unit circle; the direction is the hue pushed towards (0 degrees red, counter-clockwise), the length how strongly. Their brightness is the sliders lift_level, gamma_level and gain_level.",
+                "curves": "four curves, master, red, green and blue: up to 8 [x, y] points from 0 to 1, put in order, with ends at x 0 and 1 added when missing; [[0,0],[1,1]] leaves the picture as it is.",
+                "set_with": "set_grade; keyframes as \"colour.<key>\" (sliders only)",
+            }),
+        );
+    }
+    if every || topic == "style" {
+        known = true;
+        let numbers: Map<String, Value> = StyleProperty::ALL
+            .iter()
+            .map(|property| {
+                let (low, high) = property.range();
+                (property.name().to_string(), json!([low, high]))
+            })
+            .collect();
+        all.insert(
+            "style".to_string(),
+            json!({
+                "parts": {
+                    "shadow": "drop shadow under the picture: on, color [r,g,b] 0-255, opacity 0-1, distance, radius (how far it spreads past the edge), blur, angle (degrees clockwise from right), aim",
+                    "outline": "line round the outside: on, color, opacity, width",
+                    "inner_line": "line just inside the edge: on, color, opacity, width",
+                    "inner_shadow": "shadow cast inwards from the edge: as shadow",
+                },
+                "aim": "\"light\" follows the project's light angle (set_light), \"own\" uses the shadow's own angle, {\"clip\": n} falls the way clip n's shadow does",
+                "units": format!("distance (to {MOST_DISTANCE}), radius (to {MOST_RADIUS}), blur (to {}) and width (to {MOST_WIDTH}) are shares of the frame's height", StyleProperty::ShadowBlur.range().1),
+                "keyable_numbers": numbers,
+                "set_with": "set_style with any of the parts, each only what changes; keyframes as \"style.<name>\"",
+            }),
+        );
+    }
+    if every || topic == "text" {
+        known = true;
+        let fields: Map<String, Value> = Field::ALL
+            .iter()
+            .map(|field| {
+                let (low, high) = field.range();
+                (field.key().to_string(), json!([low, high]))
+            })
+            .collect();
+        let presets: Map<String, Value> = Slot::ALL
+            .iter()
+            .map(|slot| {
+                let names: Vec<&str> = text_presets(*slot).iter().map(|(name, _)| *name).collect();
+                (slot.key().to_string(), json!(names))
+            })
+            .collect();
+        let keyable: Vec<String> = TEXT_PROPERTIES.iter().map(|property| format!("text.{}", property.key_name())).collect();
+        all.insert(
+            "text".to_string(),
+            json!({
+                "title": {
+                    "fonts": TitleFont::ALL.iter().map(|font| font.key()).collect::<Vec<_>>(),
+                    "size": format!("height of a line as a share of the frame's height, {} to {}", Title::SIZES.start(), Title::SIZES.end()),
+                    "color": "\"#rrggbb\" or \"#rrggbbaa\"",
+                },
+                "animation": {
+                    "slots": "in (coming in: each unit starts as the animator says and ends at rest), out (going out: from rest to as it says), loop (swinging while shown)",
+                    "unit": Unit::ALL.iter().map(|unit| unit.key()).collect::<Vec<_>>(),
+                    "order": Order::ALL.iter().map(|order| order.key()).collect::<Vec<_>>(),
+                    "curve": Curve::ALL.iter().map(|curve| curve.key()).collect::<Vec<_>>(),
+                    "numbers": fields,
+                    "number_meanings": "duration: seconds the sweep takes; overlap: 0 one unit after another, 1 all together; move_x, move_y: shares of the frame's height; scale: 1 as it is; rotation: degrees; opacity: 0-1; blur: share of the frame's height",
+                    "presets": presets,
+                },
+                "keyable_numbers": keyable,
+                "set_with": "add_text, set_clip (words, font, size, colour), set_text_animation; keyframes as \"text.<slot>_<number>\"",
+            }),
+        );
+    }
+    if every || topic == "transitions" {
+        known = true;
+        let groups: Map<String, Value> = GROUPS
+            .iter()
+            .map(|group| {
+                let names: Vec<&str> = presets().iter().filter(|preset| preset.group == *group).map(|preset| preset.name).collect();
+                (group.to_string(), json!(names))
+            })
+            .collect();
+        all.insert(
+            "transitions".to_string(),
+            json!({
+                "presets": groups,
+                "recipe": {
+                    "motion": Motion::ALL.iter().map(|motion| motion.key()).collect::<Vec<_>>(),
+                    "shape": Shape::ALL.iter().map(|shape| shape.key()).collect::<Vec<_>>(),
+                    "from": Side::ALL.iter().map(|side| side.key()).collect::<Vec<_>>(),
+                    "ease": Ease::ALL.iter().map(|ease| ease.key()).collect::<Vec<_>>(),
+                    "dip": Dip::ALL.iter().map(|dip| dip.key()).collect::<Vec<_>>(),
+                    "dissolve": "true or false",
+                    "softness": "0 to 1, the shape's edge",
+                    "flash": "0 to 1",
+                    "blur": format!("0 to {MOST_BLUR}"),
+                },
+                "set_with": "set_transition on the clip coming in, with a preset's name or a recipe, and a duration in frames",
+            }),
+        );
+    }
+    if !known {
+        return Err(format!(
+            "topic \"{topic}\" is not one: transform, colour, style, text, transitions or all"
+        ));
+    }
+    Ok(Value::Object(all))
+}
+
+fn section_name(section: Section) -> &'static str {
+    match section {
+        Section::Basic => "basic",
+        Section::Tone => "light",
+        Section::Color => "colour",
+        Section::Bands => "colour bands (HSL)",
+        Section::Wheels => "wheels",
+        Section::Curves => "curves",
+        Section::Filters => "filters",
+    }
+}
+
+/// What a media file holds.
+pub fn media_info(path: &Path) -> Result<Value, String> {
+    let facts = cannotcut_media::probe(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let fps = f64::from(facts.frame_rate.num) / f64::from(facts.frame_rate.den.max(1));
+    Ok(json!({
+        "path": path,
+        "width": facts.width,
+        "height": facts.height,
+        "fps": fps,
+        "frames": facts.frame_count,
+        "seconds": (facts.frame_count as f64 / fps * 1000.0).round() / 1000.0,
+        "codec": facts.codec,
+        "has_sound": facts.has_sound,
+    }))
+}

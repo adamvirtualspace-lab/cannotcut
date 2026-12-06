@@ -6,6 +6,7 @@
 
 mod about;
 mod appearance;
+mod control;
 mod dock;
 mod fit;
 mod frame_meter;
@@ -225,8 +226,16 @@ fn own_title_bar() -> window::Settings {
             undecorated_shadow: true,
             ..Default::default()
         },
+        icon: window_icon(),
         ..window::Settings::default()
     }
+}
+
+/// The app's icon, for the taskbar and Alt+Tab: drawn by `assets/make_icon.py`.
+fn window_icon() -> Option<window::Icon> {
+    const SIDE: u32 = 64;
+    let pixels = include_bytes!("../assets/window-icon.rgba");
+    window::icon::from_rgba(pixels.to_vec(), SIDE, SIDE).ok()
 }
 
 /// A window for a panel taken out of the main one, to put on another screen.
@@ -299,6 +308,8 @@ struct Away {
 
 #[derive(Clone)]
 enum Message {
+    /// A request from another program, such as an AI agent (see `control`).
+    Control(control::Request),
     AddRequested,
     FilesChosen(Vec<PathBuf>),
     /// Start an empty project in place of this one.
@@ -994,6 +1005,10 @@ struct App {
     /// The selected text clip's animators being dragged, and the edit they make.
     animation_drag: Option<(TextAnimation, Edit)>,
     exporting: Option<Exporting>,
+    /// What an AI agent (see `control`) did last, shown in the status line.
+    agent_note: Option<String>,
+    /// How the last export ended, for a program asking.
+    export_outcome: Option<serde_json::Value>,
     /// The export choices are on show.
     export_dialog: bool,
     /// The About card, while it is open.
@@ -1075,6 +1090,8 @@ struct App {
 /// An export under way.
 struct Exporting {
     export: Export,
+    /// The film being made.
+    path: PathBuf,
     started: Instant,
     /// Frames made so far, of how many.
     done: i64,
@@ -1257,6 +1274,8 @@ impl App {
             titles: Vec::new(),
             posed_title: None,
             exporting: None,
+            export_outcome: None,
+            agent_note: None,
             export_dialog: false,
             about: None,
             compound_dialog: false,
@@ -1537,6 +1556,7 @@ impl App {
                     self.keep_layout();
                 }
                 settings::finish_writing();
+                control::forget_contact();
                 iced::exit()
             }
             None => Task::none(),
@@ -2765,6 +2785,7 @@ impl App {
                 return self.export(path);
             }
             Message::Exported(event) => self.export_event(event),
+            Message::Control(request) => return self.control(request),
             Message::ExportCancelled => {
                 if let Some(exporting) = &self.exporting {
                     exporting.export.cancel();
@@ -4558,6 +4579,11 @@ impl App {
 
     /// Starts making the timeline into a film at `path`, in the background.
     fn export(&mut self, path: PathBuf) -> Task<Message> {
+        self.export_with(path, self.settings.export)
+    }
+
+    /// Starts making the project into a film at `path`, with `options`.
+    fn export_with(&mut self, path: PathBuf, options: cannotcut_export::Options) -> Task<Message> {
         if self.exporting.is_some() {
             return Task::none();
         }
@@ -4567,14 +4593,15 @@ impl App {
         let export = Export::start(
             self.history.timeline().clone(),
             self.project_folder.clone(),
-            path,
-            self.settings.export,
+            path.clone(),
+            options,
             move |event| {
                 let _ = sender.unbounded_send(event);
             },
         );
         self.exporting = Some(Exporting {
             export,
+            path,
             started: Instant::now(),
             done: 0,
             total: self.history.timeline().duration(),
@@ -4624,6 +4651,19 @@ impl App {
                 exporting.total = total;
             }
             ExportEvent::Finished(result) => {
+                self.export_outcome = Some(match &result {
+                    Ok(summary) => serde_json::json!({
+                        "state": "finished",
+                        "path": summary.path,
+                        "frames": summary.frames,
+                        "seconds": (summary.took.as_secs_f64() * 10.0).round() / 10.0,
+                    }),
+                    Err(error) => serde_json::json!({
+                        "state": if error == "cancelled" { "cancelled" } else { "failed" },
+                        "path": exporting.path,
+                        "error": error,
+                    }),
+                });
                 self.notice = Some(match result {
                     Ok(summary) => format!(
                         "Exported {} in {:.0} s",
@@ -4717,6 +4757,7 @@ impl App {
 
     fn subscription(&self) -> Subscription<Message> {
         let mut subscriptions = vec![
+            control::subscription(),
             keyboard::listen().map(Message::Key),
             window::close_requests().map(Message::CloseRequested),
             time::every(MEMORY_REFRESH).map(|_| Message::MemoryTick),

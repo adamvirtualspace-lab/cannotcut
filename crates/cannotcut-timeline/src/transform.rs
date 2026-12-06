@@ -115,7 +115,7 @@ impl Transform {
         ])
     }
 
-    pub(crate) fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         Value::Object(
             Property::ALL
                 .iter()
@@ -126,7 +126,7 @@ impl Transform {
 
     /// A transform as kept in a file; what is missing is as it starts, and one that cannot be
     /// drawn is ignored.
-    pub(crate) fn from_value(value: &Value) -> Self {
+    pub fn from_value(value: &Value) -> Self {
         let number = |name: &str, default: f32| {
             value
                 .get(name)
@@ -419,7 +419,7 @@ impl<P: Keyed> Keyframes<P> {
     }
 
     /// As kept in a file: each keyed property's keys as pairs of frame and value.
-    pub(crate) fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         Value::Object(
             P::EVERY
                 .iter()
@@ -434,7 +434,7 @@ impl<P: Keyed> Keyframes<P> {
 
     /// Keyframes as kept in a file, put in order. Keys without a frame, a second key at the
     /// same frame, and values a picture cannot be drawn with are left out.
-    pub(crate) fn from_value(value: &Value) -> Self {
+    pub fn from_value(value: &Value) -> Self {
         let mut keyframes = Self::default();
         for &property in P::EVERY {
             let kept = value.get(property.key_name()).and_then(Value::as_array);

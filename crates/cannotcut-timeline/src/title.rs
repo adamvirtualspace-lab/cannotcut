@@ -24,7 +24,7 @@ impl TitleFont {
     }
 
     /// How a project file names the face.
-    pub(crate) fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Oswald => "oswald",
             Self::Antonio => "antonio",
@@ -32,7 +32,7 @@ impl TitleFont {
         }
     }
 
-    pub(crate) fn from_key(key: &str) -> Option<Self> {
+    pub fn from_key(key: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|font| font.key() == key)
     }
 }
@@ -72,7 +72,7 @@ impl Title {
     }
 
     /// As a generator's parameters in a project file.
-    pub(crate) fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         let [red, green, blue, alpha] = self.color;
         json!({
             "text": self.text,
@@ -83,7 +83,7 @@ impl Title {
     }
 
     /// From a generator's parameters; whatever is missing or unusable takes its default.
-    pub(crate) fn from_value(value: &Value) -> Self {
+    pub fn from_value(value: &Value) -> Self {
         let mut title = Self::new(value.get("text").and_then(Value::as_str).unwrap_or_default());
         if let Some(font) = value.get("font").and_then(Value::as_str).and_then(TitleFont::from_key)
         {

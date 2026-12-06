@@ -1,0 +1,373 @@
+//! The tools offered, as MCP lists them: names, what they do, and their arguments.
+
+use std::sync::LazyLock;
+
+use serde_json::{Value, json};
+
+/// Every tool, as MCP's `tools/list` gives them.
+pub fn tools() -> &'static Value {
+    static TOOLS: LazyLock<Value> = LazyLock::new(build);
+    &TOOLS
+}
+
+/// Refuses a tool there is not, and arguments it does not take.
+pub fn check(tool: &str, args: &Value) -> Result<(), String> {
+    let found = tools()
+        .as_array()
+        .and_then(|tools| tools.iter().find(|one| one["name"] == tool))
+        .ok_or_else(|| format!("there is no tool \"{tool}\""))?;
+    let empty = serde_json::Map::new();
+    let properties = found["inputSchema"]["properties"].as_object().unwrap_or(&empty);
+    for key in args.as_object().into_iter().flat_map(|args| args.keys()) {
+        if !properties.contains_key(key) {
+            let known: Vec<&str> = properties.keys().map(String::as_str).collect();
+            return Err(format!(
+                "{tool} takes no \"{key}\"; it takes {}",
+                if known.is_empty() { "nothing".to_string() } else { known.join(", ") }
+            ));
+        }
+    }
+    for needed in found["inputSchema"]["required"].as_array().into_iter().flatten() {
+        let needed = needed.as_str().unwrap_or_default();
+        if args.get(needed).is_none_or(Value::is_null) {
+            return Err(format!("{tool} needs \"{needed}\""));
+        }
+    }
+    Ok(())
+}
+
+fn tool(name: &str, description: &str, properties: Value, required: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "description": description,
+        "inputSchema": {
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        },
+    })
+}
+
+fn int(about: &str) -> Value {
+    json!({ "type": "integer", "description": about })
+}
+
+fn number(about: &str) -> Value {
+    json!({ "type": "number", "description": about })
+}
+
+fn text(about: &str) -> Value {
+    json!({ "type": "string", "description": about })
+}
+
+fn flag(about: &str) -> Value {
+    json!({ "type": "boolean", "description": about })
+}
+
+fn one_of(words: &[&str], about: &str) -> Value {
+    json!({ "type": "string", "enum": words, "description": about })
+}
+
+fn object(about: &str) -> Value {
+    json!({ "type": "object", "description": about })
+}
+
+fn clip() -> Value {
+    int("The clip's number, from get_project")
+}
+
+fn build() -> Value {
+    Value::Array(vec![
+        tool(
+            "get_project",
+            "Shows the project open in cannotcut: its frame rate, length, and every track and clip (each clip's number, start and end frame, what it plays). Start here. Also says whether cannotcut's window is being edited live or a project file directly, and whether there is unsaved work.",
+            json!({}),
+            &[],
+        ),
+        tool(
+            "get_clip",
+            "Shows everything about one clip: transform, colour grade, shadows and lines, text and its animation, transition, speed, volume and keyframes.",
+            json!({ "clip": clip() }),
+            &["clip"],
+        ),
+        tool(
+            "list_options",
+            "Lists what can be set and the ranges: transform numbers, colour sliders, wheels and curves, shadow and line settings, fonts and text animation presets, transition presets and recipes, and the names keyframes go by.",
+            json!({ "topic": one_of(&["all", "transform", "colour", "style", "text", "transitions"], "Only this part; all when left out") }),
+            &[],
+        ),
+        tool(
+            "media_info",
+            "Reads a video file without adding it: its size, frame rate, number of frames, length and whether it has sound.",
+            json!({ "path": text("The file's full path") }),
+            &["path"],
+        ),
+        tool(
+            "render_frame",
+            "Draws a frame of the project as the exported film would show it, and gives it as a picture to look at: use it to check an edit.",
+            json!({
+                "frame": int("The frame to draw; the playhead's (or 0) when left out"),
+                "size": int("The picture's longest side in pixels, 64 to 1920; 960 when left out"),
+            }),
+            &[],
+        ),
+        tool(
+            "add_media",
+            "Adds all of a video file as a clip. On the main track (0) at its end unless told otherwise. The first clip in an empty project sets the project's frame rate. Gives the new clip's number.",
+            json!({
+                "path": text("The video file's full path (or one relative to the project's file)"),
+                "track": int("The track to put it on; 0, the main track, when left out"),
+                "at": int("The frame it starts at; the end of the track when left out"),
+                "mode": one_of(&["insert", "overwrite"], "insert pushes what is there later; overwrite cuts it away. Insert on magnetic tracks, overwrite on others, when left out"),
+            }),
+            &["path"],
+        ),
+        tool(
+            "add_text",
+            "Adds a text clip, above the main track on the first video track with room (a new track if none) unless told which. Gives the new clip's number.",
+            json!({
+                "text": text("The words; new lines make more lines"),
+                "at": int("The frame it starts at; the playhead's (or 0) when left out"),
+                "duration": int("Its length in frames; 3 seconds when left out"),
+                "track": int("The track to put it on"),
+                "font": text("oswald, antonio or anton_sc"),
+                "size": number("A line's height as a share of the frame's height, 0.02 to 0.5; 0.12 when left out"),
+                "color": text("\"#rrggbb\" or \"#rrggbbaa\"; white when left out"),
+            }),
+            &["text"],
+        ),
+        tool(
+            "add_track",
+            "Adds an empty track. Higher tracks cover lower ones.",
+            json!({
+                "kind": one_of(&["video", "audio"], "video when left out"),
+                "index": int("Where in the stack, 0 the bottom; on top when left out"),
+                "name": text("Its name"),
+            }),
+            &[],
+        ),
+        tool(
+            "remove_track",
+            "Takes a track away, with its clips.",
+            json!({ "track": int("The track's index") }),
+            &["track"],
+        ),
+        tool(
+            "set_track",
+            "Mutes a track's sound or lets it be heard, or makes it magnetic (clips close up around edits) or free.",
+            json!({
+                "track": int("The track's index"),
+                "muted": flag("Silence its sound"),
+                "magnetic": flag("Clips keep together"),
+            }),
+            &["track"],
+        ),
+        tool(
+            "move_clip",
+            "Moves a clip to another frame or track. \"at\" counts as if the clip had already been taken out.",
+            json!({
+                "clip": clip(),
+                "at": int("The frame it should start at"),
+                "track": int("The track to move it to; its own when left out"),
+                "mode": one_of(&["insert", "overwrite"], "As add_media"),
+                "ripple": flag("Close the gap it leaves; true on magnetic tracks when left out"),
+            }),
+            &["clip", "at"],
+        ),
+        tool(
+            "trim_clip",
+            "Moves a clip's start or end edge by some frames: positive later, negative earlier. Moving the start later or the end earlier makes it shorter.",
+            json!({
+                "clip": clip(),
+                "edge": one_of(&["start", "end"], "Which edge"),
+                "frames": int("How far, positive later"),
+                "ripple": flag("Move what follows along; true on magnetic tracks when left out"),
+            }),
+            &["clip", "edge", "frames"],
+        ),
+        tool(
+            "split_clip",
+            "Cuts a clip in two at a frame. Gives the second half's number.",
+            json!({ "clip": clip(), "at": int("The frame the second half starts at") }),
+            &["clip", "at"],
+        ),
+        tool(
+            "delete_clips",
+            "Takes clips off the timeline.",
+            json!({
+                "clips": { "type": "array", "items": { "type": "integer" }, "description": "The clips' numbers" },
+                "ripple": flag("Close the gaps; true on magnetic tracks when left out"),
+            }),
+            &["clips"],
+        ),
+        tool(
+            "set_clip",
+            "Changes a clip's volume or speed, or a text clip's words, font, size and colour.",
+            json!({
+                "clip": clip(),
+                "volume": number("0 silent, 1 as recorded, 2 twice as loud"),
+                "speed": number("0.1 to 10: 2 twice as fast. The clip gets shorter or longer to match"),
+                "text": text("A text clip's words"),
+                "font": text("oswald, antonio or anton_sc"),
+                "size": number("0.02 to 0.5"),
+                "color": text("\"#rrggbb\" or \"#rrggbbaa\""),
+            }),
+            &["clip"],
+        ),
+        tool(
+            "set_transform",
+            "Places a clip's picture in the frame: move, scale, rotate, skew and fade it. Give only what changes. Numbers with keyframes go by them instead: use set_keyframe for those.",
+            json!({
+                "clip": clip(),
+                "x": number("Moves right, as a share of the frame's width (0 centred, 0.5 half a frame right)"),
+                "y": number("Moves down, as a share of the frame's height"),
+                "scale": number("Width and height both: 1 fitted to the frame, 0.5 half"),
+                "scale_x": number("Width"),
+                "scale_y": number("Height"),
+                "rotation": number("Degrees clockwise"),
+                "skew_x": number("Degrees the sides lean"),
+                "skew_y": number("Degrees the top and bottom lean"),
+                "opacity": number("0 to 1"),
+                "reset": flag("Start from fitted and centred"),
+            }),
+            &["clip"],
+        ),
+        tool(
+            "set_grade",
+            "Colour-grades a clip: exposure, contrast, saturation, tones, hue, HSL per colour band, blur, sharpen, vignette (sliders by key: list_options topic colour lists them), lift/gamma/gain wheels and RGB curves. Give only what changes.",
+            json!({
+                "clip": clip(),
+                "settings": object("Sliders by key, such as {\"exposure\": 0.5, \"saturation\": 1.2}"),
+                "wheels": object("Any of lift, gamma, gain as [x, y] in the unit circle, towards the hue to push"),
+                "curves": object("Any of master, red, green, blue as up to 8 [x, y] points from 0 to 1 (ends at x 0 and 1 are added when missing), such as [[0,0],[0.25,0.2],[0.75,0.8],[1,1]]"),
+                "reset": flag("Start from no grade, taking away the colour keyframes too"),
+            }),
+            &["clip"],
+        ),
+        tool(
+            "set_style",
+            "Gives a clip (or text) a drop shadow, outline, inner line or inner shadow. Give only what changes in each part; a part given is turned on unless \"on\": false. Parts: shadow and inner_shadow {on, color [r,g,b], opacity, distance, radius, blur, angle, aim}, outline and inner_line {on, color, opacity, width}. Distances are shares of the frame's height (0.02 is small); aim \"light\" follows the project's light angle, \"own\" uses angle, {\"clip\": n} copies clip n's direction.",
+            json!({
+                "clip": clip(),
+                "shadow": object("Drop shadow"),
+                "outline": object("Line round the outside"),
+                "inner_line": object("Line just inside the edge"),
+                "inner_shadow": object("Shadow inside the edge"),
+                "reset": flag("Start from none"),
+            }),
+            &["clip"],
+        ),
+        tool(
+            "set_text_animation",
+            "Animates a text clip per character, word or line: an in animator (coming in), out (going out) and loop (while shown). Pick a preset (list_options topic text) and/or set the animator's numbers: unit, order, curve, duration (seconds), overlap, move_x, move_y, scale, rotation, opacity, blur.",
+            json!({
+                "clip": clip(),
+                "slot": one_of(&["in", "out", "loop"], "Which animator"),
+                "preset": text("A preset's name, such as Typewriter"),
+                "animator": object("Numbers and words to set, over the preset or the animator there, such as {\"unit\": \"word\", \"duration\": 0.8}"),
+                "remove": flag("Take this animator away"),
+            }),
+            &["clip", "slot"],
+        ),
+        tool(
+            "set_transition",
+            "Gives a clip a transition in from the clip before it on its track (or takes it away). Pick a preset (list_options topic transitions) and/or a recipe; the duration is in frames.",
+            json!({
+                "clip": clip(),
+                "preset": text("A preset's name, such as \"Cross dissolve\""),
+                "recipe": object("Recipe fields to set: motion, shape, from, softness, dissolve, dip, flash, blur, ease"),
+                "duration": int("Its length in frames; 1 second when left out"),
+                "remove": flag("Take the transition away"),
+            }),
+            &["clip"],
+        ),
+        tool(
+            "set_keyframe",
+            "Puts a keyframe on a clip's number at a frame; between keyframes the number moves smoothly. Names: transform.<x|y|scale_x|scale_y|rotation|skew_x|skew_y|opacity>, style.<shadow_opacity|shadow_distance|...>, colour.<slider key>, text.<in|out|loop>_<number>. Once a number has keyframes it goes by them.",
+            json!({
+                "clip": clip(),
+                "property": text("Such as transform.x or colour.exposure"),
+                "frame": int("A frame of the project, within the clip"),
+                "value": number("The value there"),
+            }),
+            &["clip", "property", "frame", "value"],
+        ),
+        tool(
+            "remove_keyframe",
+            "Takes away a keyframe of a clip's number, or all of them. When the last goes, the number keeps the value it had there.",
+            json!({
+                "clip": clip(),
+                "property": text("As set_keyframe"),
+                "frame": int("The keyframe's frame"),
+                "all": flag("Take all of this number's keyframes away"),
+            }),
+            &["clip", "property"],
+        ),
+        tool(
+            "set_light",
+            "Turns the project's light: the way shadows aimed at the light fall, in degrees clockwise from right (45 is down and right).",
+            json!({ "angle": number("Degrees, -180 to 180") }),
+            &["angle"],
+        ),
+        tool("undo", "Takes back the last change, as Ctrl+Z in cannotcut.", json!({}), &[]),
+        tool("redo", "Makes the last change taken back again.", json!({}), &[]),
+        tool(
+            "save",
+            "Saves the project to its file, or to a new one.",
+            json!({ "path": text("A .otio file to save to; the project's own file when left out") }),
+            &[],
+        ),
+        tool(
+            "open_project",
+            "Opens a project file (.otio) in place of the open one, which must have no unsaved work.",
+            json!({ "path": text("The .otio file's full path") }),
+            &["path"],
+        ),
+        tool(
+            "new_project",
+            "Starts a new, empty project in place of the open one, which must have no unsaved work.",
+            json!({
+                "path": text("A .otio file to save it to straight away"),
+                "name": text("Its name"),
+            }),
+            &[],
+        ),
+        tool(
+            "export",
+            "Starts making the project into an MP4 film; check on it with export_status.",
+            json!({
+                "path": text("The .mp4 file to make"),
+                "resolution": text("\"original\", or the shorter side in pixels such as \"1080\" or \"720\""),
+                "quality": one_of(&["lower", "recommended", "higher"], "The bit rate"),
+            }),
+            &["path"],
+        ),
+        tool("export_status", "Says how the last export is getting on, or how it ended.", json!({}), &[]),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_tool_is_named_once_and_lists_what_it_needs() {
+        let tools = tools().as_array().unwrap();
+        let mut names: Vec<&str> = tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        names.sort_unstable();
+        let count = names.len();
+        names.dedup();
+        assert_eq!(names.len(), count);
+        for tool in tools {
+            let properties = tool["inputSchema"]["properties"].as_object().unwrap();
+            for needed in tool["inputSchema"]["required"].as_array().unwrap() {
+                assert!(properties.contains_key(needed.as_str().unwrap()), "{tool}");
+            }
+        }
+        assert!(check("set_grade", &json!({ "clip": 1, "curves": {} })).is_ok());
+        assert!(check("set_grade", &json!({ "clip": 1, "curve": {} })).is_err());
+        assert!(check("set_grade", &json!({})).is_err());
+        assert!(check("no_such_tool", &json!({})).is_err());
+    }
+}

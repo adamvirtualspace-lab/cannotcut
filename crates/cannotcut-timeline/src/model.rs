@@ -249,6 +249,19 @@ pub const LIGHT: f32 = 45.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClipId(pub(crate) u64);
 
+impl ClipId {
+    /// The number it goes by outside the editor, such as for another program editing the
+    /// project; it names the same clip until the project is opened again.
+    pub fn number(self) -> u64 {
+        self.0
+    }
+
+    /// The clip a number names (see [`number`](Self::number)), if there is one by it.
+    pub fn from_number(number: u64) -> Self {
+        Self(number)
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct Clip {
     pub id: ClipId,

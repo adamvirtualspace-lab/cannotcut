@@ -71,6 +71,49 @@ mod windows {
         set(DWMWA_CAPTION_COLOR, colorref(theme::WINDOW));
         set(DWMWA_BORDER_COLOR, colorref(theme::WINDOW));
         set(DWMWA_TEXT_COLOR, colorref(theme::TEXT));
+        give_icon(window);
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn LoadImageW(instance: isize, name: *const u16, kind: u32, width: i32, height: i32, flags: u32)
+        -> isize;
+        fn GetSystemMetrics(index: i32) -> i32;
+        fn SendMessageW(window: isize, message: u32, wparam: usize, lparam: isize) -> isize;
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> isize;
+    }
+
+    /// Gives the window the program's own icon (see `build.rs`), at the sizes the taskbar and
+    /// Alt+Tab (big) and the window (small) want, drawn for each size rather than scaled.
+    fn give_icon(window: isize) {
+        // From winuser.h.
+        const IMAGE_ICON: u32 = 1;
+        const LR_SHARED: u32 = 0x8000;
+        const WM_SETICON: u32 = 0x0080;
+        const ICON_SMALL: usize = 0;
+        const ICON_BIG: usize = 1;
+        const SM_CXICON: i32 = 11;
+        const SM_CYICON: i32 = 12;
+        const SM_CXSMICON: i32 = 49;
+        const SM_CYSMICON: i32 = 50;
+        // The icon's resource number, as winresource gives it.
+        const ICON_RESOURCE: usize = 1;
+        // SAFETY: the window is the app's own and open while this runs; the icon is the
+        // program's own resource, loaded shared, so it lives as long as the program.
+        unsafe {
+            let program = GetModuleHandleW(std::ptr::null());
+            for (which, width, height) in [(ICON_BIG, SM_CXICON, SM_CYICON), (ICON_SMALL, SM_CXSMICON, SM_CYSMICON)] {
+                let name = ICON_RESOURCE as *const u16;
+                let icon = LoadImageW(program, name, IMAGE_ICON, GetSystemMetrics(width), GetSystemMetrics(height), LR_SHARED);
+                if icon != 0 {
+                    SendMessageW(window, WM_SETICON, which, icon);
+                }
+            }
+        }
     }
 
     /// A window whose maximise button Windows is told about.

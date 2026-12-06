@@ -9,7 +9,7 @@ use ffmpeg::software::scaling;
 use ffmpeg::{Dictionary, Packet, codec, decoder, encoder, ffi, format, frame, media};
 use ffmpeg_next as ffmpeg;
 
-use crate::session::{DecoderSource, Device, HARDWARE, init, raw_rational};
+use crate::session::{DecoderSource, Device, HARDWARE, init, raw_rational, timing};
 use crate::{CHANNELS, Colors, Error, Matrix};
 
 /// Video encoders tried in turn: the graphics card's own first, then the system's, then one
@@ -45,6 +45,48 @@ pub fn picture_size(path: &Path) -> Result<(u32, u32), Error> {
     Ok((width.max(0) as u32, height.max(0) as u32))
 }
 
+/// What a media file holds, as far as it says without being decoded.
+#[derive(Clone, Debug)]
+pub struct MediaFacts {
+    pub width: u32,
+    pub height: u32,
+    /// Frames per second as a fraction.
+    pub frame_rate: crate::Ratio,
+    /// As a clip of it is made in the editor.
+    pub frame_count: u64,
+    /// The pictures' codec.
+    pub codec: String,
+    pub has_sound: bool,
+}
+
+/// What a media file with pictures holds; refused for a file without any.
+pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
+    init();
+    let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
+    let stream = input
+        .streams()
+        .best(media::Type::Video)
+        .ok_or_else(|| Error("the file has no pictures".to_string()))?;
+    let (frame_rate, frame_count) = timing(&input, &stream);
+    let parameters = stream.parameters();
+    let (width, height) = unsafe {
+        let parameters = parameters.as_ptr();
+        ((*parameters).width, (*parameters).height)
+    };
+    let codec = decoder::find(parameters.id()).map_or_else(|| format!("{:?}", parameters.id()), |codec| codec.name().to_string());
+    Ok(MediaFacts {
+        width: width.max(0) as u32,
+        height: height.max(0) as u32,
+        frame_rate: crate::Ratio {
+            num: frame_rate.num,
+            den: frame_rate.den,
+        },
+        frame_count,
+        codec,
+        has_sound: input.streams().best(media::Type::Audio).is_some(),
+    })
+}
+
 /// What the film is like.
 #[derive(Clone, Copy, Debug)]
 pub struct FilmFormat {
@@ -77,6 +119,84 @@ impl FilmPicture {
         };
         picture.clear();
         picture
+    }
+
+    /// A black picture `width` by `height` (each made even), to draw a frame into without a
+    /// film being written.
+    pub fn blank(width: u32, height: u32) -> Self {
+        Self::new(Pixel::YUV420P, (width & !1).max(2), (height & !1).max(2))
+    }
+
+    /// A black picture of this one's size and form.
+    pub fn blank_like(&self) -> Self {
+        Self::new(self.frame.format(), self.frame.width(), self.frame.height())
+    }
+
+    /// Its width and height in pixels.
+    pub fn size(&self) -> (u32, u32) {
+        (self.frame.width(), self.frame.height())
+    }
+
+    /// The picture as a JPEG file, in full-range colours as JPEG has them.
+    pub fn to_jpeg(&self) -> Result<Vec<u8>, Error> {
+        init();
+        let (width, height) = self.size();
+        let mut full = frame::Video::new(Pixel::YUVJ420P, width, height);
+        let nv12 = self.frame.format() == Pixel::NV12;
+        let luma = |value: u8| ((f32::from(value) - 16.0) * 255.0 / 219.0).round().clamp(0.0, 255.0) as u8;
+        let chroma = |value: u8| ((f32::from(value) - 128.0) * 255.0 / 224.0 + 128.0).round().clamp(0.0, 255.0) as u8;
+        let (stride, to_stride) = (self.frame.stride(0), full.stride(0));
+        for row in 0..height as usize {
+            let from = &self.frame.data(0)[row * stride..][..width as usize];
+            let to = &mut full.data_mut(0)[row * to_stride..][..width as usize];
+            for (to, from) in to.iter_mut().zip(from) {
+                *to = luma(*from);
+            }
+        }
+        let (chroma_width, chroma_height) = (width as usize / 2, height as usize / 2);
+        for (plane, which) in [(1, 0), (2, 1)] {
+            let to_stride = full.stride(plane);
+            for row in 0..chroma_height {
+                for column in 0..chroma_width {
+                    let value = if nv12 {
+                        self.frame.data(1)[row * self.frame.stride(1) + column * 2 + which]
+                    } else {
+                        self.frame.data(plane)[row * self.frame.stride(plane) + column]
+                    };
+                    full.data_mut(plane)[row * to_stride + column] = chroma(value);
+                }
+            }
+        }
+        let codec = encoder::find(codec::Id::MJPEG).ok_or_else(|| Error("no JPEG encoder".to_string()))?;
+        let mut video = codec::Context::new_with_codec(codec)
+            .encoder()
+            .video()
+            .map_err(|error| Error::new("set up JPEG encoder", error))?;
+        video.set_width(width);
+        video.set_height(height);
+        video.set_format(Pixel::YUVJ420P);
+        video.set_time_base(ffmpeg::Rational::new(1, 25));
+        video.set_flags(codec::Flags::QSCALE);
+        unsafe {
+            let context = video.as_mut_ptr();
+            // Good quality for a picture to look at: 2 is best, 31 worst.
+            (*context).global_quality = 3 * ffi::FF_QP2LAMBDA;
+            (*context).color_range = ffi::AVColorRange::AVCOL_RANGE_JPEG;
+        }
+        let mut opened = video
+            .open_as(codec)
+            .map_err(|error| Error::new("open JPEG encoder", error))?;
+        full.set_pts(Some(0));
+        unsafe {
+            (*full.as_mut_ptr()).quality = 3 * ffi::FF_QP2LAMBDA;
+        }
+        opened.send_frame(&full).map_err(|error| Error::new("encode JPEG", error))?;
+        opened.send_eof().map_err(|error| Error::new("encode JPEG", error))?;
+        let mut packet = Packet::empty();
+        opened
+            .receive_packet(&mut packet)
+            .map_err(|error| Error::new("encode JPEG", error))?;
+        Ok(packet.data().map(<[u8]>::to_vec).unwrap_or_default())
     }
 
     /// Fills the picture with packed 4:2:0 planes of its own size: `luma`, a (Cb, Cr) pair per

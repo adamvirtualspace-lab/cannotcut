@@ -128,7 +128,7 @@ impl Style {
 
     /// As kept in a file. A shadow following another clip names that clip's place in its
     /// project (see `Timeline::to_otio`).
-    pub(crate) fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         let shadow = |shadow: &Shadow| {
             let aim = match shadow.aim {
                 Aim::Own => json!("own"),
@@ -159,7 +159,7 @@ impl Style {
 
     /// A style as kept in a file; what is missing is as it starts, and what is out of range is
     /// brought within it.
-    pub(crate) fn from_value(value: &Value) -> Self {
+    pub fn from_value(value: &Value) -> Self {
         let number = |value: &Value, name: &str, start: f32| {
             value
                 .get(name)

@@ -8,6 +8,8 @@
 
 use std::f32::consts::TAU;
 
+use serde_json::{Value, json};
+
 /// The most points a curve has, its two ends among them.
 pub const MOST_POINTS: usize = 8;
 
@@ -294,6 +296,61 @@ impl Grade {
         wheels: [Wheel::NEUTRAL; 3],
         curves: [Curve::STRAIGHT; 4],
     };
+
+    /// As kept in a file: the sliders moved from neutral, by their keys, and the wheels'
+    /// colours and the curves' points when any are moved; what is missing reads back as
+    /// neutral.
+    pub fn value(&self) -> Value {
+        let mut settings: serde_json::Map<String, Value> = Self::SETTINGS
+            .iter()
+            .filter(|setting| setting.get(self) != setting.neutral)
+            .map(|setting| {
+                let value = (f64::from(setting.get(self)) * 1000.0).round() / 1000.0;
+                (setting.key.to_string(), json!(value))
+            })
+            .collect();
+        if self.wheels.iter().any(|wheel| wheel.x != 0.0 || wheel.y != 0.0) {
+            let wheels: Vec<Value> = self.wheels.iter().map(|wheel| json!([wheel.x, wheel.y])).collect();
+            settings.insert("wheels".to_string(), Value::Array(wheels));
+        }
+        if self.curves.iter().any(|curve| !curve.is_straight()) {
+            let curves: Vec<Value> = self.curves.iter().map(|curve| json!(curve.points())).collect();
+            settings.insert("curves".to_string(), Value::Array(curves));
+        }
+        Value::Object(settings)
+    }
+
+    /// Colour as kept in a file (see [`value`](Self::value)); neutral when it does not make
+    /// sense.
+    pub fn from_value(value: &Value) -> Self {
+        let mut grade = Self::NEUTRAL;
+        for setting in Self::SETTINGS {
+            if let Some(number) = value.get(setting.key).and_then(Value::as_f64) {
+                grade = setting.set(&grade, number as f32);
+            }
+        }
+        let pair = |value: &Value| -> Option<[f32; 2]> {
+            Some([value.get(0)?.as_f64()? as f32, value.get(1)?.as_f64()? as f32])
+        };
+        if let Some(wheels) = value.get("wheels").and_then(Value::as_array) {
+            for (wheel, kept) in grade.wheels.iter_mut().zip(wheels) {
+                if let Some([x, y]) = pair(kept) {
+                    let length = x.hypot(y);
+                    let shrink = if length > 1.0 { 1.0 / length } else { 1.0 };
+                    *wheel = Wheel { x: x * shrink, y: y * shrink, ..*wheel };
+                }
+            }
+        }
+        if let Some(curves) = value.get("curves").and_then(Value::as_array) {
+            for (curve, kept) in grade.curves.iter_mut().zip(curves) {
+                let points: Vec<[f32; 2]> = kept.as_array().into_iter().flatten().filter_map(pair).collect();
+                if let Some(read) = Curve::through(&points) {
+                    *curve = read;
+                }
+            }
+        }
+        if grade.is_valid() { grade } else { Self::NEUTRAL }
+    }
 
     pub fn is_neutral(&self) -> bool {
         *self == Self::NEUTRAL

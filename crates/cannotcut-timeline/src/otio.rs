@@ -20,7 +20,6 @@ use crate::model::{
     new_id,
 };
 use crate::animate::{TextAnimation, TextProperty};
-use crate::grade::{Curve, Wheel};
 use crate::style::{Aim, Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
@@ -816,35 +815,7 @@ fn take_grade(effects: &mut Vec<Value>) -> Grade {
         return Grade::NEUTRAL;
     };
     let effect = effects.remove(index);
-    let mut grade = Grade::NEUTRAL;
-    if let Some(metadata) = effect.get("metadata") {
-        for setting in Grade::SETTINGS {
-            if let Some(value) = metadata.get(setting.key).and_then(Value::as_f64) {
-                grade = setting.set(&grade, value as f32);
-            }
-        }
-        let pair = |value: &Value| -> Option<[f32; 2]> {
-            Some([value.get(0)?.as_f64()? as f32, value.get(1)?.as_f64()? as f32])
-        };
-        if let Some(wheels) = metadata.get("wheels").and_then(Value::as_array) {
-            for (wheel, kept) in grade.wheels.iter_mut().zip(wheels) {
-                if let Some([x, y]) = pair(kept) {
-                    let length = x.hypot(y);
-                    let shrink = if length > 1.0 { 1.0 / length } else { 1.0 };
-                    *wheel = Wheel { x: x * shrink, y: y * shrink, ..*wheel };
-                }
-            }
-        }
-        if let Some(curves) = metadata.get("curves").and_then(Value::as_array) {
-            for (curve, kept) in grade.curves.iter_mut().zip(curves) {
-                let points: Vec<[f32; 2]> = kept.as_array().into_iter().flatten().filter_map(pair).collect();
-                if let Some(read) = Curve::through(&points) {
-                    *curve = read;
-                }
-            }
-        }
-    }
-    if grade.is_valid() { grade } else { Grade::NEUTRAL }
+    effect.get("metadata").map_or(Grade::NEUTRAL, Grade::from_value)
 }
 
 /// A clip's effects as written: those read with it, its colour and filters when it has any,
@@ -852,28 +823,11 @@ fn take_grade(effects: &mut Vec<Value>) -> Grade {
 fn effects_with_speed(clip: &Clip) -> Vec<Value> {
     let mut effects = clip.extras.effects.clone();
     if !clip.grade.is_neutral() {
-        // The sliders moved from neutral; what is missing reads back as neutral.
-        let mut settings: serde_json::Map<String, Value> = Grade::SETTINGS
-            .iter()
-            .filter(|setting| setting.get(&clip.grade) != setting.neutral)
-            .map(|setting| {
-                let value = (f64::from(setting.get(&clip.grade)) * 1000.0).round() / 1000.0;
-                (setting.key.to_string(), json!(value))
-            })
-            .collect();
-        if clip.grade.wheels.iter().any(|wheel| wheel.x != 0.0 || wheel.y != 0.0) {
-            let wheels: Vec<Value> = clip.grade.wheels.iter().map(|wheel| json!([wheel.x, wheel.y])).collect();
-            settings.insert("wheels".to_string(), Value::Array(wheels));
-        }
-        if clip.grade.curves.iter().any(|curve| !curve.is_straight()) {
-            let curves: Vec<Value> = clip.grade.curves.iter().map(|curve| json!(curve.points())).collect();
-            settings.insert("curves".to_string(), Value::Array(curves));
-        }
         effects.push(json!({
             "OTIO_SCHEMA": "Effect.1",
             "name": "",
             "effect_name": GRADE_EFFECT,
-            "metadata": settings,
+            "metadata": clip.grade.value(),
         }));
     }
     if clip.speed != 1.0 {

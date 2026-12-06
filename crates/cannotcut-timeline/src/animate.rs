@@ -25,7 +25,7 @@ pub enum Unit {
 impl Unit {
     pub const ALL: [Unit; 3] = [Self::Character, Self::Word, Self::Line];
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Character => "character",
             Self::Word => "word",
@@ -58,7 +58,7 @@ pub enum Order {
 impl Order {
     pub const ALL: [Order; 4] = [Self::Forward, Self::Backward, Self::Middle, Self::Random];
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Forward => "forward",
             Self::Backward => "backward",
@@ -145,7 +145,7 @@ impl Curve {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Linear => "linear",
             Self::EaseIn => "ease_in",
@@ -241,7 +241,7 @@ impl Slot {
         self as usize
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::In => "in",
             Self::Out => "out",
@@ -287,7 +287,7 @@ impl TextAnimation {
         })
     }
 
-    pub(crate) fn value(&self) -> Value {
+    pub fn value(&self) -> Value {
         let slots: serde_json::Map<String, Value> = Slot::ALL
             .iter()
             .filter_map(|slot| {
@@ -307,7 +307,7 @@ impl TextAnimation {
     }
 
     /// Animators as kept in a file; numbers out of range are brought within it.
-    pub(crate) fn from_value(value: &Value) -> Self {
+    pub fn from_value(value: &Value) -> Self {
         fn find<T: Copy>(all: &[T], key: fn(T) -> &'static str, word: Option<&str>, default: T) -> T {
             all.iter()
                 .copied()
@@ -400,7 +400,7 @@ impl Field {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Duration => "duration",
             Self::Overlap => "overlap",

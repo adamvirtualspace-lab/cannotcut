@@ -37,7 +37,7 @@ impl Side {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Left => "left",
             Self::Right => "right",
@@ -84,7 +84,7 @@ impl Motion {
         Self::Spin,
     ];
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Slide => "slide",
@@ -157,7 +157,7 @@ impl Shape {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Wipe => "wipe",
@@ -222,7 +222,7 @@ impl Ease {
         }
     }
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::Linear => "linear",
             Self::In => "in",
@@ -254,7 +254,7 @@ pub enum Dip {
 impl Dip {
     pub const ALL: [Dip; 3] = [Self::None, Self::Black, Self::White];
 
-    fn key(self) -> &'static str {
+    pub fn key(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Black => "black",

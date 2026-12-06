@@ -166,25 +166,121 @@ fn make(
     let rate = timeline.rate();
     let mut mixer = Mixer::new(timeline.clone(), 0, SAMPLE_RATE, folder.map(Path::to_path_buf));
     let mut sound = vec![0.0; CHUNK * CHANNELS];
-    // By the clips a picture is seen through, the one used last at the end: each clip reads
-    // its media from front to back.
-    let mut readers: Vec<(Vec<ClipId>, ClipReader)> = Vec::new();
-    // Where a layer is drawn before it is laid over the film's picture.
-    let mut spare = writer.spare_picture();
-    let film_size = (film.width, film.height);
-    // Text clips' words, drawn once each, with how much of each pixel they cover and, once
-    // asked for, how far each is from the edge of the letters; the one used last at the end.
-    let mut titles: Vec<DrawnTitle> = Vec::new();
-    // A pixel's height, as a share of the frame's.
-    let pixel = 1.0 / film_size.1.max(1) as f32;
+    let mut composer = Composer::new(timeline, locate, writer.picture(), true);
     let mut reported = Instant::now();
-
-    // Shapes that reveal a picture are drawn in a frame this many times as wide as high.
-    let aspect = film_size.0 as f32 / film_size.1.max(1) as f32;
     for index in 0..total {
         if cancelled.load(Ordering::Relaxed) {
             return Err("cancelled".to_string());
         }
+        composer.draw(index, writer.picture())?;
+        writer.write_picture(index).map_err(|error| error.to_string())?;
+
+        // The sound up to the end of this frame.
+        let until = frame_to_sample(index + 1, rate, SAMPLE_RATE);
+        while mixer.position() < until && !mixer.finished() {
+            let wanted = ((until - mixer.position()) as usize).min(CHUNK);
+            let count = mixer.mix(&mut sound[..wanted * CHANNELS]);
+            writer
+                .write_sound(&sound[..count * CHANNELS])
+                .map_err(|error| error.to_string())?;
+            if let Some(problem) = mixer.problem.take() {
+                return Err(problem);
+            }
+        }
+
+        if reported.elapsed() >= PROGRESS_EVERY {
+            reported = Instant::now();
+            sink(Event::Progress {
+                done: index + 1,
+                total,
+            });
+        }
+    }
+    sink(Event::Progress { done: total, total });
+    writer.finish().map_err(|error| error.to_string())
+}
+
+/// A frame of a timeline drawn on its own, as the film would show it.
+pub struct Still {
+    pub width: u32,
+    pub height: u32,
+    /// The picture as a JPEG file.
+    pub jpeg: Vec<u8>,
+}
+
+/// Draws frame `frame` of `timeline` as the film would show it, no wider or taller than
+/// `longest` pixels. `folder` is where the project file is, for clips whose paths are
+/// relative to it. The frame takes its shape from the film's source as an export does; a
+/// timeline with only words is drawn 16 by 9.
+pub fn still(timeline: &Timeline, folder: Option<&Path>, frame: i64, longest: u32) -> Result<Still, String> {
+    let locate = |shot: &Shot| -> Result<PathBuf, String> {
+        shot.file(folder)
+            .ok_or_else(|| format!("the media of \"{}\" is missing", shot.clip.name))
+    };
+    let source = match timeline.first_shot() {
+        Some(first) => {
+            let path = locate(&first)?;
+            picture_size(&path).map_err(|error| format!("{}: {error}", first.clip.name))?
+        }
+        None => (1920, 1080),
+    };
+    let shrink = (longest.max(16) as f32 / source.0.max(source.1).max(1) as f32).min(1.0);
+    let size = |side: u32| (side as f32 * shrink).round() as u32;
+    let mut picture = FilmPicture::blank(size(source.0), size(source.1));
+    let mut composer = Composer::new(timeline, &locate, &picture, false);
+    composer.draw(frame.clamp(0, (timeline.duration() - 1).max(0)), &mut picture)?;
+    let (width, height) = picture.size();
+    let jpeg = picture.to_jpeg().map_err(|error| error.to_string())?;
+    Ok(Still { width, height, jpeg })
+}
+
+/// Draws a timeline's frames into pictures of one size, keeping the clips it reads from open
+/// and the words it has drawn, for the frames after.
+struct Composer<'a> {
+    timeline: &'a Timeline,
+    locate: &'a dyn Fn(&Shot) -> Result<PathBuf, String>,
+    /// Whether clips are decoded on the graphics card where they can be.
+    hardware: bool,
+    /// By the clips a picture is seen through, the one used last at the end: each clip reads
+    /// its media from front to back.
+    readers: Vec<(Vec<ClipId>, ClipReader)>,
+    /// Where a layer is drawn before it is laid over the frame's picture.
+    spare: FilmPicture,
+    /// Text clips' words, drawn once each, with how much of each pixel they cover and, once
+    /// asked for, how far each is from the edge of the letters; the one used last at the end.
+    titles: Vec<DrawnTitle>,
+    film_size: (u32, u32),
+    /// Shapes that reveal a picture are drawn in a frame this many times as wide as high.
+    aspect: f32,
+    /// A pixel's height, as a share of the frame's.
+    pixel: f32,
+}
+
+impl<'a> Composer<'a> {
+    /// One drawing pictures like `like`.
+    fn new(
+        timeline: &'a Timeline,
+        locate: &'a dyn Fn(&Shot) -> Result<PathBuf, String>,
+        like: &FilmPicture,
+        hardware: bool,
+    ) -> Self {
+        let film_size = like.size();
+        Self {
+            timeline,
+            locate,
+            hardware,
+            readers: Vec::new(),
+            spare: like.blank_like(),
+            titles: Vec::new(),
+            film_size,
+            aspect: film_size.0 as f32 / film_size.1.max(1) as f32,
+            pixel: 1.0 / film_size.1.max(1) as f32,
+        }
+    }
+
+    /// Draws frame `index` into `picture`.
+    fn draw(&mut self, index: i64, picture: &mut FilmPicture) -> Result<(), String> {
+        let timeline = self.timeline;
         let shots = timeline.shots_at(index);
         // A single picture as it comes is drawn straight into the film's, as before layers.
         let plain = shots.len() == 1
@@ -192,9 +288,10 @@ fn make(
             && shots[0].framing.is_identity()
             && shots[0].reveal.is_full();
         let open = OPEN_READERS.max(shots.len());
+        let (film_size, aspect, pixel) = (self.film_size, self.aspect, self.pixel);
         if !plain {
             // Where nothing plays the film is black, and layers go over black.
-            writer.picture().clear();
+            picture.clear();
         }
         for shot in &shots {
             let clip = shot.clip;
@@ -206,12 +303,13 @@ fn make(
                 let entry = match posed {
                     Some(pose) => {
                         let drawn = draw_posed_title(title, film_size, Some(pose));
-                        let mut picture = writer.spare_picture();
+                        let mut drawn_picture = picture.blank_like();
                         let alpha = drawn.alpha.clone();
-                        picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
-                        fresh.insert((title.clone(), picture, alpha, None))
+                        drawn_picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
+                        fresh.insert((title.clone(), drawn_picture, alpha, None))
                     }
                     None => {
+                        let titles = &mut self.titles;
                         match titles.iter().position(|(drawn, ..)| drawn == title) {
                             Some(place) => {
                                 let used = titles.remove(place);
@@ -219,10 +317,10 @@ fn make(
                             }
                             None => {
                                 let drawn = draw_title(title, film_size);
-                                let mut picture = writer.spare_picture();
+                                let mut drawn_picture = picture.blank_like();
                                 let alpha = drawn.alpha.clone();
-                                picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
-                                titles.push((title.clone(), picture, alpha, None));
+                                drawn_picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
+                                titles.push((title.clone(), drawn_picture, alpha, None));
                                 if titles.len() > DRAWN_TITLES {
                                     titles.remove(0);
                                 }
@@ -231,8 +329,8 @@ fn make(
                         titles.last_mut().expect("just drawn or put back")
                     }
                 };
-                let (_, picture, alpha, field) = entry;
-                let area = [0, 0, film.width & !1, film.height & !1];
+                let (_, words, alpha, field) = entry;
+                let area = [0, 0, film_size.0 & !1, film_size.1 & !1];
                 let corners = shot.framing.corners(film_size, (area[2], area[3])).0;
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
                 let (mask, wash) = (shot.reveal.mask, shot.reveal.wash);
@@ -254,14 +352,15 @@ fn make(
                     content: field.and_then(|(_, content)| *content),
                 };
                 if styled {
-                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, true);
+                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true);
                 }
-                writer.picture().lay_over(picture, area, corners, opacity, shown, wash);
+                picture.lay_over(words, area, corners, opacity, shown, wash);
                 if styled {
-                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, false);
+                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false);
                 }
                 continue;
             }
+            let readers = &mut self.readers;
             let reader = match readers.iter().position(|(key, _)| *key == shot.key) {
                 Some(place) => {
                     let used = readers.remove(place);
@@ -269,7 +368,7 @@ fn make(
                     &mut readers.last_mut().expect("just put back").1
                 }
                 None => {
-                    let reader = ClipReader::open(&locate(shot)?, true)
+                    let reader = ClipReader::open(&(self.locate)(shot)?, self.hardware)
                         .map_err(|error| format!("{}: {error}", clip.name))?;
                     readers.push((shot.key.clone(), reader));
                     while readers.len() > open {
@@ -279,11 +378,8 @@ fn make(
                 }
             };
             let frame = shot.media_frame.max(0) as u64;
-            let drawn_into = if plain {
-                writer.picture()
-            } else {
-                &mut spare
-            };
+            let spare = &mut self.spare;
+            let drawn_into = if plain { &mut *picture } else { &mut *spare };
             // Past the end of its media a clip shows its last picture, which stays drawn.
             reader
                 .draw(frame, drawn_into)
@@ -315,40 +411,18 @@ fn make(
                     content: None,
                 };
                 if styled {
-                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, true);
+                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true);
                 }
-                writer.picture().lay_over(&spare, area, corners, opacity, shown, wash);
+                picture.lay_over(spare, area, corners, opacity, shown, wash);
                 if styled {
-                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, false);
+                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false);
                 }
             }
         }
-        writer.write_picture(index).map_err(|error| error.to_string())?;
-
-        // The sound up to the end of this frame.
-        let until = frame_to_sample(index + 1, rate, SAMPLE_RATE);
-        while mixer.position() < until && !mixer.finished() {
-            let wanted = ((until - mixer.position()) as usize).min(CHUNK);
-            let count = mixer.mix(&mut sound[..wanted * CHANNELS]);
-            writer
-                .write_sound(&sound[..count * CHANNELS])
-                .map_err(|error| error.to_string())?;
-            if let Some(problem) = mixer.problem.take() {
-                return Err(problem);
-            }
-        }
-
-        if reported.elapsed() >= PROGRESS_EVERY {
-            reported = Instant::now();
-            sink(Event::Progress {
-                done: index + 1,
-                total,
-            });
-        }
+        Ok(())
     }
-    sink(Event::Progress { done: total, total });
-    writer.finish().map_err(|error| error.to_string())
 }
+
 /// Words drawn for the film: what they say, their picture, how much of each pixel they cover,
 /// and once asked for, how far each pixel is from the letters' edge and where the letters lie.
 type DrawnTitle = (Title, FilmPicture, Vec<u8>, Option<(Vec<f32>, Option<[f32; 4]>)>);
