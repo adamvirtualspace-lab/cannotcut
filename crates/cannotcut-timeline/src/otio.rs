@@ -16,8 +16,10 @@ use serde_json::{Map, Value, json};
 use crate::Grade;
 use crate::Error;
 use crate::model::{
-    Clip, Extras, FrameRange, Item, Media, Rate, SPEEDS, Timeline, Track, TrackKind, new_id,
+    Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
+    new_id,
 };
+use crate::style::{Aim, Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
 use crate::transition::{Recipe, Transition};
@@ -46,8 +48,16 @@ impl Timeline {
 
     pub fn to_otio(&self) -> String {
         let mut metadata = self.metadata.clone();
-        metadata.insert(OWN_METADATA.to_string(), json!({ "rate": rate_json(self.rate) }));
-        let tracks: Vec<Value> = self
+        metadata.insert(
+            OWN_METADATA.to_string(),
+            json!({ "rate": rate_json(self.rate), "light": self.light }),
+        );
+        // Clips are given new ids each time a project is read, so a shadow that follows
+        // another clip names that clip by its place among the clips, in order.
+        let mut placed = self.clone();
+        let order: Vec<ClipId> = self.tracks().flat_map(|track| track.clips()).map(|(_, clip)| clip.id).collect();
+        placed.retarget_aims(|id| order.iter().position(|kept| *kept == id).map(|place| ClipId(place as u64)));
+        let tracks: Vec<Value> = placed
             .tracks()
             .enumerate()
             .map(|(index, track)| write_track(track, index, self.rate))
@@ -111,6 +121,7 @@ impl Timeline {
             tracks: Vec::new(),
             stack: extras(stack),
             next_id: 0,
+            light: LIGHT,
         };
         for (index, child) in children(stack).enumerate() {
             let child = object(child, "a track")?;
@@ -120,6 +131,15 @@ impl Timeline {
             let track = read_track(child, index, rate, &mut timeline.next_id)?;
             timeline.tracks.push(Arc::new(track));
         }
+        if let Some(light) = own.as_ref().and_then(|own| own.get("light")?.as_f64()) {
+            let light = light as f32;
+            if light.is_finite() {
+                timeline.light = (light + 180.0).rem_euclid(360.0) - 180.0;
+            }
+        }
+        // Shadows following another clip named it by its place among the clips.
+        let order: Vec<ClipId> = timeline.tracks().flat_map(|track| track.clips()).map(|(_, clip)| clip.id).collect();
+        timeline.retarget_aims(|place| order.get(place.0 as usize).copied());
         Ok(timeline)
     }
 }
@@ -217,6 +237,12 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if !clip.keyframes.is_empty() {
         own.insert("keys".to_string(), clip.keyframes.value());
     }
+    if clip.style != Style::NONE {
+        own.insert("style".to_string(), clip.style.value());
+    }
+    if !clip.style_keys.is_empty() {
+        own.insert("style_keys".to_string(), clip.style_keys.value());
+    }
     if !own.is_empty() {
         clip_metadata.insert(OWN_METADATA.to_string(), Value::Object(own));
     }
@@ -276,7 +302,7 @@ fn read_transition(transition: &Object, rate: Rate) -> Result<Transition, Error>
 /// the clip. What the stack has no field for (the project's rate, the clip's volume) goes in its
 /// metadata.
 fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
-    let mut own = json!({ "rate": rate_json(inner.rate) });
+    let mut own = json!({ "rate": rate_json(inner.rate), "light": inner.light });
     if clip.volume != 1.0 {
         own["volume"] = json!(clip.volume);
     }
@@ -285,6 +311,12 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     }
     if !clip.keyframes.is_empty() {
         own["keys"] = clip.keyframes.value();
+    }
+    if clip.style != Style::NONE {
+        own["style"] = clip.style.value();
+    }
+    if !clip.style_keys.is_empty() {
+        own["style_keys"] = clip.style_keys.value();
     }
     if inner.name != clip.name {
         own["name"] = json!(inner.name);
@@ -445,6 +477,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
     let (transform, keyframes) = own
         .as_ref()
         .map_or((Transform::IDENTITY, Keyframes::default()), placement);
+    let (style, style_keys) = own.as_ref().map_or_else(|| (Style::NONE, Keyframes::default()), styling);
     Ok(Clip {
         id: new_id(next_id),
         name,
@@ -458,6 +491,8 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         transition_in: None,
         speed,
         grade,
+        style,
+        style_keys,
         extras,
     })
 }
@@ -472,6 +507,39 @@ fn placement(own: &Value) -> (Transform, Keyframes) {
         (Some(keys), _) => (transform, Keyframes::from_value(keys)),
         (None, Some(whole)) => Keyframes::from_whole(whole, transform),
         (None, None) => (transform, Keyframes::default()),
+    }
+}
+
+/// A clip's shadows and lines and their keyframes, from its own metadata.
+fn styling(own: &Value) -> (Style, Keyframes<StyleProperty>) {
+    let style = own.get("style").map_or(Style::NONE, Style::from_value);
+    let keys = own.get("style_keys").map(Keyframes::from_value).unwrap_or_default();
+    (style, keys)
+}
+
+impl Timeline {
+    /// Points every shadow that follows another clip where `retarget` says that clip is now;
+    /// one it has no answer for follows the light instead.
+    fn retarget_aims(&mut self, retarget: impl Fn(ClipId) -> Option<ClipId>) {
+        for track in &mut self.tracks {
+            let aimed = track.clips().any(|(_, clip)| {
+                [clip.style.shadow.aim, clip.style.inner_shadow.aim]
+                    .iter()
+                    .any(|aim| matches!(aim, Aim::Clip(_)))
+            });
+            if !aimed {
+                continue;
+            }
+            for item in &mut Arc::make_mut(track).items {
+                if let Item::Clip(clip) = item {
+                    for shadow in [&mut clip.style.shadow, &mut clip.style.inner_shadow] {
+                        if let Aim::Clip(target) = shadow.aim {
+                            shadow.aim = retarget(target).map_or(Aim::Light, Aim::Clip);
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -497,6 +565,12 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
             .unwrap_or_default(),
         rate: inner_rate,
         start: 0,
+        light: own
+            .get("light")
+            .and_then(Value::as_f64)
+            .map(|light| light as f32)
+            .filter(|light| light.is_finite())
+            .unwrap_or(LIGHT),
         tracks: Vec::new(),
         stack: Extras::default(),
         next_id: 0,
@@ -529,6 +603,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         .filter(|volume| volume.is_finite() && *volume >= 0.0)
         .map_or(1.0, |volume| volume as f32);
     let (transform, keyframes) = placement(&own);
+    let (style, style_keys) = styling(&own);
     Ok(Clip {
         id: new_id(next_id),
         name,
@@ -542,6 +617,8 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         transition_in: None,
         speed,
         grade,
+        style,
+        style_keys,
         extras,
     })
 }

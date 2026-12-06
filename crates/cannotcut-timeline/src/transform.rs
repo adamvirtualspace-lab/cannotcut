@@ -2,6 +2,9 @@
 //! turned and seen through; and how that changes over the clip, each of those numbers from
 //! keyframe to keyframe of its own.
 
+use std::fmt;
+use std::marker::PhantomData;
+
 use serde_json::{Value, json};
 
 use crate::Grade;
@@ -286,7 +289,36 @@ impl Property {
     }
 }
 
-/// A value one of a clip's [`Property`]s reaches at one of its media's frames.
+/// Numbers that each have keyframes of their own: a transform's ([`Property`]), a style's
+/// (`StyleProperty`).
+pub trait Keyed: Copy + PartialEq + fmt::Debug + 'static {
+    /// Every one, each at its `index`.
+    const EVERY: &'static [Self];
+    /// Its place in `EVERY`.
+    fn place(self) -> usize;
+    /// Its name in a project file.
+    fn key_name(self) -> &'static str;
+    /// Whether a picture can be drawn with it at `value`.
+    fn takes(self, value: f32) -> bool;
+}
+
+impl Keyed for Property {
+    const EVERY: &'static [Self] = &Property::ALL;
+
+    fn place(self) -> usize {
+        self.index()
+    }
+
+    fn key_name(self) -> &'static str {
+        self.name()
+    }
+
+    fn takes(self, value: f32) -> bool {
+        self.allows(value)
+    }
+}
+
+/// A value one of a clip's numbers reaches at one of its media's frames.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Key {
     /// The frame of the clip's media, counted in timeline frames from its first, as
@@ -295,17 +327,23 @@ pub struct Key {
     pub value: f32,
 }
 
-/// A clip's keyframes: for each [`Property`], the values it reaches at chosen frames of the
-/// media, in order. Between two of them it goes from one to the other; before the first it
-/// holds the first, after the last the last. A property with none keeps the clip's own
-/// transform's value throughout.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Keyframes([Vec<Key>; 8]);
+/// A clip's keyframes: for each of its numbers (by default its transform's, see [`Property`]),
+/// the values it reaches at chosen frames of the media, in order. Between two of them it goes
+/// from one to the other; before the first it holds the first, after the last the last. A
+/// number with none keeps the clip's own value throughout.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Keyframes<P: Keyed = Property>(Vec<Vec<Key>>, PhantomData<P>);
 
-impl Keyframes {
+impl<P: Keyed> Default for Keyframes<P> {
+    fn default() -> Self {
+        Self(vec![Vec::new(); P::EVERY.len()], PhantomData)
+    }
+}
+
+impl<P: Keyed> Keyframes<P> {
     /// The keys of `property`, in order.
-    pub fn of(&self, property: Property) -> &[Key] {
-        &self.0[property.index()]
+    pub fn of(&self, property: P) -> &[Key] {
+        &self.0[property.place()]
     }
 
     pub fn is_empty(&self) -> bool {
@@ -313,12 +351,12 @@ impl Keyframes {
     }
 
     /// Whether `property` changes over the clip by keyframes.
-    pub fn is_keyed(&self, property: Property) -> bool {
+    pub fn is_keyed(&self, property: P) -> bool {
         !self.of(property).is_empty()
     }
 
     /// The value `property` has a key for at `at`, if it has one there.
-    pub fn key_at(&self, property: Property, at: i64) -> Option<f32> {
+    pub fn key_at(&self, property: P, at: i64) -> Option<f32> {
         let keys = self.of(property);
         keys.binary_search_by_key(&at, |key| key.at)
             .ok()
@@ -326,8 +364,8 @@ impl Keyframes {
     }
 
     /// Puts a key for `property` at `at`, or changes the one there.
-    pub fn put(&mut self, property: Property, at: i64, value: f32) {
-        let keys = &mut self.0[property.index()];
+    pub fn put(&mut self, property: P, at: i64, value: f32) {
+        let keys = &mut self.0[property.place()];
         match keys.binary_search_by_key(&at, |key| key.at) {
             Ok(index) => keys[index].value = value,
             Err(index) => keys.insert(index, Key { at, value }),
@@ -335,15 +373,15 @@ impl Keyframes {
     }
 
     /// Takes away the key for `property` at `at`, giving its value, if there was one.
-    pub fn take(&mut self, property: Property, at: i64) -> Option<f32> {
-        let keys = &mut self.0[property.index()];
+    pub fn take(&mut self, property: P, at: i64) -> Option<f32> {
+        let keys = &mut self.0[property.place()];
         let index = keys.binary_search_by_key(&at, |key| key.at).ok()?;
         Some(keys.remove(index).value)
     }
 
     /// Takes away all of `property`'s keys.
-    pub fn clear(&mut self, property: Property) {
-        self.0[property.index()].clear();
+    pub fn clear(&mut self, property: P) {
+        self.0[property.place()].clear();
     }
 
     /// Every frame some property has a key at, in order, each once.
@@ -355,7 +393,7 @@ impl Keyframes {
     }
 
     /// The value the keys give `property` at `at`; None when it has none.
-    pub fn value_at(&self, property: Property, at: i64) -> Option<f32> {
+    pub fn value_at(&self, property: P, at: i64) -> Option<f32> {
         let keys = self.of(property);
         let after = keys.partition_point(|key| key.at <= at);
         match (after.checked_sub(1).map(|index| keys[index]), keys.get(after)) {
@@ -369,36 +407,25 @@ impl Keyframes {
         }
     }
 
-    /// `base` with each keyed property as its keys have it at `at`.
-    pub fn apply(&self, base: Transform, at: i64) -> Transform {
-        let mut transform = base;
-        for property in Property::ALL {
-            if let Some(value) = self.value_at(property, at) {
-                property.set(&mut transform, value);
-            }
-        }
-        transform
-    }
-
     /// Whether every property's keys are in order, none at the same frame, and each value is
     /// one a picture can be drawn with.
     pub fn is_valid(&self) -> bool {
-        Property::ALL.iter().all(|&property| {
+        P::EVERY.iter().all(|&property| {
             let keys = self.of(property);
             keys.windows(2).all(|pair| pair[0].at < pair[1].at)
-                && keys.iter().all(|key| property.allows(key.value))
+                && keys.iter().all(|key| property.takes(key.value))
         })
     }
 
     /// As kept in a file: each keyed property's keys as pairs of frame and value.
     pub(crate) fn value(&self) -> Value {
         Value::Object(
-            Property::ALL
+            P::EVERY
                 .iter()
                 .filter(|property| self.is_keyed(**property))
                 .map(|&property| {
                     let keys = self.of(property).iter().map(|key| json!([key.at, key.value]));
-                    (property.name().to_string(), Value::Array(keys.collect()))
+                    (property.key_name().to_string(), Value::Array(keys.collect()))
                 })
                 .collect(),
         )
@@ -408,18 +435,31 @@ impl Keyframes {
     /// same frame, and values a picture cannot be drawn with are left out.
     pub(crate) fn from_value(value: &Value) -> Self {
         let mut keyframes = Self::default();
-        for property in Property::ALL {
-            let kept = value.get(property.name()).and_then(Value::as_array);
-            let keys = &mut keyframes.0[property.index()];
+        for &property in P::EVERY {
+            let kept = value.get(property.key_name()).and_then(Value::as_array);
+            let keys = &mut keyframes.0[property.place()];
             keys.extend(kept.into_iter().flatten().filter_map(|pair| {
                 let at = pair.get(0)?.as_i64()?;
                 let value = pair.get(1)?.as_f64()? as f32;
-                property.allows(value).then_some(Key { at, value })
+                property.takes(value).then_some(Key { at, value })
             }));
             keys.sort_by_key(|key| key.at);
             keys.dedup_by_key(|key| key.at);
         }
         keyframes
+    }
+}
+
+impl Keyframes<Property> {
+    /// `base` with each keyed property as its keys have it at `at`.
+    pub fn apply(&self, base: Transform, at: i64) -> Transform {
+        let mut transform = base;
+        for property in Property::ALL {
+            if let Some(value) = self.value_at(property, at) {
+                property.set(&mut transform, value);
+            }
+        }
+        transform
     }
 
     /// Keyframes as files kept them before each property had its own: whole transforms at

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::Error;
 use crate::model::{Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind};
 use crate::transform::{Framing, Transform};
+use crate::style::{Aim, Drawn, Shadow};
 use crate::transition::{Phase, Reveal};
 
 /// The extension of project files, which a clip's media can be.
@@ -392,7 +393,7 @@ impl Timeline {
     pub fn shots_at(&self, frame: i64) -> Vec<Shot<'_>> {
         let mut shots = Vec::new();
         for (clip, offset, phase) in self.pictures_at(frame) {
-            shots_through(clip, offset, self.rate, phase, &mut shots);
+            shots_through(clip, offset, self, frame, phase, &mut shots);
         }
         shots
     }
@@ -412,6 +413,7 @@ impl Timeline {
                     folder: None,
                     framing: Framing(vec![clip.transform_at(0)], clip.picture_grade()),
                     reveal: Reveal::FULL,
+                    drawn: Drawn::NONE,
                 }),
                 Some(nested) => {
                     let mut shot = nested.timeline.first_shot()?;
@@ -518,11 +520,12 @@ impl Timeline {
 fn shots_through<'a>(
     clip: &'a Clip,
     offset: i64,
-    rate: Rate,
+    timeline: &'a Timeline,
+    at: i64,
     phase: Phase,
     shots: &mut Vec<Shot<'a>>,
 ) {
-    let frame = clip.media_frame(offset, rate);
+    let frame = clip.media_frame(offset, timeline.rate());
     // A way in moves the picture as placed by its clip, so its motion goes outside the clip's
     // own transform; its blur goes on top of the clip's own.
     let moving = (phase.motion != Transform::IDENTITY).then_some(phase.motion);
@@ -536,13 +539,14 @@ fn shots_through<'a>(
             folder: None,
             framing: Framing(moving.into_iter().chain([clip.transform_at(offset)]).collect(), grade),
             reveal: phase.reveal,
+            drawn: drawn(clip, offset, timeline, at),
         });
         return;
     };
     let outer = clip.transform_at(offset);
     let first = shots.len();
     for (inner, inner_offset, inner_phase) in nested.timeline.pictures_at(frame) {
-        shots_through(inner, inner_offset, nested.timeline.rate(), inner_phase, shots);
+        shots_through(inner, inner_offset, &nested.timeline, frame, inner_phase, shots);
     }
     for shot in &mut shots[first..] {
         shot.reveal = shot.reveal.within(&phase.reveal);
@@ -552,6 +556,38 @@ fn shots_through<'a>(
         shot.framing.0.insert(0, outer);
         shot.framing.0.splice(0..0, moving);
         shot.framing.1.blur += phase.blur;
+    }
+}
+
+/// `clip`'s shadows and lines `offset` frames into it, at frame `at` of `timeline`, with the way
+/// each shadow falls worked out.
+fn drawn(clip: &Clip, offset: i64, timeline: &Timeline, at: i64) -> Drawn {
+    let style = clip.style_at(offset);
+    Drawn {
+        style,
+        shadow_angle: angle_of(&style.shadow, timeline, at, 0),
+        inner_shadow_angle: angle_of(&style.inner_shadow, timeline, at, 0),
+    }
+}
+
+/// How many clips a shadow follows to the one whose way it falls, at most: shadows following
+/// each other round stop there.
+const MOST_FOLLOWED: u32 = 4;
+
+/// The way `shadow` falls at frame `at` of `timeline`: its own, the light's, or that of the
+/// drop shadow of the clip it follows. A clip that is gone leaves it its own.
+fn angle_of(shadow: &Shadow, timeline: &Timeline, at: i64, followed: u32) -> f32 {
+    match shadow.aim {
+        Aim::Own => shadow.angle,
+        Aim::Light => timeline.light(),
+        Aim::Clip(id) if followed < MOST_FOLLOWED => timeline
+            .clip(id)
+            .map_or(shadow.angle, |(_, target, start)| {
+                let offset = (at - start).clamp(0, (target.duration - 1).max(0));
+                let followed_shadow = target.style_at(offset).shadow;
+                angle_of(&followed_shadow, timeline, at, followed + 1)
+            }),
+        Aim::Clip(_) => shadow.angle,
     }
 }
 
@@ -573,6 +609,8 @@ pub struct Shot<'a> {
     pub framing: Framing,
     /// How much of it is seen while a transition brings it in; all of it otherwise.
     pub reveal: Reveal,
+    /// Its shadows and lines.
+    pub drawn: Drawn,
 }
 
 impl Shot<'_> {
@@ -830,6 +868,68 @@ mod tests {
         keyframes.put(Property::SkewX, 140, 89.0);
         let flat = Edit::SetKeyframes { clip, keyframes };
         assert!(timeline.apply(&flat).is_err());
+    }
+
+    #[test]
+    fn shadows_fall_the_way_of_the_light_or_of_the_clip_they_follow() {
+        use crate::style::{Aim, Shadow, Style};
+        let mut timeline = Timeline::new("shadows", OUTER_RATE);
+        let a = place(&mut timeline, 0, 0, part("a", file("a.mp4", OUTER_RATE, 900), 0, 30));
+        timeline
+            .apply(&Edit::AddTrack { index: 1, kind: TrackKind::Video, name: "Over".to_string() })
+            .unwrap();
+        let b = place(&mut timeline, 1, 0, part("b", file("b.mp4", OUTER_RATE, 900), 0, 30));
+        let styled = |aim, angle| Style {
+            shadow: Shadow {
+                on: true,
+                aim,
+                angle,
+                ..Shadow::NONE
+            },
+            ..Style::NONE
+        };
+        let set = |timeline: &mut Timeline, clip, style| {
+            let edit = Edit::SetStyle {
+                clip,
+                style,
+                keyframes: Default::default(),
+            };
+            timeline.apply(&edit).unwrap();
+        };
+        set(&mut timeline, a, styled(Aim::Light, 0.0));
+        set(&mut timeline, b, styled(Aim::Clip(a), 0.0));
+        timeline.apply(&Edit::SetLight { angle: 120.0 }).unwrap();
+        let angles = |timeline: &Timeline| -> Vec<f32> {
+            timeline.shots_at(5).iter().map(|shot| shot.drawn.shadow_angle).collect()
+        };
+        // The first follows the light; the second follows the first.
+        assert_eq!(angles(&timeline), vec![120.0, 120.0]);
+        timeline.apply(&Edit::SetLight { angle: 270.0 }).unwrap();
+        assert_eq!(angles(&timeline), vec![-90.0, -90.0]);
+        // Kept in the file, still following the same clip.
+        let back = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        assert_eq!(back.light(), -90.0);
+        assert_eq!(angles(&back), vec![-90.0, -90.0]);
+        let followed = back.tracks().nth(1).unwrap().clips().next().unwrap().1.style.shadow.aim;
+        let first = back.tracks().next().unwrap().clips().next().unwrap().1.id;
+        assert_eq!(followed, Aim::Clip(first));
+        // Following each other round, each falls its own way in the end.
+        set(&mut timeline, a, styled(Aim::Clip(b), 10.0));
+        assert_eq!(timeline.shots_at(5).len(), 2);
+        // Out of range is refused.
+        let wild = Style {
+            shadow: Shadow {
+                distance: 9.0,
+                ..Shadow::NONE
+            },
+            ..Style::NONE
+        };
+        let edit = Edit::SetStyle {
+            clip: a,
+            style: wild,
+            keyframes: Default::default(),
+        };
+        assert!(timeline.apply(&edit).is_err());
     }
 
     #[test]

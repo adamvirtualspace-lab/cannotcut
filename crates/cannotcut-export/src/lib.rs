@@ -2,9 +2,11 @@
 //! on a thread of its own, at the size and quality asked for.
 
 mod choices;
+mod shape;
 mod title;
 
 pub use choices::{Options, Quality, Resolution};
+pub use shape::{Shape, signed_distances};
 pub use title::{TitlePicture, draw_title, font_file};
 
 use std::fs;
@@ -16,7 +18,7 @@ use std::time::{Duration, Instant};
 
 use cannotcut_audio::{Mixer, frame_to_sample};
 use cannotcut_media::{CHANNELS, ClipReader, FilmFormat, FilmPicture, FilmWriter, picture_size};
-use cannotcut_timeline::{ClipId, Shot, Timeline, Title};
+use cannotcut_timeline::{Affine, ClipId, Drawn, Shot, Timeline, Title, shadow_offset};
 
 const SAMPLE_RATE: u32 = 48_000;
 /// Sound is mixed this many samples at a time.
@@ -170,8 +172,11 @@ fn make(
     // Where a layer is drawn before it is laid over the film's picture.
     let mut spare = writer.spare_picture();
     let film_size = (film.width, film.height);
-    // Text clips' words, drawn once each; the one used last at the end.
-    let mut titles: Vec<(Title, FilmPicture)> = Vec::new();
+    // Text clips' words, drawn once each, with how much of each pixel they cover and, once
+    // asked for, how far each is from the edge of the letters; the one used last at the end.
+    let mut titles: Vec<(Title, FilmPicture, Vec<u8>, Option<Vec<f32>>)> = Vec::new();
+    // A pixel's height, as a share of the frame's.
+    let pixel = 1.0 / film_size.1.max(1) as f32;
     let mut reported = Instant::now();
 
     // Shapes that reveal a picture are drawn in a frame this many times as wide as high.
@@ -185,7 +190,8 @@ fn make(
         let plain = shots.len() == 1
             && shots[0].clip.media.title.is_none()
             && shots[0].framing.is_identity()
-            && shots[0].reveal.is_full();
+            && shots[0].reveal.is_full()
+            && !shots[0].drawn.is_on();
         let open = OPEN_READERS.max(shots.len());
         if !plain {
             // Where nothing plays the film is black, and layers go over black.
@@ -194,7 +200,7 @@ fn make(
         for shot in &shots {
             let clip = shot.clip;
             if let Some(title) = &clip.media.title {
-                match titles.iter().position(|(drawn, _)| drawn == title) {
+                match titles.iter().position(|(drawn, ..)| drawn == title) {
                     Some(place) => {
                         let used = titles.remove(place);
                         titles.push(used);
@@ -202,14 +208,15 @@ fn make(
                     None => {
                         let drawn = draw_title(title, film_size);
                         let mut picture = writer.spare_picture();
+                        let alpha = drawn.alpha.clone();
                         picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
-                        titles.push((title.clone(), picture));
+                        titles.push((title.clone(), picture, alpha, None));
                         if titles.len() > DRAWN_TITLES {
                             titles.remove(0);
                         }
                     }
                 }
-                let (_, picture) = titles.last().expect("just drawn or put back");
+                let (_, picture, alpha, field) = titles.last_mut().expect("just drawn or put back");
                 let area = [0, 0, film.width & !1, film.height & !1];
                 let corners = shot.framing.corners(film_size, (area[2], area[3])).0;
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
@@ -217,7 +224,21 @@ fn make(
                 let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
                 let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
                 let wash = wash.map(|wash| (wash.color, wash.amount));
+                let (width, height) = (film_size.0 as usize, film_size.1 as usize);
+                let styled = shot.drawn.is_on();
+                let field = styled.then(|| &*field.get_or_insert_with(|| signed_distances(alpha, width, height)));
+                let shape = Shape {
+                    placement: Affine(corners),
+                    aspect,
+                    field: field.map(|field| (field.as_slice(), width, height)),
+                };
+                if styled {
+                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, true);
+                }
                 writer.picture().lay_over(picture, area, corners, opacity, shown, wash);
+                if styled {
+                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, false);
+                }
                 continue;
             }
             let reader = match readers.iter().position(|(key, _)| *key == shot.key) {
@@ -265,7 +286,19 @@ fn make(
                 let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
                 let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
                 let wash = wash.map(|wash| (wash.color, wash.amount));
+                let styled = shot.drawn.is_on();
+                let shape = Shape {
+                    placement: Affine(corners),
+                    aspect,
+                    field: None,
+                };
+                if styled {
+                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, true);
+                }
                 writer.picture().lay_over(&spare, area, corners, opacity, shown, wash);
+                if styled {
+                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, false);
+                }
             }
         }
         writer.write_picture(index).map_err(|error| error.to_string())?;
@@ -294,3 +327,79 @@ fn make(
     sink(Event::Progress { done: total, total });
     writer.finish().map_err(|error| error.to_string())
 }
+/// Paints a picture's drop shadow and outline under where it is laid (with `under`), or its
+/// inner shadow and inner line over it, as the viewer's shader draws them. `seen` is how much
+/// of the picture shows (its opacity, and its fade while a transition brings it in); `shown`
+/// what a transition's shape lets through at each point; `pixel` a pixel's height as a share of
+/// the frame's.
+fn paint_style(
+    picture: &mut FilmPicture,
+    drawn: &Drawn,
+    shape: &Shape,
+    seen: f32,
+    shown: Option<&dyn Fn(f32, f32) -> f32>,
+    pixel: f32,
+    under: bool,
+) {
+    let style = &drawn.style;
+    let shown = |x: f32, y: f32| seen * shown.map_or(1.0, |shown| shown(x, y));
+    let color = |rgb: [u8; 3]| rgb.map(|channel| f32::from(channel) / 255.0);
+    let soft = |low: f32, high: f32, value: f32| {
+        if high <= low {
+            return if value >= high { 1.0 } else { 0.0 };
+        }
+        let t = ((value - low) / (high - low)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
+    // How much of the shape covers a point, its edge a pixel wide.
+    let inside = |distance: f32| (0.5 - distance / pixel).clamp(0.0, 1.0);
+    let shadow_offset = |angle: f32, distance: f32| shadow_offset(angle, distance, shape.aspect);
+    if under {
+        let shadow = &style.shadow;
+        if shadow.on && shadow.opacity > 0.0 {
+            let [dx, dy] = shadow_offset(drawn.shadow_angle, shadow.distance);
+            let [left, bottom, right, top] = shape.bounds(shadow.radius + shadow.blur + pixel);
+            let bounds = [left + dx, bottom + dy, right + dx, top + dy];
+            let (radius, blur) = (shadow.radius, shadow.blur);
+            picture.paint(color(shadow.color), bounds, &|x, y| {
+                let distance = shape.distance([x - dx, y - dy]);
+                let solid = 1.0 - soft(radius - blur / 2.0, radius + blur / 2.0 + pixel, distance);
+                shadow.opacity * solid * shown(x, y)
+            });
+        }
+        let outline = &style.outline;
+        if outline.on && outline.opacity > 0.0 && outline.width > 0.0 {
+            let width = outline.width;
+            picture.paint(color(outline.color), shape.bounds(width + pixel), &|x, y| {
+                let distance = shape.distance([x, y]);
+                let within = 1.0 - soft(width - pixel / 2.0, width + pixel / 2.0, distance);
+                outline.opacity * within * (1.0 - inside(distance)) * shown(x, y)
+            });
+        }
+    } else {
+        let shadow = &style.inner_shadow;
+        if shadow.on && shadow.opacity > 0.0 {
+            let [dx, dy] = shadow_offset(drawn.inner_shadow_angle, shadow.distance);
+            let (radius, blur) = (shadow.radius, shadow.blur);
+            picture.paint(color(shadow.color), shape.bounds(pixel), &|x, y| {
+                let covered = inside(shape.distance([x, y]));
+                if covered <= 0.0 {
+                    return 0.0;
+                }
+                let moved = shape.distance([x - dx, y - dy]);
+                let dark = soft(-radius - blur / 2.0, -radius + blur / 2.0 + pixel, moved);
+                shadow.opacity * dark * covered * shown(x, y)
+            });
+        }
+        let line = &style.inner_line;
+        if line.on && line.opacity > 0.0 && line.width > 0.0 {
+            let width = line.width;
+            picture.paint(color(line.color), shape.bounds(pixel), &|x, y| {
+                let distance = shape.distance([x, y]);
+                let near = soft(-width - pixel / 2.0, -width + pixel / 2.0, distance);
+                line.opacity * near * inside(distance) * shown(x, y)
+            });
+        }
+    }
+}
+

@@ -1477,7 +1477,8 @@ impl App {
                 list = list.push(entry(preset.name.to_string(), preset.recipe));
             }
         }
-        list.padding(PANEL_PADDING).into()
+        // Too many to fit: they scroll.
+        scrollable(list.padding(PANEL_PADDING)).height(Fill).into()
     }
 
     /// The selected clip's way in: which, how long, each of its settings, the way to keep it

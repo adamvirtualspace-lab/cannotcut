@@ -1,0 +1,270 @@
+//! A picture's shape, for its shadows and lines (see `cannotcut_timeline::Style`): how far each
+//! point of the frame is from its edge. Words have the shape of their letters, worked out once
+//! as a distance field when they are drawn; every other picture is its rectangle as placed.
+//!
+//! Distances are shares of the frame's height, negative inside the shape. The viewer's shader
+//! works them the same way.
+
+use cannotcut_timeline::Affine;
+
+/// How far each pixel of a picture is from the edge of what it shows, in pixels: negative
+/// inside (where `alpha` is at least half), positive outside. Exact Euclidean distances to the
+/// nearest pixel across the edge, less half a pixel.
+pub fn signed_distances(alpha: &[u8], width: usize, height: usize) -> Vec<f32> {
+    let inside: Vec<bool> = alpha.iter().map(|value| *value >= 128).collect();
+    let to_inside = squared_distances(&inside, width, height, true);
+    let to_outside = squared_distances(&inside, width, height, false);
+    to_inside
+        .iter()
+        .zip(&to_outside)
+        .map(|(to_inside, to_outside)| {
+            if *to_inside == 0.0 {
+                -(to_outside.sqrt() - 0.5).max(0.0)
+            } else {
+                (to_inside.sqrt() - 0.5).max(0.0)
+            }
+        })
+        .collect()
+}
+
+/// For each pixel, the squared distance to the nearest pixel that is `inside` == `towards`
+/// (zero on those pixels): Felzenszwalb and Huttenlocher's two passes of lower envelopes.
+fn squared_distances(inside: &[bool], width: usize, height: usize, towards: bool) -> Vec<f32> {
+    const FAR: f32 = 1e12;
+    let mut grid: Vec<f32> = inside
+        .iter()
+        .map(|&pixel| if pixel == towards { 0.0 } else { FAR })
+        .collect();
+    let mut line = vec![0.0; width.max(height)];
+    let mut out = vec![0.0; width.max(height)];
+    for x in 0..width {
+        for y in 0..height {
+            line[y] = grid[y * width + x];
+        }
+        envelope(&line[..height], &mut out[..height]);
+        for y in 0..height {
+            grid[y * width + x] = out[y];
+        }
+    }
+    for y in 0..height {
+        let row = &mut grid[y * width..(y + 1) * width];
+        line[..width].copy_from_slice(row);
+        envelope(&line[..width], &mut out[..width]);
+        row.copy_from_slice(&out[..width]);
+    }
+    grid
+}
+
+/// The one-dimensional distance transform of `values` into `out`.
+fn envelope(values: &[f32], out: &mut [f32]) {
+    let count = values.len();
+    if count == 0 {
+        return;
+    }
+    let mut hulls = vec![0usize; count];
+    let mut bounds = vec![0.0f32; count + 1];
+    let mut top = 0;
+    bounds[0] = f32::NEG_INFINITY;
+    bounds[1] = f32::INFINITY;
+    for q in 1..count {
+        loop {
+            let p = hulls[top];
+            let cross = ((values[q] + (q * q) as f32) - (values[p] + (p * p) as f32))
+                / (2.0 * q as f32 - 2.0 * p as f32);
+            if cross <= bounds[top] && top > 0 {
+                top -= 1;
+                continue;
+            }
+            if cross <= bounds[top] {
+                hulls[0] = q;
+                bounds[0] = f32::NEG_INFINITY;
+                bounds[1] = f32::INFINITY;
+                break;
+            }
+            top += 1;
+            hulls[top] = q;
+            bounds[top] = cross;
+            bounds[top + 1] = f32::INFINITY;
+            break;
+        }
+    }
+    let mut at = 0;
+    for (q, out) in out.iter_mut().enumerate() {
+        while bounds[at + 1] < q as f32 {
+            at += 1;
+        }
+        let p = hulls[at];
+        let step = q as f32 - p as f32;
+        *out = step * step + values[p];
+    }
+}
+
+/// A picture's shape where it is placed in the frame.
+pub struct Shape<'a> {
+    /// Where the picture goes: from -1 to 1 across it to -1 to 1 across the frame, y up.
+    pub placement: Affine,
+    /// The frame's width over its height.
+    pub aspect: f32,
+    /// The picture's distance field (see [`signed_distances`]), with its width and height,
+    /// when it has a shape of its own; its rectangle otherwise.
+    pub field: Option<(&'a [f32], usize, usize)>,
+}
+
+impl Shape<'_> {
+    /// A point of the frame (-1 to 1 across it, y up) as shares of the frame's height from its
+    /// middle, where steps across and up are as long.
+    fn metric(&self, [x, y]: [f32; 2]) -> [f32; 2] {
+        [x * self.aspect / 2.0, y / 2.0]
+    }
+
+    /// How far `point` of the frame is from the picture's rectangle, negative inside.
+    fn from_rectangle(&self, point: [f32; 2]) -> f32 {
+        let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+            .map(|corner| self.metric(self.placement.apply(corner)));
+        let at = self.metric(point);
+        let mut nearest = f32::MAX;
+        for side in 0..4 {
+            let (from, to) = (corners[side], corners[(side + 1) % 4]);
+            let along = [to[0] - from[0], to[1] - from[1]];
+            let to_point = [at[0] - from[0], at[1] - from[1]];
+            let length = along[0] * along[0] + along[1] * along[1];
+            let share = if length > 0.0 {
+                ((to_point[0] * along[0] + to_point[1] * along[1]) / length).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let gap = [to_point[0] - along[0] * share, to_point[1] - along[1] * share];
+            nearest = nearest.min((gap[0] * gap[0] + gap[1] * gap[1]).sqrt());
+        }
+        if self.picture_point(point).is_some_and(|[x, y]| x.abs() <= 1.0 && y.abs() <= 1.0) {
+            -nearest
+        } else {
+            nearest
+        }
+    }
+
+    /// The point of the picture (-1 to 1 across it, y up) placed at `point` of the frame.
+    fn picture_point(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+        let [a, b, c, d, e, f] = self.placement.0;
+        let determinant = a * d - b * c;
+        if determinant.abs() < 1e-12 {
+            return None;
+        }
+        let (x, y) = (x - e, y - f);
+        Some([(d * x - c * y) / determinant, (a * y - b * x) / determinant])
+    }
+
+    /// How long a pixel of the picture is in the frame, in shares of its height: the mean of
+    /// its width and height there.
+    fn pixel_share(&self, width: usize, height: usize) -> f32 {
+        let [a, b, c, d, _, _] = self.placement.0;
+        let across = self.metric([a, b]);
+        let up = self.metric([c, d]);
+        let length = |[x, y]: [f32; 2]| (x * x + y * y).sqrt();
+        // A column is half the picture's side.
+        let per_pixel_across = 2.0 * length(across) / width.max(1) as f32;
+        let per_pixel_up = 2.0 * length(up) / height.max(1) as f32;
+        (per_pixel_across * per_pixel_up).sqrt()
+    }
+
+    /// How far `point` of the frame is from the edge of the picture's shape, in shares of the
+    /// frame's height, negative inside.
+    pub fn distance(&self, point: [f32; 2]) -> f32 {
+        let rectangle = self.from_rectangle(point);
+        let Some((field, width, height)) = self.field else {
+            return rectangle;
+        };
+        let Some([x, y]) = self.picture_point(point) else {
+            return rectangle;
+        };
+        // The field's pixel under the point, between four of them.
+        let column = ((x + 1.0) / 2.0 * width as f32 - 0.5).clamp(0.0, (width - 1) as f32);
+        let row = ((1.0 - y) / 2.0 * height as f32 - 0.5).clamp(0.0, (height - 1) as f32);
+        let (left, top) = (column.floor() as usize, row.floor() as usize);
+        let (right, bottom) = ((left + 1).min(width - 1), (top + 1).min(height - 1));
+        let (across, down) = (column - left as f32, row - top as f32);
+        let at = |x: usize, y: usize| field[y * width + x];
+        let upper = at(left, top) + (at(right, top) - at(left, top)) * across;
+        let lower = at(left, bottom) + (at(right, bottom) - at(left, bottom)) * across;
+        let pixels = upper + (lower - upper) * down;
+        // Outside the picture, nothing of it is nearer than its rectangle.
+        (pixels * self.pixel_share(width, height)).max(rectangle)
+    }
+
+    /// How far from the middle of the frame, in the frame's units, the shape and everything
+    /// `reach` (a share of the frame's height) round it can be: left, bottom, right, top.
+    pub fn bounds(&self, reach: f32) -> [f32; 4] {
+        let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+            .map(|corner| self.placement.apply(corner));
+        let (grow_x, grow_y) = (2.0 * reach / self.aspect, 2.0 * reach);
+        let xs = corners.map(|corner| corner[0]);
+        let ys = corners.map(|corner| corner[1]);
+        let low = |values: [f32; 4]| values.into_iter().fold(f32::MAX, f32::min);
+        let high = |values: [f32; 4]| values.into_iter().fold(f32::MIN, f32::max);
+        [low(xs) - grow_x, low(ys) - grow_y, high(xs) + grow_x, high(ys) + grow_y]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn distances_are_measured_from_the_edge() {
+        // A 3 by 3 square in the middle of 9 by 9.
+        let (width, height) = (9, 9);
+        let mut alpha = vec![0u8; width * height];
+        for y in 3..6 {
+            for x in 3..6 {
+                alpha[y * width + x] = 255;
+            }
+        }
+        let field = signed_distances(&alpha, width, height);
+        let at = |x: usize, y: usize| field[y * width + x];
+        assert_eq!(at(4, 4), -1.5);
+        assert_eq!(at(3, 3), -0.5);
+        assert_eq!(at(2, 4), 0.5);
+        assert_eq!(at(0, 4), 2.5);
+        assert!((at(0, 0) - (18.0f32.sqrt() - 0.5)).abs() < 1e-4);
+    }
+
+    #[test]
+    fn a_rectangle_is_measured_where_it_is_placed() {
+        // Half the frame's size in the middle of a square frame: its edge a quarter of the
+        // frame's height from the middle.
+        let shape = Shape {
+            placement: Affine([0.5, 0.0, 0.0, 0.5, 0.0, 0.0]),
+            aspect: 1.0,
+            field: None,
+        };
+        assert!((shape.distance([0.0, 0.0]) + 0.25).abs() < 1e-6);
+        assert!((shape.distance([1.0, 0.0]) - 0.25).abs() < 1e-6);
+        // Off a corner, straight out at 45 degrees.
+        let corner = shape.distance([1.0, 1.0]);
+        assert!((corner - (2.0f32).sqrt() * 0.25).abs() < 1e-5);
+        let [left, _, right, _] = shape.bounds(0.1);
+        assert!((left + 0.7).abs() < 1e-6 && (right - 0.7).abs() < 1e-6);
+    }
+
+    #[test]
+    fn letters_are_measured_by_their_field() {
+        let (width, height) = (8, 8);
+        let mut alpha = vec![0u8; width * height];
+        for y in 2..6 {
+            for x in 2..6 {
+                alpha[y * width + x] = 255;
+            }
+        }
+        let field = signed_distances(&alpha, width, height);
+        let shape = Shape {
+            placement: Affine::IDENTITY,
+            aspect: 1.0,
+            field: Some((&field, width, height)),
+        };
+        // The middle is two pixels in from the edge: a pixel is an eighth of the height.
+        assert!(shape.distance([0.0, 0.0]) < 0.0);
+        // A pixel's middle just left of the letters: half a pixel out.
+        let near = shape.distance([-1.0 + 2.0 * 1.5 / 8.0, 0.0 - 0.125]);
+        assert!(near > 0.0 && near < 0.13, "{near}");
+    }
+}

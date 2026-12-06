@@ -10,6 +10,7 @@ use crate::model::{
     new_id,
 };
 use crate::nest::Projects;
+use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
 use crate::transition::Transition;
@@ -99,6 +100,16 @@ pub enum Edit {
         clip: ClipId,
         transition: Option<Transition>,
     },
+    /// Gives a clip its shadows and lines, and their keyframes, in place of those it had.
+    SetStyle {
+        clip: ClipId,
+        style: Style,
+        keyframes: Keyframes<StyleProperty>,
+    },
+    /// Turns the project's light (see `Timeline::light`) to this many degrees.
+    SetLight {
+        angle: f32,
+    },
     /// Gives a clip these keyframes, in place of those it had (see [`Keyframes::is_valid`]).
     SetKeyframes {
         clip: ClipId,
@@ -146,6 +157,8 @@ impl Edit {
             Self::SetMuted { muted: false, .. } => "Unmute",
             Self::SetTransform { .. } => "Transform",
             Self::SetKeyframes { .. } => "Keyframes",
+            Self::SetStyle { .. } => "Shadow and lines",
+            Self::SetLight { .. } => "Light",
             Self::SetTransition { .. } => "Transition",
             Self::SetSpeed { .. } => "Speed",
             Self::SetGrade { .. } => "Colour",
@@ -294,6 +307,8 @@ impl Timeline {
                     transition_in: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,
+                    style: Style::NONE,
+                    style_keys: Keyframes::default(),
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -447,6 +462,28 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::SetStyle {
+                clip,
+                style,
+                keyframes,
+            } => {
+                if !style.is_valid() || !keyframes.is_valid() {
+                    return Err(EditError::OutOfBounds);
+                }
+                let (track, index) = self.locate(*clip)?;
+                if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                    clip.style = *style;
+                    clip.style_keys = keyframes.clone();
+                }
+                Ok(None)
+            }
+            Edit::SetLight { angle } => {
+                if !angle.is_finite() {
+                    return Err(EditError::OutOfBounds);
+                }
+                self.light = (angle + 180.0).rem_euclid(360.0) - 180.0;
+                Ok(None)
+            }
             Edit::SetKeyframes { clip, keyframes } => {
                 if !keyframes.is_valid() {
                     return Err(EditError::OutOfBounds);
@@ -491,6 +528,8 @@ impl Timeline {
                     transition_in: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,
+                    style: Style::NONE,
+                    style_keys: Keyframes::default(),
                     extras: Extras::default(),
                 };
                 let id = clip.id;

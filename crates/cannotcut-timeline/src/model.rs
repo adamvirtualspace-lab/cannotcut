@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use crate::Grade;
 use crate::nest::Nested;
 use crate::title::Title;
+use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform, transform_at};
 use crate::transition::{Phase, Transition, progress};
 
@@ -239,6 +240,9 @@ fn percent_decode(text: &str) -> String {
     String::from_utf8_lossy(&decoded).into_owned()
 }
 
+/// The way shadows fall in a new project: down and to the right.
+pub const LIGHT: f32 = 45.0;
+
 /// Names a clip for as long as it is on the timeline, whatever happens around it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ClipId(pub(crate) u64);
@@ -268,6 +272,9 @@ pub struct Clip {
     pub speed: f64,
     /// Its colour and filters (see [`Grade`]).
     pub grade: Grade,
+    /// Its shadows and lines (see [`Style`]); each number that has keyframes goes by those.
+    pub style: Style,
+    pub style_keys: Keyframes<StyleProperty>,
     pub extras: Extras,
 }
 
@@ -288,6 +295,18 @@ impl Clip {
     /// Where the clip's picture sits `offset` timeline frames into the clip.
     pub fn transform_at(&self, offset: i64) -> Transform {
         transform_at(self.transform, &self.keyframes, self.source_at(offset))
+    }
+
+    /// Its shadows and lines `offset` timeline frames into the clip.
+    pub fn style_at(&self, offset: i64) -> Style {
+        let at = self.source_at(offset);
+        let mut style = self.style;
+        for property in StyleProperty::ALL {
+            if let Some(value) = self.style_keys.value_at(property, at) {
+                property.set(&mut style, value);
+            }
+        }
+        style
     }
 
     /// Where in the media the clip is `offset` timeline frames in, as `source_start` counts:
@@ -577,6 +596,9 @@ pub struct Timeline {
     pub(crate) stack: Extras,
     /// The id given out last.
     pub(crate) next_id: u64,
+    /// The way the shadows that follow the project's light fall, in degrees clockwise from
+    /// straight right on screen.
+    pub(crate) light: f32,
 }
 
 impl Timeline {
@@ -593,7 +615,13 @@ impl Timeline {
             })],
             stack: Extras::default(),
             next_id: 0,
+            light: LIGHT,
         }
+    }
+
+    /// The way the shadows that follow the project's light fall (see [`crate::Aim::Light`]).
+    pub fn light(&self) -> f32 {
+        self.light
     }
 
     pub fn rate(&self) -> Rate {

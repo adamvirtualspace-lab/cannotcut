@@ -12,6 +12,7 @@ mod grade;
 mod model;
 mod nest;
 mod otio;
+mod style;
 mod title;
 mod transform;
 mod transition;
@@ -24,7 +25,11 @@ pub use model::{
     Clip, ClipId, Extras, FrameRange, Item, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
 };
 pub use nest::{Nested, Projects, Shot, Sound, frame_to_sample};
-pub use transform::{Affine, Framing, Key, Keyframes, Property, Transform, transform_at};
+pub use transform::{Affine, Framing, Key, Keyed, Keyframes, Property, Transform, transform_at};
+pub use style::{
+    Aim, Drawn, Line, MOST_DISTANCE, MOST_RADIUS, MOST_WIDTH, Shadow, Style, StyleProperty,
+    shadow_offset,
+};
 pub use title::{Title, TitleFont};
 pub use transition::{
     Dip, Ease, GROUPS, MOST_BLUR, Mask, Motion, Phase, Preset, Recipe, Reveal, Shape, Side,

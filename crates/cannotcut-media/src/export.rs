@@ -370,6 +370,47 @@ impl FilmPicture {
         }
     }
 
+    /// Paints `color` (red, green and blue, 0 to 1) over this picture, as much at each point
+    /// of the frame (-1 to 1 across it, y up) as `amount` gives there, 0 to 1. Only within
+    /// `bounds`, in the frame's units: left, bottom, right and top.
+    pub fn paint(&mut self, color: [f32; 3], bounds: [f32; 4], amount: &dyn Fn(f32, f32) -> f32) {
+        let (width, height) = (self.frame.width() as f32, self.frame.height() as f32);
+        let [y_value, cb, cr] = yuv_of(color);
+        let [left, bottom, right, top] = bounds;
+        let paint_plane = |target: &mut frame::Video, plane: usize, scale: f32, values: &[f32]| {
+            let stride = target.stride(plane);
+            let columns = (width / scale).ceil() as usize;
+            let rows = (height / scale).ceil() as usize;
+            let column_of = |x: f32| (((x + 1.0) / 2.0 * width / scale).max(0.0) as usize).min(columns);
+            let row_of = |y: f32| (((1.0 - y) / 2.0 * height / scale).max(0.0) as usize).min(rows);
+            let (first_column, last_column) = (column_of(left), (column_of(right) + 1).min(columns));
+            let (first_row, last_row) = (row_of(top), (row_of(bottom) + 1).min(rows));
+            let data = target.data_mut(plane);
+            for row in first_row..last_row {
+                let frame_y = 1.0 - (row as f32 + 0.5) * scale / height * 2.0;
+                for column in first_column..last_column {
+                    let frame_x = (column as f32 + 0.5) * scale / width * 2.0 - 1.0;
+                    let share = amount(frame_x, frame_y).clamp(0.0, 1.0);
+                    if share <= 0.0 {
+                        continue;
+                    }
+                    for (value, towards) in values.iter().enumerate() {
+                        let at = row * stride + column * values.len() + value;
+                        let under = f32::from(data[at]);
+                        data[at] = (under + (towards - under) * share).round().clamp(0.0, 255.0) as u8;
+                    }
+                }
+            }
+        };
+        paint_plane(&mut self.frame, 0, 1.0, &[y_value]);
+        if self.frame.format() == Pixel::NV12 {
+            paint_plane(&mut self.frame, 1, 2.0, &[cb, cr]);
+        } else {
+            paint_plane(&mut self.frame, 1, 2.0, &[cb]);
+            paint_plane(&mut self.frame, 2, 2.0, &[cr]);
+        }
+    }
+
     /// Makes it all black, and all of it seen.
     pub fn clear(&mut self) {
         self.alpha = None;
@@ -438,6 +479,10 @@ pub struct ClipReader {
     scaler_for: Option<(i32, u32, u32, u32, u32)>,
     /// Where the last picture went in the film's frame: left, top, width, height.
     drawn: Option<[u32; 4]>,
+    /// The last frame drawn, kept to draw again past the end of the clip.
+    last: Option<frame::Video>,
+    /// The first time asked for that lay past the end of the clip.
+    ended_at: Option<i64>,
 }
 
 // The scaler is only used by the reader that owns it, on one thread at a time.
@@ -499,6 +544,8 @@ impl ClipReader {
             scaler: ptr::null_mut(),
             scaler_for: None,
             drawn: None,
+            last: None,
+            ended_at: None,
         })
     }
 
@@ -514,20 +561,41 @@ impl ClipReader {
 
     /// Draws media frame `frame` into `picture`, scaled to fit with black around it. Frames
     /// must be asked for in order; asking for one again draws it again. False when the clip has
-    /// no such frame (past its end); `picture` is then left as it was.
+    /// no such frame (past its end): its last frame is drawn again then, as it is held on
+    /// screen, since `picture` may hold another clip's by now.
     pub fn draw(&mut self, frame: u64, picture: &mut FilmPicture) -> Result<bool, Error> {
         let target = self.frame_to_pts(frame);
+        if self.ended_at.is_some_and(|ended| target >= ended) {
+            return self.draw_last(picture);
+        }
         if self.current.is_none_or(|(start, _)| target < start) {
             self.seek(target)?;
         }
         // On to the frame showing at the target.
         while self.current.is_none_or(|(_, end)| end <= target) {
             if !self.advance()? {
-                return Ok(false);
+                self.ended_at = Some(target);
+                return self.draw_last(picture);
             }
         }
         self.convert(picture)?;
+        // A new reference to the frame in memory, not a copy of its pictures: the copy from
+        // the graphics card when it was decoded there, which cannot be copied from once the
+        // decoder has gone on.
+        let on_gpu =
+            HARDWARE.is_some_and(|hardware| self.decoded.format() == hardware.pixel.into());
+        self.last = Some(if on_gpu { &self.transfer } else { &self.decoded }.clone());
         Ok(true)
+    }
+
+    /// Draws the last frame drawn again, if there was one. False either way: the frame asked
+    /// for is not there.
+    fn draw_last(&mut self, picture: &mut FilmPicture) -> Result<bool, Error> {
+        if let Some(last) = &self.last {
+            self.decoded = last.clone();
+            self.convert(picture)?;
+        }
+        Ok(false)
     }
 
     fn seek(&mut self, target: i64) -> Result<(), Error> {
@@ -546,6 +614,7 @@ impl ClipReader {
         self.decoder.flush();
         self.current = None;
         self.drained = false;
+        self.ended_at = None;
         Ok(())
     }
 
