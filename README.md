@@ -35,7 +35,7 @@
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
 - Add text titles, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
 - Speed clips up or slow them down (0.1× to 10×)
-- Change colour (brightness, contrast, saturation, warmth, tint) and add blur, sharpen or a vignette
+- Grade colour: exposure, shadows to highlights, hue and vibrance, HSL per colour, lift/gamma/gain wheels and curves, plus blur, sharpen and vignette; every slider keyable
 - Start from a ready-made look: black & white, warm, cool, vivid, faded, film or dream
 
 **Finish**

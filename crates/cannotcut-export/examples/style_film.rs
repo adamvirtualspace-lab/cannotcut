@@ -130,6 +130,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         keyframes: Default::default(),
     })?;
     timeline.apply(&Edit::SetLight { angle: 60.0 })?;
+    // With STYLE_FILM_GRADE set, the clip underneath is graded too, to compare the viewer's
+    // grading with the film's.
+    if std::env::var_os("STYLE_FILM_GRADE").is_some() {
+        use cannotcut_timeline::{Grade, ToneCurve, Wheel};
+        let mut grade = Grade {
+            exposure: 0.4,
+            ..Grade::NEUTRAL
+        };
+        grade.bands[5] = [1.0, 0.0, 0.0];
+        grade.curves[0] = ToneCurve::through(&[[0.25, 0.15], [0.75, 0.85]]).ok_or("a curve")?;
+        grade.wheels[2] = Wheel { x: -0.5, y: -0.6, level: 0.0 };
+        timeline.apply(&Edit::SetGrade { clip: placed[0], grade })?;
+    }
     // To time the film without them.
     if std::env::var_os("STYLE_FILM_PLAIN").is_some() {
         for clip in [over, placed[2]] {

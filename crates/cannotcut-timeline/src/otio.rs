@@ -20,6 +20,7 @@ use crate::model::{
     new_id,
 };
 use crate::animate::{TextAnimation, TextProperty};
+use crate::grade::{Curve, Wheel};
 use crate::style::{Aim, Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
@@ -244,6 +245,9 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if !clip.style_keys.is_empty() {
         own.insert("style_keys".to_string(), clip.style_keys.value());
     }
+    if !clip.grade_keys.is_empty() {
+        own.insert("grade_keys".to_string(), clip.grade_keys.value());
+    }
     if !clip.animation.is_none() {
         own.insert("animation".to_string(), clip.animation.value());
     }
@@ -324,6 +328,9 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     }
     if !clip.style_keys.is_empty() {
         own["style_keys"] = clip.style_keys.value();
+    }
+    if !clip.grade_keys.is_empty() {
+        own["grade_keys"] = clip.grade_keys.value();
     }
     if !clip.animation.is_none() {
         own["animation"] = clip.animation.value();
@@ -482,6 +489,11 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
     let speed = take_speed(&mut extras.effects);
     let grade = take_grade(&mut extras.effects);
     let own = extras.metadata.remove(OWN_METADATA);
+    let grade_keys = own
+        .as_ref()
+        .and_then(|own| own.get("grade_keys"))
+        .map(Keyframes::from_value)
+        .unwrap_or_default();
     let volume = own
         .as_ref()
         .and_then(|own| own.get("volume")?.as_f64())
@@ -506,6 +518,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         transition_in: None,
         speed,
         grade,
+        grade_keys,
         style,
         style_keys,
         animation,
@@ -628,6 +641,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         .map_or(1.0, |volume| volume as f32);
     let (transform, keyframes) = placement(&own);
     let (style, style_keys) = styling(&own);
+    let grade_keys = own.get("grade_keys").map(Keyframes::from_value).unwrap_or_default();
     let (animation, animation_keys) = animating(&own);
     Ok(Clip {
         id: new_id(next_id),
@@ -642,6 +656,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         transition_in: None,
         speed,
         grade,
+        grade_keys,
         style,
         style_keys,
         animation,
@@ -804,9 +819,28 @@ fn take_grade(effects: &mut Vec<Value>) -> Grade {
     let mut grade = Grade::NEUTRAL;
     if let Some(metadata) = effect.get("metadata") {
         for setting in Grade::SETTINGS {
-            let key = setting.name.to_lowercase();
-            if let Some(value) = metadata.get(&key).and_then(Value::as_f64) {
+            if let Some(value) = metadata.get(setting.key).and_then(Value::as_f64) {
                 grade = setting.set(&grade, value as f32);
+            }
+        }
+        let pair = |value: &Value| -> Option<[f32; 2]> {
+            Some([value.get(0)?.as_f64()? as f32, value.get(1)?.as_f64()? as f32])
+        };
+        if let Some(wheels) = metadata.get("wheels").and_then(Value::as_array) {
+            for (wheel, kept) in grade.wheels.iter_mut().zip(wheels) {
+                if let Some([x, y]) = pair(kept) {
+                    let length = x.hypot(y);
+                    let shrink = if length > 1.0 { 1.0 / length } else { 1.0 };
+                    *wheel = Wheel { x: x * shrink, y: y * shrink, ..*wheel };
+                }
+            }
+        }
+        if let Some(curves) = metadata.get("curves").and_then(Value::as_array) {
+            for (curve, kept) in grade.curves.iter_mut().zip(curves) {
+                let points: Vec<[f32; 2]> = kept.as_array().into_iter().flatten().filter_map(pair).collect();
+                if let Some(read) = Curve::through(&points) {
+                    *curve = read;
+                }
             }
         }
     }
@@ -818,13 +852,23 @@ fn take_grade(effects: &mut Vec<Value>) -> Grade {
 fn effects_with_speed(clip: &Clip) -> Vec<Value> {
     let mut effects = clip.extras.effects.clone();
     if !clip.grade.is_neutral() {
-        let settings: serde_json::Map<String, Value> = Grade::SETTINGS
+        // The sliders moved from neutral; what is missing reads back as neutral.
+        let mut settings: serde_json::Map<String, Value> = Grade::SETTINGS
             .iter()
+            .filter(|setting| setting.get(&clip.grade) != setting.neutral)
             .map(|setting| {
                 let value = (f64::from(setting.get(&clip.grade)) * 1000.0).round() / 1000.0;
-                (setting.name.to_lowercase(), json!(value))
+                (setting.key.to_string(), json!(value))
             })
             .collect();
+        if clip.grade.wheels.iter().any(|wheel| wheel.x != 0.0 || wheel.y != 0.0) {
+            let wheels: Vec<Value> = clip.grade.wheels.iter().map(|wheel| json!([wheel.x, wheel.y])).collect();
+            settings.insert("wheels".to_string(), Value::Array(wheels));
+        }
+        if clip.grade.curves.iter().any(|curve| !curve.is_straight()) {
+            let curves: Vec<Value> = clip.grade.curves.iter().map(|curve| json!(curve.points())).collect();
+            settings.insert("curves".to_string(), Value::Array(curves));
+        }
         effects.push(json!({
             "OTIO_SCHEMA": "Effect.1",
             "name": "",

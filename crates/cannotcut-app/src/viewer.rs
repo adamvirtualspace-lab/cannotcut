@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cannotcut_media::{Colors, Matrix};
-use cannotcut_timeline::{Drawn, Framing, Reveal, shadow_offset};
+use cannotcut_timeline::{Drawn, Framing, RGB_UNIFORMS, Reveal, shadow_offset};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Rectangle, Size, mouse, wgpu};
 
 /// A 4x4 matrix and four vectors of four; see `Uniforms` in the shader.
-const UNIFORM_FLOATS: usize = 84;
+const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * size_of::<f32>();
 /// The value 8-bit chroma samples take for "no colour", as sampled from a texture.
 const NEUTRAL_CHROMA: f32 = 128.0 / 255.0;
@@ -137,6 +137,7 @@ impl shader::Primitive for Composite {
                 }),
                 grade: framing.1.uniforms(),
                 style: style_uniforms(&framing.2, corners, size, field, aspect, pixel),
+                grade_rgb: framing.1.rgb_uniforms(),
             };
             pipeline.load(device, queue, slot, &picture.0, placed);
         }
@@ -187,6 +188,8 @@ struct Placed {
     wash: [f32; 4],
     /// Its shadows and lines (see `style_uniforms`).
     style: [f32; 32],
+    /// What works on RGB in its grade (see `Grade::rgb_uniforms`).
+    grade_rgb: [f32; RGB_UNIFORMS],
     /// Its colour and filters, as `Grade::uniforms` gives them.
     grade: [f32; 8],
 }
@@ -417,6 +420,7 @@ impl Pipeline {
         uniforms[44..46].copy_from_slice(&placed.travel);
         uniforms[48..52].copy_from_slice(&placed.wash);
         uniforms[52..84].copy_from_slice(&placed.style);
+        uniforms[84..].copy_from_slice(&placed.grade_rgb);
         let mut bytes = [0; UNIFORM_BYTES];
         for (chunk, value) in bytes.chunks_exact_mut(size_of::<f32>()).zip(uniforms) {
             chunk.copy_from_slice(&value.to_ne_bytes());
@@ -730,5 +734,21 @@ mod tests {
         assert_eq!(covered((1920, 1080), Size::new(1600.0, 900.0)), [1.0, 1.0]);
         assert_eq!(covered((1920, 1080), Size::new(1600.0, 1800.0)), [1.0, 0.5]);
         assert_eq!(covered((1080, 1920), Size::new(1920.0, 1920.0)), [0.5625, 1.0]);
+    }
+}
+
+#[cfg(test)]
+mod shader_tests {
+    #[test]
+    fn the_shader_is_valid_wgsl() {
+        let source = include_str!("viewer.wgsl");
+        let module = naga::front::wgsl::parse_str(source)
+            .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
+        naga::valid::Validator::new(
+            naga::valid::ValidationFlags::all(),
+            naga::valid::Capabilities::empty(),
+        )
+        .validate(&module)
+        .unwrap_or_else(|error| panic!("{error:?}"));
     }
 }

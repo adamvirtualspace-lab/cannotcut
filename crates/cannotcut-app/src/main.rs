@@ -10,6 +10,7 @@ mod dock;
 mod fit;
 mod frame_meter;
 mod gizmo;
+mod grade_widgets;
 mod motion;
 mod icons;
 mod panels;
@@ -437,6 +438,19 @@ enum Message {
     /// The selected clip's colour, while one of its sliders is dragged: shown, not yet an edit.
     GradeChanged(cannotcut_timeline::Grade),
     GradeReleased,
+    /// The selected clip's colour set to this at once, keyed sliders keyed at the playhead.
+    GradeSet(cannotcut_timeline::Grade),
+    /// A keyframe of one of the selected clip's colour sliders at the playhead, added or taken
+    /// away.
+    GradeKeyToggled(cannotcut_timeline::GradeProperty),
+    /// The playhead to that slider's next keyframe, or with false its previous one.
+    GradeKeyStepped(cannotcut_timeline::GradeProperty, bool),
+    /// One of the Colour tab's sections opened or closed.
+    GradeSectionToggled(cannotcut_timeline::Section),
+    /// Which curve the curve editor bends: master, red, green or blue.
+    CurveChannelChosen(usize),
+    /// Which colour band's sliders the Colour tab shows.
+    BandChosen(usize),
     /// The selected clips to take this colour and filters.
     GradeChosen(cannotcut_timeline::Grade),
     /// The selected clip's speed slider, dragged: the speed's base-ten logarithm.
@@ -940,7 +954,12 @@ struct App {
     waveform_queue: VecDeque<(String, PathBuf)>,
     reading_waveform: bool,
     /// The colour edit a slider makes, shown before it is made.
-    grade_drag: Option<Edit>,
+    grade_drag: Option<(cannotcut_timeline::Grade, Edit)>,
+    /// The Colour tab's sections that are open.
+    grade_open: Vec<cannotcut_timeline::Section>,
+    /// The curve the curve editor bends, and the colour band whose sliders are shown.
+    curve_channel: usize,
+    band_shown: usize,
     /// The volume the slider stands at while it is dragged.
     volume_drag: Option<f32>,
     /// The length being dragged for the selected clip's transition, in frames.
@@ -1219,6 +1238,9 @@ impl App {
             reading_waveform: false,
             volume_drag: None,
             grade_drag: None,
+            grade_open: vec![cannotcut_timeline::Section::Basic],
+            curve_channel: 0,
+            band_shown: 0,
             transform_drag: None,
             scale_linked: true,
             style_drag: None,
@@ -3124,11 +3146,10 @@ impl App {
             Message::TextAdded => return self.add_text(),
             Message::GradeChanged(grade) => {
                 // Shown in the viewer while dragging; made an edit once let go.
-                if let Some(clip) = self.selected_clip() {
-                    let edit = Edit::SetGrade { clip, grade };
+                if let Some(edit) = self.grade_edit(grade) {
                     let mut timeline = self.history.timeline().clone();
                     if timeline.apply(&edit).is_ok() {
-                        self.grade_drag = Some(edit);
+                        self.grade_drag = Some((grade, edit));
                         self.preview = Some(Preview {
                             timeline,
                             look_at: None,
@@ -3139,12 +3160,44 @@ impl App {
             }
             Message::GradeReleased => {
                 self.preview = None;
-                if let Some(edit) = self.grade_drag.take() {
+                if let Some((_, edit)) = self.grade_drag.take() {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
+                }
+                self.place_again();
+            }
+            Message::GradeSet(grade) => {
+                self.preview = None;
+                self.grade_drag = None;
+                if let Some(edit) = self.grade_edit(grade) {
                     let task = self.edit(&edit);
                     self.place_again();
                     return task;
                 }
             }
+            Message::GradeKeyToggled(property) => {
+                if let Some(edit) = self.grade_key_toggle(property) {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
+                }
+            }
+            Message::GradeKeyStepped(property, forward) => {
+                if let Some(frame) = self.next_grade_key(property, forward) {
+                    return self.move_playhead(frame);
+                }
+            }
+            Message::GradeSectionToggled(section) => {
+                match self.grade_open.iter().position(|open| *open == section) {
+                    Some(place) => {
+                        self.grade_open.remove(place);
+                    }
+                    None => self.grade_open.push(section),
+                }
+            }
+            Message::CurveChannelChosen(channel) => self.curve_channel = channel.min(3),
+            Message::BandChosen(band) => self.band_shown = band.min(7),
             Message::GradeChosen(grade) => {
                 let timeline = self.history.timeline();
                 // Every selected clip with a picture of its own; words keep their colour.
@@ -3848,6 +3901,94 @@ impl App {
         let (clip, start, _) = self.clip_at_playhead()?;
         let frames = clip
             .animation_keys
+            .of(property)
+            .iter()
+            .map(|key| start + clip.offset_of(key.at))
+            .filter(|frame| (start..start + clip.duration).contains(frame));
+        if forward {
+            frames.filter(|frame| *frame > self.playhead).min()
+        } else {
+            frames.filter(|frame| *frame < self.playhead).max()
+        }
+    }
+
+    /// The edit that gives the selected clip `grade` at the playhead: each slider that changes
+    /// goes in a keyframe there if it has keyframes, else in the clip's own colour, as does
+    /// what is not on a slider (the wheels' colours, the curves).
+    fn grade_edit(&self, grade: cannotcut_timeline::Grade) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let now = clip.grade_at(offset);
+        let at = clip.source_at(offset);
+        let mut own = grade;
+        for property in cannotcut_timeline::GRADE_PROPERTIES {
+            let setting = property.setting();
+            own = setting.set(&own, setting.get(&clip.grade));
+        }
+        let mut keyframes = clip.grade_keys.clone();
+        for property in cannotcut_timeline::GRADE_PROPERTIES {
+            let setting = property.setting();
+            let value = setting.get(&grade);
+            if value == setting.get(&now) {
+                continue;
+            }
+            if keyframes.is_keyed(property) {
+                keyframes.put(property, at, value);
+            } else {
+                own = setting.set(&own, value);
+            }
+        }
+        Some(Edit::Many {
+            label: "Colour",
+            edits: vec![
+                Edit::SetGrade {
+                    clip: clip.id,
+                    grade: own,
+                },
+                Edit::SetGradeKeys {
+                    clip: clip.id,
+                    keyframes,
+                },
+            ],
+        })
+    }
+
+    /// The edit that puts a keyframe of a colour slider at the playhead on the selected clip,
+    /// holding its value there, or takes away the one there; the last one gone, the clip keeps
+    /// the value it had there.
+    fn grade_key_toggle(&self, property: cannotcut_timeline::GradeProperty) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let at = clip.source_at(offset);
+        let setting = property.setting();
+        let (mut own, mut keyframes) = (clip.grade, clip.grade_keys.clone());
+        match keyframes.take(property, at) {
+            Some(value) => {
+                if !keyframes.is_keyed(property) {
+                    own = setting.set(&own, value);
+                }
+            }
+            None => keyframes.put(property, at, setting.get(&clip.grade_at(offset))),
+        }
+        Some(Edit::Many {
+            label: "Colour keyframes",
+            edits: vec![
+                Edit::SetGrade {
+                    clip: clip.id,
+                    grade: own,
+                },
+                Edit::SetGradeKeys {
+                    clip: clip.id,
+                    keyframes,
+                },
+            ],
+        })
+    }
+
+    /// The timeline frame of the selected clip's next keyframe of a colour slider after the
+    /// playhead, or with `forward` false the one before it.
+    fn next_grade_key(&self, property: cannotcut_timeline::GradeProperty, forward: bool) -> Option<i64> {
+        let (clip, start, _) = self.clip_at_playhead()?;
+        let frames = clip
+            .grade_keys
             .of(property)
             .iter()
             .map(|key| start + clip.offset_of(key.at))

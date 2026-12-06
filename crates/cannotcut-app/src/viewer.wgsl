@@ -44,6 +44,8 @@ struct Uniforms {
     // its shadows and lines; z: the frame's width over its height; w: above zero when it has
     // any.
     reach: vec4<f32>,
+    // What works on RGB in its grade: see `finish`.
+    grade_rgb: array<vec4<f32>, 47>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -140,6 +142,160 @@ fn srgb_to_linear(encoded: vec3<f32>) -> vec3<f32> {
     let low = encoded / 12.92;
     let high = pow((encoded + 0.055) / 1.055, vec3<f32>(2.4));
     return select(high, low, encoded <= vec3<f32>(0.04045));
+}
+
+// What works on RGB in the clip's grade (see `Grade::rgb_uniforms` and `Grade::finish`): rows
+// 0 and 1 the exposure, tones, hue (in turns) and vibrance; row 2 whether any of it, the bands,
+// the wheels and the curves change the picture; rows 3 to 10 each band's hue, saturation and
+// lightness; rows 11 to 13 how far lift, gamma and gain move red, green and blue; row 14 how
+// many points each curve has; then each curve's points, eight rows each: where, to what, and
+// the slope there.
+fn linear_to_srgb(linear: vec3<f32>) -> vec3<f32> {
+    let clamped = clamp(linear, vec3<f32>(0.0), vec3<f32>(1.0));
+    let low = clamped * 12.92;
+    let high = 1.055 * pow(clamped, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(high, low, clamped <= vec3<f32>(0.0031308));
+}
+
+fn luma709(color: vec3<f32>) -> f32 {
+    return dot(color, vec3<f32>(0.2126, 0.7152, 0.0722));
+}
+
+fn hue_color(hue: f32) -> vec3<f32> {
+    let at = fract(hue) * 6.0;
+    return clamp(
+        abs((vec3<f32>(at) + vec3<f32>(0.0, 4.0, 2.0)) % 6.0 - 3.0) - 1.0,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+fn to_hsl(color: vec3<f32>) -> vec3<f32> {
+    let high = max(color.r, max(color.g, color.b));
+    let low = min(color.r, min(color.g, color.b));
+    let lightness = (high + low) / 2.0;
+    let spread = high - low;
+    if spread <= 1e-6 {
+        return vec3<f32>(0.0, 0.0, lightness);
+    }
+    let saturation = min(spread / max(1.0 - abs(2.0 * lightness - 1.0), 1e-6), 1.0);
+    var hue: f32;
+    if high == color.r {
+        let h = (color.g - color.b) / spread;
+        hue = h - 6.0 * floor(h / 6.0);
+    } else if high == color.g {
+        hue = (color.b - color.r) / spread + 2.0;
+    } else {
+        hue = (color.r - color.g) / spread + 4.0;
+    }
+    return vec3<f32>(hue / 6.0, saturation, lightness);
+}
+
+fn from_hsl(hsl: vec3<f32>) -> vec3<f32> {
+    let chroma = (1.0 - abs(2.0 * hsl.z - 1.0)) * hsl.y;
+    return clamp((hue_color(hsl.x) - 0.5) * chroma + hsl.z, vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn smooth_rise(low: f32, high: f32, x: f32) -> f32 {
+    let t = clamp((x - low) / (high - low), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// What curve `index` makes of `value`, between its points, without overshooting.
+fn curve_apply(index: i32, value: f32) -> f32 {
+    let x = clamp(value, 0.0, 1.0);
+    let count = i32(uniforms.grade_rgb[14][index]);
+    let first = 15 + index * 8;
+    var at = count - 2;
+    for (var point = 0; point < count - 1; point++) {
+        if x <= uniforms.grade_rgb[first + point + 1].x {
+            at = point;
+            break;
+        }
+    }
+    let start = uniforms.grade_rgb[first + at];
+    let end = uniforms.grade_rgb[first + at + 1];
+    let width = max(end.x - start.x, 1e-6);
+    let t = (x - start.x) / width;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    let made = (2.0 * t3 - 3.0 * t2 + 1.0) * start.y
+        + (t3 - 2.0 * t2 + t) * width * start.z
+        + (-2.0 * t3 + 3.0 * t2) * end.y
+        + (t3 - t2) * width * end.z;
+    return clamp(made, 0.0, 1.0);
+}
+
+fn finish(rgb: vec3<f32>) -> vec3<f32> {
+    let g = uniforms.grade_rgb[0];
+    let h = uniforms.grade_rgb[1];
+    let flags = uniforms.grade_rgb[2];
+    var color = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if g.x != 0.0 {
+        color = linear_to_srgb(srgb_to_linear(color) * exp2(g.x));
+    }
+    if any(vec4<f32>(g.y, g.z, g.w, h.x) != vec4<f32>(0.0)) || h.y != 0.0 {
+        let l = clamp(luma709(color), 0.0, 1.0);
+        let weights = array<f32, 5>(
+            1.0 - smooth_rise(0.0, 0.5, l),
+            1.0 - min(abs(l - 0.5) * 2.0, 1.0),
+            smooth_rise(0.5, 1.0, l),
+            smooth_rise(0.75, 1.0, l),
+            1.0 - smooth_rise(0.0, 0.25, l),
+        );
+        let shift = (g.y * weights[0] + g.z * weights[1] + g.w * weights[2] + h.x * weights[3]
+            + h.y * weights[4]) * 0.25;
+        color = clamp(color + shift, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    if h.z != 0.0 || h.w != 0.0 || flags.y > 0.5 {
+        var hsl = to_hsl(color);
+        let original = hsl.y;
+        hsl.x += h.z;
+        hsl.y = clamp(hsl.y + h.w * hsl.y * (1.0 - hsl.y) * 2.0, 0.0, 1.0);
+        if flags.y > 0.5 {
+            var hues = array<f32, 9>(
+                0.0, 30.0 / 360.0, 60.0 / 360.0, 120.0 / 360.0, 180.0 / 360.0, 240.0 / 360.0,
+                270.0 / 360.0, 300.0 / 360.0, 1.0,
+            );
+            let hue = fract(hsl.x);
+            var turn = 0.0;
+            var stronger = 0.0;
+            var lighter = 0.0;
+            for (var band = 0; band < 8; band++) {
+                let start = hues[band];
+                let end = hues[band + 1];
+                if hue >= start && hue < end {
+                    let share = (hue - start) / (end - start);
+                    let next = (band + 1) % 8;
+                    let here = uniforms.grade_rgb[3 + band];
+                    let there = uniforms.grade_rgb[3 + next];
+                    turn = here.x * (1.0 - share) + there.x * share;
+                    stronger = here.y * (1.0 - share) + there.y * share;
+                    lighter = here.z * (1.0 - share) + there.z * share;
+                }
+            }
+            hsl.x += turn * 30.0 / 360.0;
+            hsl.y = clamp(hsl.y * (1.0 + stronger), 0.0, 1.0);
+            hsl.z = clamp(hsl.z + lighter * 0.3 * original, 0.0, 1.0);
+        }
+        color = from_hsl(vec3<f32>(fract(hsl.x), hsl.y, hsl.z));
+    }
+    if flags.z > 0.5 {
+        let lift = uniforms.grade_rgb[11].rgb;
+        let gamma = uniforms.grade_rgb[12].rgb;
+        let gain = uniforms.grade_rgb[13].rgb;
+        color = color + lift * (1.0 - color);
+        color = color * (1.0 + gain);
+        color = pow(clamp(color, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0 / (1.0 + gamma));
+    }
+    if flags.w > 0.5 {
+        color = vec3<f32>(
+            curve_apply(1, curve_apply(0, color.r)),
+            curve_apply(2, curve_apply(0, color.g)),
+            curve_apply(3, curve_apply(0, color.b)),
+        );
+    }
+    return clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 // Luma and chroma at `uv`, as stored.
@@ -266,6 +422,9 @@ fn fragment(in: Corner) -> @location(0) vec4<f32> {
     let texture_seen = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).r;
     var rgb = (uniforms.to_rgb * vec4<f32>(yuv, 1.0)).rgb;
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    if uniforms.grade_rgb[2].x > 0.5 {
+        rgb = finish(rgb);
+    }
     var seen = texture_seen;
     if uniforms.reach.w > 0.0 {
         let made = styled(in.in_frame, in.uv, rgb, texture_seen);

@@ -18,6 +18,7 @@ use cannotcut_timeline::{
     Shape, Side as From, Slot, Style, StyleProperty, TextAnimation, TextProperty, Title, TitleFont,
     Unit, presets, text_presets,
 };
+use cannotcut_timeline::{BAND_NAMES, GRADE_PROPERTIES, GradeProperty, Section};
 use iced::widget::{Row, canvas, column, pane_grid, row, scrollable, stack, text_editor};
 use iced::{Padding, Point, Rectangle, Vector, mouse};
 
@@ -1221,8 +1222,9 @@ impl App {
         .into()
     }
 
-    /// The selected clip's colour and filters, as it is shown: a slider for each, and a way back
-    /// to the picture as recorded.
+    /// The selected clip's colour and filters, as they are at the playhead, in sections that
+    /// open and close: sliders (each keyable), the colour bands, the curves and the wheels, and
+    /// a way back to the picture as recorded.
     fn grade_controls(&self, clip: &Clip) -> Element<'_, Message> {
         if clip.media.title.is_some() {
             let about = "Words keep the colour picked for them in the Video tab.";
@@ -1237,60 +1239,198 @@ impl App {
             .padding(PANEL_PADDING)
             .into();
         }
+        let offset = self.clip_at_playhead().map_or(0, |(_, _, offset)| offset);
         // While a slider is dragged, as it is being set.
-        let grade = match &self.grade_drag {
-            Some(Edit::SetGrade { grade, .. }) => *grade,
-            _ => clip.grade,
-        };
-        let slider_row = |setting: cannotcut_timeline::Setting| -> Element<'_, Message> {
-            let value = setting.get(&grade);
-            let slider = iced::widget::slider(setting.min..=setting.max, value, move |value| {
-                Message::GradeChanged(setting.set(&grade, value))
-            })
-            .step(0.01_f32)
-            .on_release(Message::GradeReleased);
-            let shown = if setting.neutral == 1.0 {
-                format!("{:.0}%", value * 100.0)
-            } else {
-                format!("{:+.0}", value * 100.0)
+        let grade = self
+            .grade_drag
+            .as_ref()
+            .map_or_else(|| clip.grade_at(offset), |(grade, _)| *grade);
+        let here = clip.source_at(offset);
+        let slider_row = |property: GradeProperty| -> Element<'_, Message> {
+            let keying = Keying {
+                keyed: clip.grade_keys.is_keyed(property),
+                here: clip.grade_keys.key_at(property, here).is_some(),
+                before: self.next_grade_key(property, false).is_some(),
+                after: self.next_grade_key(property, true).is_some(),
             };
-            row![
-                ui_text(setting.name)
-                    .size(theme::text_size(DETAIL_TEXT_SIZE))
-                    .font(theme::small_font())
-                    .color(theme::TEXT_DIM)
-                    .width(DETAIL_LABEL_WIDTH),
-                slider,
-                ui_text(shown)
-                    .size(theme::text_size(DETAIL_TEXT_SIZE))
-                    .width(TRANSFORM_VALUE_WIDTH),
-            ]
-            .spacing(8)
-            .align_y(Center)
+            grade_row(property, grade, keying)
+        };
+        let rows_of = |wanted: Section| -> Element<'_, Message> {
+            Column::with_children(
+                GRADE_PROPERTIES
+                    .iter()
+                    .filter(|property| property.setting().section == wanted)
+                    .map(|property| slider_row(*property)),
+            )
+            .spacing(6)
             .into()
         };
-        let settings = cannotcut_timeline::Grade::SETTINGS;
-        let (colour, filters) = settings.split_at(5);
+        let heading = |which: Section, words: &'static str| -> Element<'_, Message> {
+            let open = self.grade_open.contains(&which);
+            button(
+                row![
+                    icon(if open { Icon::Down } else { Icon::Next }, KEY_ICON_SIZE, theme::TEXT_DIM),
+                    section(words.to_string()),
+                ]
+                .spacing(6)
+                .align_y(Center),
+            )
+            .padding([2, 0])
+            .style(theme::quiet)
+            .on_press(Message::GradeSectionToggled(which))
+            .into()
+        };
+        let open = |which: Section| self.grade_open.contains(&which);
+        let mut body = column![].spacing(10);
+        for (which, words) in [
+            (Section::Basic, "Basic"),
+            (Section::Tone, "Light"),
+            (Section::Color, "Colour"),
+            (Section::Bands, "Colour bands (HSL)"),
+            (Section::Wheels, "Wheels"),
+            (Section::Curves, "Curves"),
+            (Section::Filters, "Filters"),
+        ] {
+            body = body.push(heading(which, words));
+            if !open(which) {
+                continue;
+            }
+            body = body.push(match which {
+                Section::Bands => self.band_controls(grade, &slider_row),
+                Section::Wheels => self.wheel_controls(grade, &rows_of),
+                Section::Curves => self.curve_controls(grade),
+                _ => rows_of(which),
+            });
+        }
         let reset = button(theme::display("Reset"))
             .style(theme::normal)
             .on_press_maybe(
-                (!clip.grade.is_neutral())
+                (!clip.grade.is_neutral() || !clip.grade_keys.is_empty())
                     .then_some(Message::GradeChosen(cannotcut_timeline::Grade::NEUTRAL)),
             );
-        let about = "Looks to start from are in the Effects tab.";
+        let about = "Looks to start from are in the Effects tab. Click a diamond to key a \
+                     slider here and change it over time.";
+        scrollable(
+            column![
+                body,
+                row![reset].spacing(8),
+                ui_text(about)
+                    .size(theme::text_size(DETAIL_TEXT_SIZE))
+                    .font(theme::small_font())
+                    .color(theme::TEXT_DIM),
+            ]
+            .spacing(10)
+            .padding(PANEL_PADDING),
+        )
+        .height(Fill)
+        .into()
+    }
+
+    /// A colour band's hue, saturation and lightness: a swatch for each band, the chosen one's
+    /// sliders under them.
+    fn band_controls<'a>(
+        &'a self,
+        grade: cannotcut_timeline::Grade,
+        slider_row: &dyn Fn(GradeProperty) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let swatches = (0..8).map(|band| {
+            let [red, green, blue] = cannotcut_timeline::hue_color(BAND_HUES_SHOWN[band]);
+            let face = Color::from_rgb(red, green, blue);
+            let chosen = band == self.band_shown;
+            let moved = grade.bands[band] != [0.0; 3];
+            let ring = if chosen { theme::TEXT } else if moved { theme::accent() } else { Color::TRANSPARENT };
+            hint(
+                button(space().width(SWATCH).height(SWATCH))
+                    .padding(0)
+                    .style(move |_, _| button::Style {
+                        background: Some(face.into()),
+                        border: iced::Border {
+                            color: ring,
+                            width: 2.0,
+                            radius: 4.0.into(),
+                        },
+                        ..button::Style::default()
+                    })
+                    .on_press(Message::BandChosen(band)),
+                BAND_NAMES[band],
+            )
+        });
+        let first = 16 + self.band_shown * 3;
         column![
-            section("Colour".to_string()),
-            Column::with_children(colour.iter().map(|setting| slider_row(*setting))).spacing(6),
-            section("Filters".to_string()),
-            Column::with_children(filters.iter().map(|setting| slider_row(*setting))).spacing(6),
-            row![reset].spacing(8),
-            ui_text(about)
+            Row::with_children(swatches).spacing(6),
+            Column::with_children((first..first + 3).map(|place| slider_row(GradeProperty(place)))).spacing(6),
+        ]
+        .spacing(8)
+        .into()
+    }
+
+    /// Lift, gamma and gain: a wheel for each to drag its colour on, and their level sliders.
+    fn wheel_controls<'a>(
+        &'a self,
+        grade: cannotcut_timeline::Grade,
+        rows_of: &dyn Fn(Section) -> Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        let pads = ["Lift", "Gamma", "Gain"].into_iter().enumerate().map(|(wheel, name)| {
+            column![
+                canvas(grade_widgets::WheelPad { grade, wheel })
+                    .width(WHEEL_SIZE)
+                    .height(WHEEL_SIZE),
+                ui_text(name)
+                    .size(theme::text_size(DETAIL_TEXT_SIZE))
+                    .font(theme::small_font())
+                    .color(theme::TEXT_DIM),
+            ]
+            .spacing(4)
+            .align_x(Center)
+            .into()
+        });
+        column![
+            Row::with_children(pads).spacing(10),
+            ui_text("Drag a wheel's dot towards a colour; double-click it to put it back.")
                 .size(theme::text_size(DETAIL_TEXT_SIZE))
                 .font(theme::small_font())
                 .color(theme::TEXT_DIM),
+            rows_of(Section::Wheels),
         ]
-        .spacing(10)
-        .padding(PANEL_PADDING)
+        .spacing(8)
+        .into()
+    }
+
+    /// The curves: which one to bend, the curve itself, and a way to straighten it.
+    fn curve_controls(&self, grade: cannotcut_timeline::Grade) -> Element<'_, Message> {
+        let channel = self.curve_channel;
+        let tabs = ["Master", "Red", "Green", "Blue"].into_iter().enumerate().map(|(index, name)| {
+            let lit = index == channel;
+            let bent = !grade.curves[index].is_straight();
+            let words = if bent { format!("{name} \u{2022}") } else { name.to_string() };
+            button(ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)))
+                .style(if lit { theme::on } else { theme::normal })
+                .on_press(Message::CurveChannelChosen(index))
+                .into()
+        });
+        let straight = {
+            let mut made = grade;
+            made.curves[channel] = cannotcut_timeline::ToneCurve::STRAIGHT;
+            made
+        };
+        column![
+            Row::with_children(tabs).spacing(6),
+            canvas(grade_widgets::CurveEditor { grade, channel })
+                .width(Fill)
+                .height(CURVE_HEIGHT),
+            row![
+                button(theme::display("Straighten"))
+                    .style(theme::normal)
+                    .on_press_maybe((!grade.curves[channel].is_straight()).then_some(Message::GradeSet(straight))),
+                ui_text("Drag a point; press to add one; double-click one to take it away.")
+                    .size(theme::text_size(DETAIL_TEXT_SIZE))
+                    .font(theme::small_font())
+                    .color(theme::TEXT_DIM),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ]
+        .spacing(8)
         .into()
     }
 
@@ -2434,6 +2574,82 @@ fn animation_row<'a>(
     row![
         diamond,
         ui_text(label)
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .font(theme::small_font())
+            .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
+            .width(TRANSFORM_LABEL_WIDTH),
+        slider,
+        ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        steps,
+    ]
+    .spacing(4)
+    .align_y(Center)
+    .into()
+}
+
+/// The colour bands' hues as shown on their swatches, in turns.
+const BAND_HUES_SHOWN: [f32; 8] = [0.0, 30.0 / 360.0, 60.0 / 360.0, 120.0 / 360.0, 180.0 / 360.0, 240.0 / 360.0, 270.0 / 360.0, 300.0 / 360.0];
+/// The side of a colour wheel, and the curve editor's height.
+const WHEEL_SIZE: f32 = 78.0;
+const CURVE_HEIGHT: f32 = 200.0;
+
+/// A labelled slider for one of a grade's sliders, `grade` as it is at the playhead: its
+/// keyframe diamond, the slider, its value, and while it has keyframes the way to those either
+/// side.
+fn grade_row<'a>(property: GradeProperty, grade: cannotcut_timeline::Grade, keying: Keying) -> Element<'a, Message> {
+    let setting = property.setting();
+    let value = setting.get(&grade);
+    let slider = iced::widget::slider(setting.min..=setting.max, value, move |value| {
+        Message::GradeChanged(setting.set(&grade, value))
+    })
+    .step((setting.max - setting.min) / 400.0)
+    .on_release(Message::GradeReleased);
+    let shown = if setting.key == "hue" {
+        format!("{value:+.0}°")
+    } else if setting.key == "exposure" {
+        format!("{value:+.2}")
+    } else if setting.neutral == 1.0 {
+        format!("{:.0}%", value * 100.0)
+    } else {
+        format!("{:+.0}", value * 100.0)
+    };
+    // The bands' own names are on their swatches: here, what of the band.
+    let label = setting.name.rsplit(' ').next().filter(|_| setting.section == Section::Bands).unwrap_or(setting.name);
+    let (diamond, ink, words) = match (keying.here, keying.keyed) {
+        (true, _) => (Icon::Keyed, theme::accent(), "Remove the keyframe here"),
+        (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
+        (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
+    };
+    let diamond = hint(
+        key_button(diamond, ink).on_press(Message::GradeKeyToggled(property)),
+        words,
+    );
+    let steps: Element<'a, Message> = if keying.keyed {
+        let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
+            hint(
+                key_button(which, crate::icons::ink(can))
+                    .on_press_maybe(can.then_some(Message::GradeKeyStepped(property, forward))),
+                words,
+            )
+        };
+        row![
+            step(Icon::Previous, false, keying.before, "Its previous keyframe"),
+            step(Icon::Next, true, keying.after, "Its next keyframe"),
+        ]
+        .into()
+    } else {
+        space().width(2.0 * KEY_BUTTON_WIDTH).into()
+    };
+    let label = if label == "lightness" || label == "saturation" || label == "hue" {
+        let mut words = label.to_string();
+        words[..1].make_ascii_uppercase();
+        ui_text(words)
+    } else {
+        ui_text(label)
+    };
+    row![
+        diamond,
+        label
             .size(theme::text_size(DETAIL_TEXT_SIZE))
             .font(theme::small_font())
             .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })

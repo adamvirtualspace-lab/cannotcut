@@ -531,7 +531,7 @@ fn shots_through<'a>(
     // own transform; its blur goes on top of the clip's own.
     let moving = (phase.motion != Transform::IDENTITY).then_some(phase.motion);
     let Some(nested) = &clip.media.project else {
-        let mut grade = clip.picture_grade();
+        let mut grade = clip.picture_grade_at(offset);
         grade.blur += phase.blur;
         shots.push(Shot {
             key: vec![clip.id],
@@ -935,6 +935,49 @@ mod tests {
             keyframes: Default::default(),
         };
         assert!(timeline.apply(&edit).is_err());
+    }
+
+    #[test]
+    fn a_grade_with_curves_wheels_and_keys_comes_back_from_its_file() {
+        use crate::grade::{Curve, Grade, GradeProperty, Wheel};
+        let mut timeline = Timeline::new("graded", OUTER_RATE);
+        let clip = place(&mut timeline, 0, 0, part("a", file("a.mp4", OUTER_RATE, 900), 0, 30));
+        let grade = Grade {
+            exposure: 0.5,
+            bands: {
+                let mut bands = [[0.0; 3]; 8];
+                bands[5] = [0.2, -0.5, 0.1];
+                bands
+            },
+            wheels: [
+                Wheel { x: 0.3, y: -0.4, level: 0.1 },
+                Wheel::NEUTRAL,
+                Wheel { x: 0.0, y: 0.5, level: 0.0 },
+            ],
+            curves: [
+                Curve::through(&[[0.25, 0.2], [0.75, 0.8]]).unwrap(),
+                Curve::STRAIGHT,
+                Curve::through(&[[0.5, 0.6]]).unwrap(),
+                Curve::STRAIGHT,
+            ],
+            ..Grade::NEUTRAL
+        };
+        timeline.apply(&Edit::SetGrade { clip, grade }).unwrap();
+        let exposure = GradeProperty(8);
+        assert_eq!(exposure.setting().key, "exposure");
+        let mut keyframes = crate::transform::Keyframes::default();
+        keyframes.put(exposure, 0, -1.0);
+        keyframes.put(exposure, 20, 1.0);
+        timeline.apply(&Edit::SetGradeKeys { clip, keyframes }).unwrap();
+        let graded = |timeline: &Timeline, frame| timeline.shots_at(frame)[0].framing.1;
+        assert!((graded(&timeline, 10).exposure).abs() < 1e-6);
+        assert_eq!(graded(&timeline, 25).exposure, 1.0);
+        let back = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        let kept = back.tracks().next().unwrap().clips().next().unwrap().1;
+        assert_eq!(kept.grade.bands, grade.bands);
+        assert_eq!(kept.grade.curves, grade.curves);
+        assert_eq!(kept.grade.wheels, grade.wheels);
+        assert_eq!(graded(&back, 25).exposure, 1.0);
     }
 
     #[test]

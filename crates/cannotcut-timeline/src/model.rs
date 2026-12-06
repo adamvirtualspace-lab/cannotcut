@@ -7,6 +7,7 @@ use crate::Grade;
 use crate::nest::Nested;
 use crate::title::Title;
 use crate::animate::{Pose, TEXT_PROPERTIES, TextAnimation, TextProperty, pose};
+use crate::grade::{GRADE_PROPERTIES, GradeProperty};
 use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform, transform_at};
 use crate::transition::{Phase, Transition, progress};
@@ -271,8 +272,9 @@ pub struct Clip {
     /// How fast its media plays: 1 as recorded, 2 twice as fast, 0.5 half as fast. Its sound
     /// plays as fast, and goes up or down in pitch with it.
     pub speed: f64,
-    /// Its colour and filters (see [`Grade`]).
+    /// Its colour and filters (see [`Grade`]); each slider that has keyframes goes by those.
     pub grade: Grade,
+    pub grade_keys: Keyframes<GradeProperty>,
     /// Its shadows and lines (see [`Style`]); each number that has keyframes goes by those.
     pub style: Style,
     pub style_keys: Keyframes<StyleProperty>,
@@ -290,11 +292,32 @@ impl Clip {
     /// The colour and filters its picture is drawn with: its own, but none for words, which
     /// are drawn in the colour chosen for them.
     pub fn picture_grade(&self) -> Grade {
+        self.picture_grade_at(0)
+    }
+
+    /// The same `offset` timeline frames into the clip, its keyed sliders as their keyframes
+    /// have them there.
+    pub fn picture_grade_at(&self, offset: i64) -> Grade {
         if self.media.title.is_some() {
             Grade::NEUTRAL
         } else {
-            self.grade
+            self.grade_at(offset)
         }
+    }
+
+    /// Its colour and filters `offset` timeline frames into the clip.
+    pub fn grade_at(&self, offset: i64) -> Grade {
+        if self.grade_keys.is_empty() {
+            return self.grade;
+        }
+        let at = self.source_at(offset);
+        let mut grade = self.grade;
+        for property in GRADE_PROPERTIES {
+            if let Some(value) = self.grade_keys.value_at(property, at) {
+                grade = property.setting().set(&grade, value);
+            }
+        }
+        grade
     }
 
     /// Where the clip's picture sits `offset` timeline frames into the clip.

@@ -118,8 +118,8 @@ impl FilmPicture {
     /// it `blur` pixels round; sharpens its luma, when `sharpen` is given, against the average of
     /// the four pixels next to each; maps each pixel's luma and chroma (0 to 1) through `color`;
     /// and darkens it by `vignette`, given its place across the area (-1 to 1 each way). Luma is
-    /// mapped with its pixel's chroma, chroma with its block's; `color` is to change luma by
-    /// luma alone and chroma by chroma alone.
+    /// mapped with its block's chroma, and chroma with the mean of its block's luma, both as
+    /// they were before: a change of colour can take both into account.
     pub fn adjust(
         &mut self,
         area: [u32; 4],
@@ -185,10 +185,18 @@ impl FilmPicture {
         }
         // Across the area, -1 to 1 each way, at the middle of a pixel.
         let across = |x: f32, y: f32| (x / width as f32 * 2.0 - 1.0, y / height as f32 * 2.0 - 1.0);
+        let (source_blue, source_red) = (blue.clone(), red.clone());
+        let block_luma: Vec<f32> = (0..chroma_height)
+            .flat_map(|y| (0..chroma_width).map(move |x| (x, y)))
+            .map(|(x, y)| {
+                let at = |dx: usize, dy: usize| luma[(2 * y + dy) * width + 2 * x + dx];
+                (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0
+            })
+            .collect();
         for y in 0..height {
             for x in 0..width {
                 let block = (y / 2) * chroma_width + x / 2;
-                let (graded, _, _) = color(luma[y * width + x], blue[block], red[block]);
+                let (graded, _, _) = color(luma[y * width + x], source_blue[block], source_red[block]);
                 let (u, v) = across(x as f32 + 0.5, y as f32 + 0.5);
                 luma[y * width + x] = graded * vignette(u, v);
             }
@@ -196,7 +204,7 @@ impl FilmPicture {
         for y in 0..chroma_height {
             for x in 0..chroma_width {
                 let at = y * chroma_width + x;
-                let (_, cb, cr) = color(0.5, blue[at], red[at]);
+                let (_, cb, cr) = color(block_luma[at], source_blue[at], source_red[at]);
                 let (u, v) = across(2.0 * x as f32 + 1.0, 2.0 * y as f32 + 1.0);
                 let kept = vignette(u, v);
                 blue[at] = (cb - 0.5) * kept + 0.5;

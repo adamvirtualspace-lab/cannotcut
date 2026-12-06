@@ -467,6 +467,7 @@ dependencies = [
  "iced",
  "iced_runtime",
  "memory-stats",
+ "naga",
  "raw-window-handle",
  "rfd",
  "serde_json",

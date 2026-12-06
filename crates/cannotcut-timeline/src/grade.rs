@@ -74,8 +74,8 @@ impl Curve {
             let ([x0, y0], [x1, y1]) = (points[at], points[at + 1]);
             (y1 - y0) / (x1 - x0).max(1e-6)
         };
-        for at in 0..count {
-            slopes[at] = match at {
+        for (at, slope) in slopes.iter_mut().enumerate().take(count) {
+            *slope = match at {
                 0 => secant(0),
                 _ if at == count - 1 => secant(at - 1),
                 _ => {
@@ -250,6 +250,8 @@ pub enum Section {
     Color,
     Bands,
     Wheels,
+    /// Has no sliders: the curves are bent by their points.
+    Curves,
     Filters,
 }
 
@@ -840,7 +842,7 @@ mod tests {
     #[test]
     fn curves_pass_through_their_points_without_overshooting() {
         assert!(Curve::STRAIGHT.is_straight());
-        assert_eq!(Curve::STRAIGHT.apply(0.3), 0.3);
+        assert!((Curve::STRAIGHT.apply(0.3) - 0.3).abs() < 1e-5);
         let s = Curve::through(&[[0.25, 0.1], [0.75, 0.9]]).unwrap();
         assert_eq!(s.points().len(), 4);
         assert!((s.apply(0.25) - 0.1).abs() < 1e-5 && (s.apply(0.75) - 0.9).abs() < 1e-5);
@@ -853,7 +855,7 @@ mod tests {
         }
         let flipped = Curve::through(&[[0.0, 1.0], [1.0, 0.0]]).unwrap();
         assert!((flipped.apply(0.2) - 0.8).abs() < 1e-5);
-        assert!(Curve::through(&[[0.1, 0.1]; 1].repeat(1)).is_some());
+        assert!(Curve::through(&[[0.1, 0.1]]).is_some());
         let many: Vec<[f32; 2]> = (1..=9).map(|at| [at as f32 / 10.0, 0.5]).collect();
         assert!(Curve::through(&many).is_none());
     }
@@ -877,7 +879,8 @@ mod tests {
         let greyed = with(|grade| grade.bands[0][1] = -1.0);
         let red = greyed.finish([0.8, 0.2, 0.2]);
         assert!((red[0] - red[1]).abs() < 0.02);
-        assert_eq!(greyed.finish([0.2, 0.2, 0.8]), [0.2, 0.2, 0.8]);
+        let blue = greyed.finish([0.2, 0.2, 0.8]);
+        assert!(blue.iter().zip([0.2, 0.2, 0.8]).all(|(a, b)| (a - b).abs() < 1e-4));
         // Lift up lightens the blacks; towards red makes them redder.
         let lifted = with(|grade| grade.wheels[0] = Wheel { x: 1.0, y: 0.0, level: 0.5 });
         let black = lifted.finish([0.0; 3]);

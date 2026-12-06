@@ -989,7 +989,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         );
                     }
                     // Its keyframes, as small marks along its bottom.
-                    for at in clip.keyframes.times() {
+                    for at in {
+                        // Every kind of keyframe the clip has, each frame once.
+                        let mut times = clip.keyframes.times();
+                        times.extend(clip.style_keys.times());
+                        times.extend(clip.grade_keys.times());
+                        times.extend(clip.animation_keys.times());
+                        times.sort_unstable();
+                        times.dedup();
+                        times
+                    } {
                         let frame = start + clip.offset_of(at);
                         if !(start..start + clip.duration).contains(&frame) {
                             continue;

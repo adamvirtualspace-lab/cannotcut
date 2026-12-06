@@ -11,6 +11,7 @@ use crate::model::{
 };
 use crate::nest::Projects;
 use crate::animate::{TextAnimation, TextProperty};
+use crate::grade::GradeProperty;
 use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
@@ -107,6 +108,11 @@ pub enum Edit {
         style: Style,
         keyframes: Keyframes<StyleProperty>,
     },
+    /// Gives a clip these keyframes for its colour's sliders, in place of those it had.
+    SetGradeKeys {
+        clip: ClipId,
+        keyframes: Keyframes<GradeProperty>,
+    },
     /// Gives a text clip its animators, and their keyframes, in place of those it had.
     SetAnimation {
         clip: ClipId,
@@ -167,6 +173,7 @@ impl Edit {
             Self::SetStyle { .. } => "Shadow and lines",
             Self::SetLight { .. } => "Light",
             Self::SetAnimation { .. } => "Text animation",
+            Self::SetGradeKeys { .. } => "Colour keyframes",
             Self::SetTransition { .. } => "Transition",
             Self::SetSpeed { .. } => "Speed",
             Self::SetGrade { .. } => "Colour",
@@ -315,6 +322,7 @@ impl Timeline {
                     transition_in: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,
+                    grade_keys: Keyframes::default(),
                     style: Style::NONE,
                     style_keys: Keyframes::default(),
                     animation: TextAnimation::NONE,
@@ -502,6 +510,16 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::SetGradeKeys { clip, keyframes } => {
+                if !keyframes.is_valid() {
+                    return Err(EditError::OutOfBounds);
+                }
+                let (track, index) = self.locate(*clip)?;
+                if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                    clip.grade_keys = keyframes.clone();
+                }
+                Ok(None)
+            }
             Edit::SetLight { angle } => {
                 if !angle.is_finite() {
                     return Err(EditError::OutOfBounds);
@@ -553,6 +571,7 @@ impl Timeline {
                     transition_in: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,
+                    grade_keys: Keyframes::default(),
                     style: Style::NONE,
                     style_keys: Keyframes::default(),
                     animation: TextAnimation::NONE,

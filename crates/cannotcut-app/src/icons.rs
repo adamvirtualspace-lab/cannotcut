@@ -49,6 +49,7 @@ icons! {
     Compound = "stack-2",
     Delete = "trash",
     Details = "layout-sidebar-right",
+    Down = "chevron-down",
     Effects = "sparkles",
     Export = "file-export",
     FullScreen = "maximize",

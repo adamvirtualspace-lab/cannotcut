@@ -27,7 +27,7 @@ pub use animate::{
 pub use edit::{Edge, Edit, EditError, History, NewClip, Placement};
 pub use grade::{
     BAND_NAMES, Curve as ToneCurve, GRADE_PROPERTIES, Grade, GradeProperty, LOOKS, MOST_POINTS, RGB_UNIFORMS, Section,
-    Setting, Wheel,
+    Setting, Wheel, hue_color,
 };
 pub use model::{
     Clip, ClipId, Extras, FrameRange, Item, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
