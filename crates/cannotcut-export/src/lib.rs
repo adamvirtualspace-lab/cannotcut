@@ -6,8 +6,8 @@ mod shape;
 mod title;
 
 pub use choices::{Options, Quality, Resolution};
-pub use shape::{Shape, signed_distances};
-pub use title::{TitlePicture, draw_title, font_file};
+pub use shape::{Shape, content_box, signed_distances};
+pub use title::{TitlePicture, draw_posed_title, draw_title, font_file};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -174,7 +174,7 @@ fn make(
     let film_size = (film.width, film.height);
     // Text clips' words, drawn once each, with how much of each pixel they cover and, once
     // asked for, how far each is from the edge of the letters; the one used last at the end.
-    let mut titles: Vec<(Title, FilmPicture, Vec<u8>, Option<Vec<f32>>)> = Vec::new();
+    let mut titles: Vec<DrawnTitle> = Vec::new();
     // A pixel's height, as a share of the frame's.
     let pixel = 1.0 / film_size.1.max(1) as f32;
     let mut reported = Instant::now();
@@ -190,8 +190,7 @@ fn make(
         let plain = shots.len() == 1
             && shots[0].clip.media.title.is_none()
             && shots[0].framing.is_identity()
-            && shots[0].reveal.is_full()
-            && !shots[0].drawn.is_on();
+            && shots[0].reveal.is_full();
         let open = OPEN_READERS.max(shots.len());
         if !plain {
             // Where nothing plays the film is black, and layers go over black.
@@ -200,23 +199,39 @@ fn make(
         for shot in &shots {
             let clip = shot.clip;
             if let Some(title) = &clip.media.title {
-                match titles.iter().position(|(drawn, ..)| drawn == title) {
-                    Some(place) => {
-                        let used = titles.remove(place);
-                        titles.push(used);
-                    }
-                    None => {
-                        let drawn = draw_title(title, film_size);
+                // Words moving by their animators are drawn afresh for each frame; still ones
+                // once.
+                let posed = shot.pose.as_ref().filter(|pose| !pose.is_rest());
+                let mut fresh: Option<DrawnTitle> = None;
+                let entry = match posed {
+                    Some(pose) => {
+                        let drawn = draw_posed_title(title, film_size, Some(pose));
                         let mut picture = writer.spare_picture();
                         let alpha = drawn.alpha.clone();
                         picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
-                        titles.push((title.clone(), picture, alpha, None));
-                        if titles.len() > DRAWN_TITLES {
-                            titles.remove(0);
-                        }
+                        fresh.insert((title.clone(), picture, alpha, None))
                     }
-                }
-                let (_, picture, alpha, field) = titles.last_mut().expect("just drawn or put back");
+                    None => {
+                        match titles.iter().position(|(drawn, ..)| drawn == title) {
+                            Some(place) => {
+                                let used = titles.remove(place);
+                                titles.push(used);
+                            }
+                            None => {
+                                let drawn = draw_title(title, film_size);
+                                let mut picture = writer.spare_picture();
+                                let alpha = drawn.alpha.clone();
+                                picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
+                                titles.push((title.clone(), picture, alpha, None));
+                                if titles.len() > DRAWN_TITLES {
+                                    titles.remove(0);
+                                }
+                            }
+                        }
+                        titles.last_mut().expect("just drawn or put back")
+                    }
+                };
+                let (_, picture, alpha, field) = entry;
                 let area = [0, 0, film.width & !1, film.height & !1];
                 let corners = shot.framing.corners(film_size, (area[2], area[3])).0;
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
@@ -225,19 +240,25 @@ fn make(
                 let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
                 let wash = wash.map(|wash| (wash.color, wash.amount));
                 let (width, height) = (film_size.0 as usize, film_size.1 as usize);
-                let styled = shot.drawn.is_on();
-                let field = styled.then(|| &*field.get_or_insert_with(|| signed_distances(alpha, width, height)));
+                let styled = shot.framing.2.is_on();
+                let field = styled.then(|| {
+                    &*field.get_or_insert_with(|| {
+                        let content = content_box(alpha, width, height);
+                        (signed_distances(alpha, width, height), content)
+                    })
+                });
                 let shape = Shape {
                     placement: Affine(corners),
                     aspect,
-                    field: field.map(|field| (field.as_slice(), width, height)),
+                    field: field.map(|(field, _)| (field.as_slice(), width, height)),
+                    content: field.and_then(|(_, content)| *content),
                 };
                 if styled {
-                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, true);
+                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, true);
                 }
                 writer.picture().lay_over(picture, area, corners, opacity, shown, wash);
                 if styled {
-                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, false);
+                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, false);
                 }
                 continue;
             }
@@ -286,18 +307,19 @@ fn make(
                 let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
                 let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
                 let wash = wash.map(|wash| (wash.color, wash.amount));
-                let styled = shot.drawn.is_on();
+                let styled = shot.framing.2.is_on();
                 let shape = Shape {
                     placement: Affine(corners),
                     aspect,
                     field: None,
+                    content: None,
                 };
                 if styled {
-                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, true);
+                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, true);
                 }
                 writer.picture().lay_over(&spare, area, corners, opacity, shown, wash);
                 if styled {
-                    paint_style(writer.picture(), &shot.drawn, &shape, opacity, shown, pixel, false);
+                    paint_style(writer.picture(), &shot.framing.2, &shape, opacity, shown, pixel, false);
                 }
             }
         }
@@ -327,6 +349,10 @@ fn make(
     sink(Event::Progress { done: total, total });
     writer.finish().map_err(|error| error.to_string())
 }
+/// Words drawn for the film: what they say, their picture, how much of each pixel they cover,
+/// and once asked for, how far each pixel is from the letters' edge and where the letters lie.
+type DrawnTitle = (Title, FilmPicture, Vec<u8>, Option<(Vec<f32>, Option<[f32; 4]>)>);
+
 /// Paints a picture's drop shadow and outline under where it is laid (with `under`), or its
 /// inner shadow and inner line over it, as the viewer's shader draws them. `seen` is how much
 /// of the picture shows (its opacity, and its fade while a transition brings it in); `shown`

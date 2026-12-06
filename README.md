@@ -31,6 +31,8 @@
 **Make it look good**
 - Layer videos and move, resize, stretch, rotate, slant or fade each one, by dragging handles on the picture or in *Details*
 - Animate any of those with keyframes, each on its own
+- Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
+- Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
 - Add text titles, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
 - Speed clips up or slow them down (0.1× to 10×)
 - Change colour (brightness, contrast, saturation, warmth, tint) and add blur, sharpen or a vignette

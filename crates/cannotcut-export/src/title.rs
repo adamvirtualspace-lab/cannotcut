@@ -1,8 +1,8 @@
 //! Text clips drawn: a title's words as a frame-sized picture with a see-through plane, the same
 //! for the viewer and the film.
 
-use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
-use cannotcut_timeline::{Title, TitleFont};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
+use cannotcut_timeline::{Pose, Title, TitleFont, UnitLook};
 
 /// The faces titles are set in, shipped with the editor, which uses them for its own words too.
 pub fn font_file(font: TitleFont) -> &'static [u8] {
@@ -26,6 +26,20 @@ pub struct TitlePicture {
 /// Draws `title` on a see-through picture of `size`, the frame's shape, its lines centred
 /// across and the block of them centred up and down. Sides are rounded down to even numbers.
 pub fn draw_title(title: &Title, size: (u32, u32)) -> TitlePicture {
+    draw_posed_title(title, size, None)
+}
+
+/// A glyph laid out: which character of the text it is, and where it sits at rest.
+struct Laid {
+    character: usize,
+    id: GlyphId,
+    x: f32,
+    baseline: f32,
+}
+
+/// Draws `title` as [`draw_title`] does, each of its characters placed as `pose` has its units
+/// at the moment: moved, scaled and turned about the middle of its unit, faded and blurred.
+pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) -> TitlePicture {
     let width = (size.0 & !1).max(2);
     let height = (size.1 & !1).max(2);
     let mut cover = vec![0.0f32; width as usize * height as usize];
@@ -35,39 +49,119 @@ pub fn draw_title(title: &Title, size: (u32, u32)) -> TitlePicture {
     let line_height = scaled.height() + scaled.line_gap();
     let block = line_height * lines.len() as f32 - scaled.line_gap();
     let mut baseline = (height as f32 - block) / 2.0 + scaled.ascent();
+    let mut laid = Vec::new();
+    let mut character = 0;
     for line in lines {
-        let line = line.trim_end_matches('\r');
         // Laid out once to measure, then again where it goes.
         let mut glyphs = Vec::new();
         let mut caret = 0.0;
         let mut previous = None;
-        for character in line.chars() {
-            let id = font.glyph_id(character);
-            if let Some(previous) = previous {
-                caret += scaled.kern(previous, id);
+        for letter in line.chars() {
+            if letter != '\r' {
+                let id = font.glyph_id(letter);
+                if let Some(previous) = previous {
+                    caret += scaled.kern(previous, id);
+                }
+                glyphs.push((character, id, caret));
+                caret += scaled.h_advance(id);
+                previous = Some(id);
             }
-            glyphs.push((id, caret));
-            caret += scaled.h_advance(id);
-            previous = Some(id);
+            character += 1;
         }
+        // The line's end.
+        character += 1;
         let left = (width as f32 - caret) / 2.0;
-        for (id, x) in glyphs {
-            let glyph = id.with_scale_and_position(scaled.scale(), point(left + x, baseline));
-            let Some(outlined) = font.outline_glyph(glyph) else {
-                continue;
-            };
-            let bounds = outlined.px_bounds();
+        laid.extend(glyphs.into_iter().map(|(character, id, x)| Laid {
+            character,
+            id,
+            x: left + x,
+            baseline,
+        }));
+        baseline += line_height;
+    }
+
+    let still = pose.is_none_or(Pose::is_rest);
+    // The middle of each unit of each of the pose's layers, where it turns and scales about.
+    let middles: Vec<Vec<[f32; 2]>> = match pose {
+        Some(pose) if !still => pose
+            .0
+            .iter()
+            .map(|layer| {
+                let mut boxes = vec![[f32::MAX, f32::MAX, f32::MIN, f32::MIN]; layer.looks.len()];
+                for glyph in &laid {
+                    let Some(Some(unit)) = layer.of_character.get(glyph.character) else {
+                        continue;
+                    };
+                    let right = glyph.x + scaled.h_advance(glyph.id);
+                    let [left, top, far, bottom] = &mut boxes[*unit];
+                    *left = left.min(glyph.x);
+                    *far = far.max(right);
+                    *top = top.min(glyph.baseline - scaled.ascent());
+                    *bottom = bottom.max(glyph.baseline - scaled.descent());
+                }
+                boxes
+                    .iter()
+                    .map(|[left, top, right, bottom]| [(left + right) / 2.0, (top + bottom) / 2.0])
+                    .collect()
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+
+    for glyph in &laid {
+        let placed = glyph
+            .id
+            .with_scale_and_position(scaled.scale(), point(glyph.x, glyph.baseline));
+        let Some(outlined) = font.outline_glyph(placed) else {
+            continue;
+        };
+        let bounds = outlined.px_bounds();
+        // Where the glyph goes from where it rests, how much of it is seen, how blurred.
+        let mut placing = Placing::REST;
+        if let Some(pose) = pose.filter(|_| !still) {
+            for (layer, middles) in pose.0.iter().zip(&middles) {
+                let Some(Some(unit)) = layer.of_character.get(glyph.character) else {
+                    continue;
+                };
+                let look = layer.looks[*unit];
+                placing = placing.then(&look, middles[*unit], height as f32);
+            }
+        }
+        if placing.opacity <= 0.0 {
+            continue;
+        }
+        if placing.is_still() {
+            let opacity = placing.opacity;
             outlined.draw(|x, y, coverage| {
                 let x = bounds.min.x as i64 + i64::from(x);
                 let y = bounds.min.y as i64 + i64::from(y);
                 if (0..i64::from(width)).contains(&x) && (0..i64::from(height)).contains(&y) {
                     let at = y as usize * width as usize + x as usize;
                     // Where glyphs overlap, the more covered wins: no seams.
-                    cover[at] = cover[at].max(coverage);
+                    cover[at] = cover[at].max(coverage * opacity);
                 }
             });
+            continue;
         }
-        baseline += line_height;
+        // Drawn on its own first, with room round it to blur into, then placed.
+        let pad = (placing.blur * 2.0).ceil() as usize + 1;
+        let (own_width, own_height) = (
+            bounds.width().ceil() as usize + 2 * pad,
+            bounds.height().ceil() as usize + 2 * pad,
+        );
+        let mut own = vec![0.0f32; own_width * own_height];
+        outlined.draw(|x, y, coverage| {
+            let at = (y as usize + pad) * own_width + x as usize + pad;
+            if let Some(cell) = own.get_mut(at) {
+                *cell = cell.max(coverage);
+            }
+        });
+        if placing.blur >= 0.5 {
+            blur(&mut own, own_width, own_height, placing.blur);
+        }
+        let origin = [bounds.min.x - pad as f32, bounds.min.y - pad as f32];
+        let picture = (width as usize, height as usize);
+        lay(&mut cover, picture, &own, (own_width, own_height), origin, &placing);
     }
 
     let [red, green, blue, opacity] = title.color;
@@ -83,6 +177,154 @@ pub fn draw_title(title: &Title, size: (u32, u32)) -> TitlePicture {
         luma: vec![y; pixels],
         chroma: [cb, cr].repeat(pixels / 4),
         alpha,
+    }
+}
+
+/// Where a glyph goes from where it rests: a 2x2 matrix row by row and an offset, in pixels
+/// of the picture; how much of it is seen, and how blurred it is, in pixels.
+#[derive(Clone, Copy)]
+struct Placing {
+    matrix: [f32; 4],
+    offset: [f32; 2],
+    opacity: f32,
+    blur: f32,
+}
+
+impl Placing {
+    const REST: Placing = Placing {
+        matrix: [1.0, 0.0, 0.0, 1.0],
+        offset: [0.0, 0.0],
+        opacity: 1.0,
+        blur: 0.0,
+    };
+
+    fn is_still(&self) -> bool {
+        self.matrix == Self::REST.matrix && self.offset == [0.0, 0.0] && self.blur < 0.5
+    }
+
+    /// This, then a unit's `look`: scaled and turned about `middle`, then moved; sizes are
+    /// shares of a picture `height` pixels high.
+    fn then(&self, look: &UnitLook, middle: [f32; 2], height: f32) -> Placing {
+        let (sin, cos) = look.rotation.to_radians().sin_cos();
+        // Screen y goes down, so this turns clockwise.
+        let [t, u, v, w] = [cos * look.scale, -sin * look.scale, sin * look.scale, cos * look.scale];
+        let [a, b, c, d] = self.matrix;
+        let matrix = [t * a + u * c, t * b + u * d, v * a + w * c, v * b + w * d];
+        // A point goes to turn * (where it was - middle) + middle + the move.
+        let [x, y] = self.offset;
+        let (x, y) = (x - middle[0], y - middle[1]);
+        let offset = [
+            t * x + u * y + middle[0] + look.dx * height,
+            v * x + w * y + middle[1] + look.dy * height,
+        ];
+        Placing {
+            matrix,
+            offset,
+            opacity: self.opacity * look.opacity,
+            blur: self.blur + look.blur * height,
+        }
+    }
+}
+
+/// Spreads `cells` (`width` by `height`) by about `radius`: three passes of a box blur each
+/// way, close to a Gaussian.
+fn blur(cells: &mut [f32], width: usize, height: usize, radius: f32) {
+    let reach = ((radius / 3.0f32.sqrt()).round() as usize).max(1);
+    let mut line = Vec::new();
+    let mut out = Vec::new();
+    for _ in 0..3 {
+        for y in 0..height {
+            line.clear();
+            line.extend_from_slice(&cells[y * width..(y + 1) * width]);
+            box_pass(&line, &mut cells[y * width..(y + 1) * width], reach);
+        }
+        for x in 0..width {
+            line.clear();
+            line.extend((0..height).map(|y| cells[y * width + x]));
+            out.clear();
+            out.resize(height, 0.0);
+            box_pass(&line, &mut out, reach);
+            for (y, value) in out.iter().enumerate() {
+                cells[y * width + x] = *value;
+            }
+        }
+    }
+}
+
+/// The mean of `values` within `reach` of each place, into `out`.
+fn box_pass(values: &[f32], out: &mut [f32], reach: usize) {
+    let count = values.len();
+    let span = (2 * reach + 1) as f32;
+    let mut sum: f32 = values.iter().take(reach + 1).sum();
+    for (at, cell) in out.iter_mut().enumerate() {
+        *cell = sum / span;
+        if at + reach + 1 < count {
+            sum += values[at + reach + 1];
+        }
+        if at >= reach {
+            sum -= values[at - reach];
+        }
+    }
+}
+
+/// Lays a glyph drawn on its own (`own`, its top left corner at `origin` where it rests in the
+/// picture) into `cover`, placed by `placing`.
+fn lay(
+    cover: &mut [f32],
+    (width, height): (usize, usize),
+    own: &[f32],
+    (own_width, own_height): (usize, usize),
+    origin: [f32; 2],
+    placing: &Placing,
+) {
+    let [a, b, c, d] = placing.matrix;
+    let determinant = a * d - b * c;
+    if determinant.abs() < 1e-6 {
+        return;
+    }
+    let inverse = [d / determinant, -b / determinant, -c / determinant, a / determinant];
+    let place = |[x, y]: [f32; 2]| {
+        [a * x + b * y + placing.offset[0], c * x + d * y + placing.offset[1]]
+    };
+    let corners = [
+        origin,
+        [origin[0] + own_width as f32, origin[1]],
+        [origin[0], origin[1] + own_height as f32],
+        [origin[0] + own_width as f32, origin[1] + own_height as f32],
+    ]
+    .map(place);
+    let low = |axis: usize| corners.iter().map(|corner| corner[axis]).fold(f32::MAX, f32::min);
+    let high = |axis: usize| corners.iter().map(|corner| corner[axis]).fold(f32::MIN, f32::max);
+    let left = low(0).floor().max(0.0) as usize;
+    let right = (high(0).ceil().max(0.0) as usize).min(width);
+    let top = low(1).floor().max(0.0) as usize;
+    let bottom = (high(1).ceil().max(0.0) as usize).min(height);
+    let read = |x: i64, y: i64| {
+        if x < 0 || y < 0 || x >= own_width as i64 || y >= own_height as i64 {
+            0.0
+        } else {
+            own[y as usize * own_width + x as usize]
+        }
+    };
+    for y in top..bottom {
+        for x in left..right {
+            // Back to the glyph's own drawing, between four of its cells.
+            let px = x as f32 + 0.5 - placing.offset[0];
+            let py = y as f32 + 0.5 - placing.offset[1];
+            let rest_x = inverse[0] * px + inverse[1] * py - origin[0] - 0.5;
+            let rest_y = inverse[2] * px + inverse[3] * py - origin[1] - 0.5;
+            let (column, row) = (rest_x.floor(), rest_y.floor());
+            let (across, down) = (rest_x - column, rest_y - row);
+            let (column, row) = (column as i64, row as i64);
+            let upper = read(column, row) + (read(column + 1, row) - read(column, row)) * across;
+            let lower =
+                read(column, row + 1) + (read(column + 1, row + 1) - read(column, row + 1)) * across;
+            let coverage = (upper + (lower - upper) * down) * placing.opacity;
+            if coverage > 0.0 {
+                let at = y * width + x;
+                cover[at] = cover[at].max(coverage);
+            }
+        }
     }
 }
 
@@ -117,6 +359,47 @@ mod tests {
         assert!((140..180).any(|x| covered(x, 90) == 255));
         // White, in limited range.
         assert_eq!((picture.luma[0], picture.chroma[0], picture.chroma[1]), (235, 128, 128));
+    }
+
+    #[test]
+    fn posed_words_move_fade_and_hide_as_their_units_do() {
+        use cannotcut_timeline::{Animator, Curve, Slot, TextAnimation, pose};
+        let title = Title::new("HI");
+        let still = draw_title(&title, (320, 180));
+        let mut animation = TextAnimation::NONE;
+        // The letters appear one after the other, as typed.
+        animation.set(
+            Slot::In,
+            Some(Animator {
+                opacity: 0.0,
+                overlap: 0.0,
+                duration: 2.0,
+                curve: Curve::Step,
+                ..Animator::STILL
+            }),
+        );
+        let at_rest = pose("HI", &animation, 5.0, 10.0);
+        assert_eq!(draw_posed_title(&title, (320, 180), Some(&at_rest)).alpha, still.alpha);
+        let covered = |picture: &TitlePicture| picture.alpha.iter().filter(|a| **a > 0).count();
+        let halfway = draw_posed_title(&title, (320, 180), Some(&pose("HI", &animation, 1.0, 10.0)));
+        assert!(covered(&halfway) > 0 && covered(&halfway) < covered(&still) * 3 / 4);
+        let rows = |picture: &TitlePicture, from: usize, to: usize| {
+            (from..to).any(|row| picture.alpha[row * 320..(row + 1) * 320].iter().any(|a| *a > 0))
+        };
+        // All of it moved a quarter of the frame down: drawn lower.
+        let mut moving = TextAnimation::NONE;
+        moving.set(
+            Slot::In,
+            Some(Animator {
+                move_y: 0.25,
+                overlap: 1.0,
+                curve: Curve::Linear,
+                ..Animator::STILL
+            }),
+        );
+        let lower = draw_posed_title(&title, (320, 180), Some(&pose("HI", &moving, 0.0, 10.0)));
+        assert!(rows(&still, 85, 95) && !rows(&still, 150, 160));
+        assert!(rows(&lower, 130, 140) && !rows(&lower, 75, 85));
     }
 
     #[test]

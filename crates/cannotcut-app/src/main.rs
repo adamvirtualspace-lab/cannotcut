@@ -34,7 +34,8 @@ use cannotcut_media::{
 use cannotcut_timeline::{
     ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
-    Recipe, Transform, Transition,
+    Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
+    Transition,
 };
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
@@ -452,6 +453,33 @@ enum Message {
     TitleSizeChanged(f32),
     TitleSizeReleased,
     TitleColorChosen([u8; 4]),
+    /// The selected clip's shadows and lines, while one of their sliders is dragged: shown,
+    /// not yet an edit.
+    StyleChanged(Style),
+    StyleReleased,
+    /// The selected clip's shadows and lines set to these, at once.
+    StyleSet(Style),
+    /// A keyframe of one of the selected clip's style's numbers at the playhead, added or
+    /// taken away.
+    StyleKeyToggled(StyleProperty),
+    /// The playhead to that number's next keyframe, or with false its previous one.
+    StyleKeyStepped(StyleProperty, bool),
+    /// Which of the selected text clip's animators Details shows.
+    AnimatorShown(Slot),
+    /// The selected text clip's animators, while one of their sliders is dragged: shown, not
+    /// yet an edit.
+    AnimationChanged(TextAnimation),
+    AnimationReleased,
+    /// The selected text clip's animators set to these, at once.
+    AnimationSet(TextAnimation),
+    /// A keyframe of one of the selected text clip's animators' numbers at the playhead,
+    /// added or taken away.
+    AnimationKeyToggled(TextProperty),
+    /// The playhead to that number's next keyframe, or with false its previous one.
+    AnimationKeyStepped(TextProperty, bool),
+    /// The project's light, while its slider is dragged.
+    LightChanged(f32),
+    LightReleased,
     /// A keyframe of the selected clip's property at the playhead, added or taken away.
     KeyToggled(Property),
     /// The playhead to the selected clip's next keyframe, or with false its previous one: of
@@ -931,11 +959,21 @@ struct App {
     title_editor: Option<(ClipId, text_editor::Content)>,
     /// Titles drawn for the viewer, at the size they were drawn; the one used last at the end.
     titles: Vec<(Title, (u32, u32), YuvPicture)>,
+    /// Words drawn last as their animators had them, kept for as long as they stay so.
+    posed_title: Option<(Title, (u32, u32), cannotcut_timeline::Pose, bool, YuvPicture)>,
     /// The transform being dragged on the selected clip, and the edit it makes, shown before it
     /// is made.
     transform_drag: Option<(Transform, Edit)>,
     /// Scale X and Scale Y go together in Details, keeping the picture's shape.
     scale_linked: bool,
+    /// The selected clip's shadows and lines being dragged, and the edit they make.
+    style_drag: Option<(Style, Edit)>,
+    /// The project's light being dragged.
+    light_drag: Option<f32>,
+    /// Which text animator Details shows.
+    animator_shown: Slot,
+    /// The selected text clip's animators being dragged, and the edit they make.
+    animation_drag: Option<(TextAnimation, Edit)>,
     exporting: Option<Exporting>,
     /// The export choices are on show.
     export_dialog: bool,
@@ -1109,8 +1147,11 @@ struct Wanted {
     key: Vec<ClipId>,
     framing: Framing,
     reveal: Reveal,
-    /// A text clip's words, drawn rather than decoded.
+    /// A text clip's words, drawn rather than decoded; how they look by their animators at
+    /// this frame, and whether they have shadows or lines.
     title: Option<Title>,
+    pose: Option<cannotcut_timeline::Pose>,
+    styled: bool,
     media_frame: u64,
     location: Option<(String, PathBuf)>,
     name: String,
@@ -1180,6 +1221,10 @@ impl App {
             grade_drag: None,
             transform_drag: None,
             scale_linked: true,
+            style_drag: None,
+            light_drag: None,
+            animator_shown: Slot::In,
+            animation_drag: None,
             transition_drag: None,
             recipe_drag: None,
             preset_name: String::new(),
@@ -1188,6 +1233,7 @@ impl App {
             typing: None,
             title_editor: None,
             titles: Vec::new(),
+            posed_title: None,
             exporting: None,
             export_dialog: false,
             about: None,
@@ -1807,6 +1853,8 @@ impl App {
                 framing: shot.framing.clone(),
                 reveal: shot.reveal,
                 title: shot.clip.media.title.clone(),
+                pose: shot.pose.clone(),
+                styled: shot.framing.2.is_on(),
                 media_frame: shot.media_frame.max(0) as u64,
                 location: self.location(shot),
                 name: shot.clip.name.clone(),
@@ -1828,7 +1876,7 @@ impl App {
         let mut used: Vec<u64> = Vec::new();
         for (place, wanted) in wanted.into_iter().enumerate() {
             if let Some(title) = &wanted.title {
-                let shown = self.title_shown(title);
+                let shown = self.title_shown(title, wanted.pose.as_ref(), wanted.styled);
                 if !playing {
                     layers.push(Layer {
                         key: wanted.key,
@@ -2058,19 +2106,30 @@ impl App {
     /// (layer, source, picture). A layer whose picture is not due yet shows the one it had, or
     /// else the one that was in its place.
     fn place_layers(&mut self, frame: i64, mut due: Vec<(Vec<ClipId>, u64, Shown)>) {
-        let (at_frame, titles): (Vec<(Vec<ClipId>, Framing, Reveal)>, Vec<Option<Title>>) = self
+        type Words = Option<(Title, Option<cannotcut_timeline::Pose>, bool)>;
+        let (at_frame, titles): (Vec<(Vec<ClipId>, Framing, Reveal)>, Vec<Words>) = self
             .history
             .timeline()
             .shots_at(frame)
             .iter()
             .map(|shot| {
                 let placed = (shot.key.clone(), shot.framing.clone(), shot.reveal);
-                (placed, shot.clip.media.title.clone())
+                let words = shot
+                    .clip
+                    .media
+                    .title
+                    .clone()
+                    .map(|title| (title, shot.pose.clone(), shot.framing.2.is_on()));
+                (placed, words)
             })
             .unzip();
         let mut drawn: Vec<Option<Shown>> = titles
             .iter()
-            .map(|title| title.as_ref().map(|title| self.title_shown(title)))
+            .map(|words| {
+                words
+                    .as_ref()
+                    .map(|(title, pose, styled)| self.title_shown(title, pose.as_ref(), *styled))
+            })
             .collect();
         let mut before: Vec<Option<Layer>> = self.layers.drain(..).map(Some).collect();
         let mut layers: Vec<Layer> = at_frame
@@ -2868,6 +2927,105 @@ impl App {
                 self.place_again();
             }
             Message::ScaleLinkToggled => self.scale_linked = !self.scale_linked,
+            Message::StyleChanged(style) => {
+                // Shown in the viewer while dragging; made an edit once let go.
+                if let Some(edit) = self.style_edit(style) {
+                    let mut timeline = self.history.timeline().clone();
+                    if timeline.apply(&edit).is_ok() {
+                        self.style_drag = Some((style, edit));
+                        self.preview = Some(Preview {
+                            timeline,
+                            look_at: None,
+                        });
+                        self.place_again();
+                    }
+                }
+            }
+            Message::StyleReleased => {
+                self.preview = None;
+                if let Some((_, edit)) = self.style_drag.take() {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
+                }
+            }
+            Message::StyleSet(style) => {
+                if let Some(edit) = self.style_edit(style) {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
+                }
+            }
+            Message::StyleKeyToggled(property) => {
+                if let Some(edit) = self.style_key_toggle(property) {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
+                }
+            }
+            Message::StyleKeyStepped(property, forward) => {
+                if let Some(frame) = self.next_style_key(property, forward) {
+                    return self.move_playhead(frame);
+                }
+            }
+            Message::AnimatorShown(slot) => self.animator_shown = slot,
+            Message::AnimationChanged(animation) => {
+                // Shown in the viewer while dragging; made an edit once let go.
+                if let Some(edit) = self.animation_edit(animation) {
+                    let mut timeline = self.history.timeline().clone();
+                    if timeline.apply(&edit).is_ok() {
+                        self.animation_drag = Some((animation, edit));
+                        self.preview = Some(Preview {
+                            timeline,
+                            look_at: None,
+                        });
+                        return self.show_playhead();
+                    }
+                }
+            }
+            Message::AnimationReleased => {
+                self.preview = None;
+                if let Some((_, edit)) = self.animation_drag.take() {
+                    let task = self.edit(&edit);
+                    return Task::batch([task, self.show_playhead()]);
+                }
+            }
+            Message::AnimationSet(animation) => {
+                if let Some(edit) = self.animation_edit(animation) {
+                    let task = self.edit(&edit);
+                    return Task::batch([task, self.show_playhead()]);
+                }
+            }
+            Message::AnimationKeyToggled(property) => {
+                if let Some(edit) = self.animation_key_toggle(property) {
+                    let task = self.edit(&edit);
+                    return Task::batch([task, self.show_playhead()]);
+                }
+            }
+            Message::AnimationKeyStepped(property, forward) => {
+                if let Some(frame) = self.next_animation_key(property, forward) {
+                    return self.move_playhead(frame);
+                }
+            }
+            Message::LightChanged(angle) => {
+                let mut timeline = self.history.timeline().clone();
+                if timeline.apply(&Edit::SetLight { angle }).is_ok() {
+                    self.light_drag = Some(angle);
+                    self.preview = Some(Preview {
+                        timeline,
+                        look_at: None,
+                    });
+                    self.place_again();
+                }
+            }
+            Message::LightReleased => {
+                self.preview = None;
+                if let Some(angle) = self.light_drag.take() {
+                    let task = self.edit(&Edit::SetLight { angle });
+                    self.place_again();
+                    return task;
+                }
+            }
             Message::TransitionChosen(recipe) => {
                 let Some((clip, ..)) = self.clip_at_playhead() else {
                     self.notice = Some(
@@ -3583,6 +3741,163 @@ impl App {
         }
     }
 
+    /// The edit that gives the selected clip `style` at the playhead. Each number that changes
+    /// goes in a keyframe there if it has keyframes, else in the clip's own style; the rest
+    /// (what is on, colours, which way shadows follow) in the clip's own.
+    fn style_edit(&self, style: Style) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let now = clip.style_at(offset);
+        let at = clip.source_at(offset);
+        let mut own = style;
+        for property in StyleProperty::ALL {
+            property.set(&mut own, property.of(&clip.style));
+        }
+        let mut keyframes = clip.style_keys.clone();
+        for property in StyleProperty::ALL {
+            let value = property.of(&style);
+            if value == property.of(&now) {
+                continue;
+            }
+            if keyframes.is_keyed(property) {
+                keyframes.put(property, at, value);
+            } else {
+                property.set(&mut own, value);
+            }
+        }
+        Some(Edit::SetStyle {
+            clip: clip.id,
+            style: own,
+            keyframes,
+        })
+    }
+
+    /// The edit that gives the selected text clip `animation` at the playhead: each number
+    /// that changes goes in a keyframe there if it has keyframes, else in the clip's own
+    /// animators, as does the rest (which animators there are, their units, orders and curves).
+    fn animation_edit(&self, animation: TextAnimation) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        clip.media.title.as_ref()?;
+        let now = clip.animation_at(offset);
+        let at = clip.source_at(offset);
+        let mut own = animation;
+        let mut keyframes = clip.animation_keys.clone();
+        for property in TEXT_PROPERTIES {
+            let (Some(mut made), Some(was)) = (own.get(property.slot), clip.animation.get(property.slot)) else {
+                continue;
+            };
+            // The clip's own numbers, unless changed below.
+            property.field.set(&mut made, property.field.of(&was));
+            own.set(property.slot, Some(made));
+        }
+        for property in TEXT_PROPERTIES {
+            let Some(wanted) = animation.get(property.slot) else {
+                // An animator taken away takes its keyframes with it.
+                keyframes.clear(property);
+                continue;
+            };
+            let value = property.field.of(&wanted);
+            let unchanged = now
+                .get(property.slot)
+                .is_some_and(|now| property.field.of(&now) == value);
+            if unchanged && clip.animation.get(property.slot).is_some() {
+                continue;
+            }
+            if keyframes.is_keyed(property) {
+                keyframes.put(property, at, value);
+            } else if let Some(mut made) = own.get(property.slot) {
+                property.field.set(&mut made, value);
+                own.set(property.slot, Some(made));
+            }
+        }
+        Some(Edit::SetAnimation {
+            clip: clip.id,
+            animation: own,
+            keyframes,
+        })
+    }
+
+    /// The edit that puts a keyframe of `property` at the playhead on the selected text clip,
+    /// holding its value there, or takes away the one there.
+    fn animation_key_toggle(&self, property: TextProperty) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let at = clip.source_at(offset);
+        let (mut own, mut keyframes) = (clip.animation, clip.animation_keys.clone());
+        let mut animator = own.get(property.slot)?;
+        match keyframes.take(property, at) {
+            Some(value) => {
+                if !keyframes.is_keyed(property) {
+                    property.field.set(&mut animator, value);
+                    own.set(property.slot, Some(animator));
+                }
+            }
+            None => {
+                let now = clip.animation_at(offset).get(property.slot)?;
+                keyframes.put(property, at, property.field.of(&now));
+            }
+        }
+        Some(Edit::SetAnimation {
+            clip: clip.id,
+            animation: own,
+            keyframes,
+        })
+    }
+
+    /// The timeline frame of the selected clip's next keyframe of `property` after the
+    /// playhead, or with `forward` false the one before it.
+    fn next_animation_key(&self, property: TextProperty, forward: bool) -> Option<i64> {
+        let (clip, start, _) = self.clip_at_playhead()?;
+        let frames = clip
+            .animation_keys
+            .of(property)
+            .iter()
+            .map(|key| start + clip.offset_of(key.at))
+            .filter(|frame| (start..start + clip.duration).contains(frame));
+        if forward {
+            frames.filter(|frame| *frame > self.playhead).min()
+        } else {
+            frames.filter(|frame| *frame < self.playhead).max()
+        }
+    }
+
+    /// The edit that puts a keyframe of `property` at the playhead on the selected clip,
+    /// holding its value there, or takes away the one there; the last one gone, the clip keeps
+    /// the value it had there.
+    fn style_key_toggle(&self, property: StyleProperty) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let at = clip.source_at(offset);
+        let (mut own, mut keyframes) = (clip.style, clip.style_keys.clone());
+        match keyframes.take(property, at) {
+            Some(value) => {
+                if !keyframes.is_keyed(property) {
+                    property.set(&mut own, value);
+                }
+            }
+            None => keyframes.put(property, at, property.of(&clip.style_at(offset))),
+        }
+        Some(Edit::SetStyle {
+            clip: clip.id,
+            style: own,
+            keyframes,
+        })
+    }
+
+    /// The timeline frame of the selected clip's next keyframe of `property` after the
+    /// playhead, or with `forward` false the one before it.
+    fn next_style_key(&self, property: StyleProperty, forward: bool) -> Option<i64> {
+        let (clip, start, _) = self.clip_at_playhead()?;
+        let frames = clip
+            .style_keys
+            .of(property)
+            .iter()
+            .map(|key| start + clip.offset_of(key.at))
+            .filter(|frame| (start..start + clip.duration).contains(frame));
+        if forward {
+            frames.filter(|frame| *frame > self.playhead).min()
+        } else {
+            frames.filter(|frame| *frame < self.playhead).max()
+        }
+    }
+
     /// The edit that gives the selected clip's way in `recipe`, keeping its length; None when
     /// it has none.
     fn recipe_edit(&self, recipe: Recipe) -> Option<Edit> {
@@ -3772,8 +4087,15 @@ impl App {
         self.timeline_changed()
     }
 
-    /// The selected clip's title drawn for the viewer, as big as the frame is shown at most.
-    fn title_shown(&mut self, title: &Title) -> Shown {
+    /// The selected clip's title drawn for the viewer, as big as the frame is shown at most;
+    /// as `pose` has it when its animators move it. Words that are `styled` need their distance
+    /// field, which still words always have.
+    fn title_shown(
+        &mut self,
+        title: &Title,
+        pose: Option<&cannotcut_timeline::Pose>,
+        styled: bool,
+    ) -> Shown {
         let (frame_width, frame_height) = self.frame_shape();
         let height = if frame_height < TITLE_LEAST_HEIGHT {
             TITLE_HEIGHT
@@ -3783,6 +4105,46 @@ impl App {
         let width = (f64::from(height) * f64::from(frame_width) / f64::from(frame_height.max(1)))
             .round() as u32;
         let size = (width.max(2) & !1, height & !1);
+        let colors = Colors {
+            matrix: Matrix::Bt709,
+            full_range: false,
+        };
+        if let Some(pose) = pose.filter(|pose| !pose.is_rest()) {
+            let kept = self.posed_title.as_ref().filter(|(kept, kept_size, kept_pose, kept_styled, _)| {
+                kept == title && *kept_size == size && kept_pose == pose && *kept_styled == styled
+            });
+            let picture = match kept {
+                Some((.., picture)) => picture.clone(),
+                None => {
+                    let drawn = cannotcut_export::draw_posed_title(title, size, Some(pose));
+                    let field = styled.then(|| {
+                        cannotcut_export::signed_distances(
+                            &drawn.alpha,
+                            drawn.width as usize,
+                            drawn.height as usize,
+                        )
+                    });
+                    let picture = YuvPicture::with_alpha(
+                        drawn.width,
+                        drawn.height,
+                        drawn.luma,
+                        drawn.chroma,
+                        Some(drawn.alpha),
+                        field,
+                        colors,
+                    );
+                    self.posed_title = Some((title.clone(), size, pose.clone(), styled, picture.clone()));
+                    picture
+                }
+            };
+            return Shown {
+                size: picture.size(),
+                picture: Displayed::Yuv(picture),
+                order: 0,
+                exact: true,
+                hardware: false,
+            };
+        }
         let picture = match self
             .titles
             .iter()
@@ -3800,12 +4162,19 @@ impl App {
                     matrix: Matrix::Bt709,
                     full_range: false,
                 };
+                // How far each pixel is from the letters' edge, for their shadows and lines.
+                let field = cannotcut_export::signed_distances(
+                    &drawn.alpha,
+                    drawn.width as usize,
+                    drawn.height as usize,
+                );
                 let picture = YuvPicture::with_alpha(
                     drawn.width,
                     drawn.height,
                     drawn.luma,
                     drawn.chroma,
                     Some(drawn.alpha),
+                    Some(field),
                     colors,
                 );
                 self.titles.push((title.clone(), size, picture.clone()));

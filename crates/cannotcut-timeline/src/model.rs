@@ -6,6 +6,7 @@ use serde_json::{Map, Value};
 use crate::Grade;
 use crate::nest::Nested;
 use crate::title::Title;
+use crate::animate::{Pose, TEXT_PROPERTIES, TextAnimation, TextProperty, pose};
 use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform, transform_at};
 use crate::transition::{Phase, Transition, progress};
@@ -275,6 +276,10 @@ pub struct Clip {
     /// Its shadows and lines (see [`Style`]); each number that has keyframes goes by those.
     pub style: Style,
     pub style_keys: Keyframes<StyleProperty>,
+    /// How its words come in, go out and move (see [`TextAnimation`]), for a text clip; each
+    /// number that has keyframes goes by those.
+    pub animation: TextAnimation,
+    pub animation_keys: Keyframes<TextProperty>,
     pub extras: Extras,
 }
 
@@ -295,6 +300,39 @@ impl Clip {
     /// Where the clip's picture sits `offset` timeline frames into the clip.
     pub fn transform_at(&self, offset: i64) -> Transform {
         transform_at(self.transform, &self.keyframes, self.source_at(offset))
+    }
+
+    /// Its animators `offset` timeline frames into the clip, their keyed numbers as their
+    /// keyframes have them there.
+    pub fn animation_at(&self, offset: i64) -> TextAnimation {
+        let at = self.source_at(offset);
+        let mut animation = self.animation;
+        for property in TEXT_PROPERTIES {
+            let Some(mut animator) = animation.get(property.slot) else {
+                continue;
+            };
+            if let Some(value) = self.animation_keys.value_at(property, at) {
+                property.field.set(&mut animator, value);
+                animation.set(property.slot, Some(animator));
+            }
+        }
+        animation
+    }
+
+    /// How its words look `offset` timeline frames into the clip, at `rate`: None for a clip
+    /// without words or animators.
+    pub fn pose_at(&self, offset: i64, rate: Rate) -> Option<Pose> {
+        let title = self.media.title.as_ref()?;
+        if self.animation.is_none() {
+            return None;
+        }
+        let seconds = |frames: i64| (frames as f64 / rate.as_f64()) as f32;
+        Some(pose(
+            &title.text,
+            &self.animation_at(offset),
+            seconds(offset),
+            seconds(self.duration),
+        ))
     }
 
     /// Its shadows and lines `offset` timeline frames into the clip.

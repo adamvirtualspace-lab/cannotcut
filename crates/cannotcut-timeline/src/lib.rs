@@ -7,6 +7,7 @@
 //!
 //! Nothing here touches media files or the screen; project files are read and written here.
 
+mod animate;
 mod edit;
 mod grade;
 mod model;
@@ -19,8 +20,15 @@ mod transition;
 
 use std::fmt;
 
+pub use animate::{
+    Animator, Curve, Field, Order, Pose, PoseLayer, Slot, TEXT_PROPERTIES, TextAnimation,
+    TextProperty, Unit, UnitLook, pose, text_presets, units_of,
+};
 pub use edit::{Edge, Edit, EditError, History, NewClip, Placement};
-pub use grade::{Grade, LOOKS, Setting};
+pub use grade::{
+    BAND_NAMES, Curve as ToneCurve, GRADE_PROPERTIES, Grade, GradeProperty, LOOKS, MOST_POINTS, RGB_UNIFORMS, Section,
+    Setting, Wheel,
+};
 pub use model::{
     Clip, ClipId, Extras, FrameRange, Item, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
 };

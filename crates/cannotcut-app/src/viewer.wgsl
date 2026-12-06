@@ -26,6 +26,24 @@ struct Uniforms {
     mask_travel: vec4<f32>,
     // A colour (rgb) the layer's own go towards, and how far (a).
     wash: vec4<f32>,
+    // Its shadows and lines (see `Style`), sizes as shares of the frame's height. The drop
+    // shadow's colour (rgb) and opacity (a), none when off; then where it falls (xy, in the
+    // frame's units), how much bigger it is (z) and how soft (w).
+    shadow: vec4<f32>,
+    shadow_shape: vec4<f32>,
+    // The outline's and the inner line's colour and opacity.
+    outline: vec4<f32>,
+    inner_line: vec4<f32>,
+    // The inner shadow's, as the drop shadow's.
+    inner_shadow: vec4<f32>,
+    inner_shadow_shape: vec4<f32>,
+    // x: the outline's width; y: the inner line's; z: a distance field's pixel as a share of
+    // the frame's height, 0 for a picture without one; w: a pixel of the viewer, the same way.
+    widths: vec4<f32>,
+    // xy: how far past its edges the layer is drawn, in the picture's units, to make room for
+    // its shadows and lines; z: the frame's width over its height; w: above zero when it has
+    // any.
+    reach: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -42,20 +60,80 @@ struct Corner {
     @location(1) in_frame: vec2<f32>,
 }
 
-// Four corners of a triangle strip; the viewport is the viewer's area.
+// Four corners of a triangle strip; the viewport is the viewer's area. A layer with shadows
+// or lines is drawn past its edges, as far as they reach.
 @vertex
 fn vertex(@builtin(vertex_index) index: u32) -> Corner {
     let corner = vec2<f32>(f32(index & 1u), f32(index >> 1u));
-    let across = corner * 2.0 - 1.0;
+    let across = (corner * 2.0 - 1.0) * (vec2<f32>(1.0) + uniforms.reach.xy);
     let columns = uniforms.corner_columns;
     let in_frame = vec2<f32>(columns.x, columns.y) * across.x
         + vec2<f32>(columns.z, columns.w) * across.y
         + uniforms.offset_and_frame.xy;
     var out: Corner;
     out.position = vec4<f32>(in_frame * uniforms.offset_and_frame.zw, 0.0, 1.0);
-    out.uv = vec2<f32>(corner.x, 1.0 - corner.y);
+    out.uv = vec2<f32>((across.x + 1.0) / 2.0, (1.0 - across.y) / 2.0);
     out.in_frame = in_frame;
     return out;
+}
+
+// A point of the frame as shares of its height from its middle, steps across as long as up.
+fn metric(p: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(p.x * uniforms.reach.z / 2.0, p.y / 2.0);
+}
+
+// The point of the picture (-1 to 1 across it, y up) placed at `p` of the frame.
+fn picture_point(p: vec2<f32>) -> vec2<f32> {
+    let c = uniforms.corner_columns;
+    let determinant = c.x * c.w - c.z * c.y;
+    let q = p - uniforms.offset_and_frame.xy;
+    return vec2<f32>(c.w * q.x - c.z * q.y, c.x * q.y - c.y * q.x) / determinant;
+}
+
+fn placed(corner: vec2<f32>) -> vec2<f32> {
+    let c = uniforms.corner_columns;
+    return metric(vec2<f32>(c.x, c.y) * corner.x + vec2<f32>(c.z, c.w) * corner.y
+        + uniforms.offset_and_frame.xy);
+}
+
+fn to_side(at: vec2<f32>, start: vec2<f32>, end: vec2<f32>) -> f32 {
+    let along = end - start;
+    let share = clamp(dot(at - start, along) / max(dot(along, along), 1e-12), 0.0, 1.0);
+    return length(at - start - along * share);
+}
+
+// How far `p` of the frame is from the edge of the layer's shape, in shares of the frame's
+// height, negative inside: as `Shape::distance` works it for an export.
+fn shape_distance(p: vec2<f32>) -> f32 {
+    let a = placed(vec2<f32>(-1.0, -1.0));
+    let b = placed(vec2<f32>(1.0, -1.0));
+    let c = placed(vec2<f32>(1.0, 1.0));
+    let d = placed(vec2<f32>(-1.0, 1.0));
+    let at = metric(p);
+    let nearest = min(min(to_side(at, a, b), to_side(at, b, c)), min(to_side(at, c, d), to_side(at, d, a)));
+    let local = picture_point(p);
+    let inside = abs(local.x) <= 1.0 && abs(local.y) <= 1.0;
+    let rectangle = select(nearest, -nearest, inside);
+    let field_pixel = uniforms.widths.z;
+    if field_pixel <= 0.0 {
+        return rectangle;
+    }
+    let uv = clamp(vec2<f32>((local.x + 1.0) / 2.0, (1.0 - local.y) / 2.0), vec2<f32>(0.0), vec2<f32>(1.0));
+    let pixels = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).g;
+    return max(pixels * field_pixel, rectangle);
+}
+
+// 0 below `low` to 1 above `high`, smoothly; a step where they meet.
+fn soft(low: f32, high: f32, value: f32) -> f32 {
+    if high <= low {
+        return select(0.0, 1.0, value >= high);
+    }
+    return smoothstep(low, high, value);
+}
+
+// `color` at `amount` laid over `under`, both with their colour multiplied by how much is seen.
+fn over(under: vec4<f32>, color: vec3<f32>, amount: f32) -> vec4<f32> {
+    return vec4<f32>(color * amount + under.rgb * (1.0 - amount), amount + under.a * (1.0 - amount));
 }
 
 fn srgb_to_linear(encoded: vec3<f32>) -> vec3<f32> {
@@ -136,16 +214,68 @@ fn mask_seen(p: vec2<f32>) -> f32 {
     return clamp((mask.y * (1.0 + soft) - reached) / soft, 0.0, 1.0);
 }
 
+// The layer with its shadows and lines round it, in gamma-encoded RGB, and how much of it is
+// seen there before its opacity: as `paint_style` works it for an export.
+fn styled(p: vec2<f32>, uv: vec2<f32>, body: vec3<f32>, texture_seen: f32) -> vec4<f32> {
+    let pixel = uniforms.widths.w;
+    let here = shape_distance(p);
+    // How much of the shape covers this point, its edge a pixel wide.
+    let covered = clamp(0.5 - here / pixel, 0.0, 1.0);
+    var made = vec4<f32>(0.0);
+    let shadow = uniforms.shadow;
+    if shadow.a > 0.0 {
+        let shape = uniforms.shadow_shape;
+        let away = shape_distance(p - shape.xy);
+        let solid = 1.0 - soft(shape.z - shape.w / 2.0, shape.z + shape.w / 2.0 + pixel, away);
+        made = over(made, shadow.rgb, shadow.a * solid);
+    }
+    let outline = uniforms.outline;
+    if outline.a > 0.0 {
+        let width = uniforms.widths.x;
+        let within = 1.0 - soft(width - pixel / 2.0, width + pixel / 2.0, here);
+        made = over(made, outline.rgb, outline.a * within * (1.0 - covered));
+    }
+    let inside_rectangle = all(uv >= vec2<f32>(0.0)) && all(uv <= vec2<f32>(1.0));
+    let body_seen = select(0.0, texture_seen, inside_rectangle)
+        * select(covered, 1.0, uniforms.widths.z > 0.0);
+    made = over(made, body, body_seen);
+    let inner_shadow = uniforms.inner_shadow;
+    if inner_shadow.a > 0.0 {
+        let shape = uniforms.inner_shadow_shape;
+        let moved = shape_distance(p - shape.xy);
+        let dark = soft(-shape.z - shape.w / 2.0, -shape.z + shape.w / 2.0 + pixel, moved);
+        made = over(made, inner_shadow.rgb, inner_shadow.a * dark * covered);
+    }
+    let inner_line = uniforms.inner_line;
+    if inner_line.a > 0.0 {
+        let width = uniforms.widths.y;
+        let near = soft(-width - pixel / 2.0, -width + pixel / 2.0, here);
+        made = over(made, inner_line.rgb, inner_line.a * near * covered);
+    }
+    if made.a <= 0.0 {
+        return vec4<f32>(0.0);
+    }
+    return vec4<f32>(made.rgb / made.a, made.a);
+}
+
 @fragment
 fn fragment(in: Corner) -> @location(0) vec4<f32> {
     // Sampled first: a texture is only sampled where every fragment around still runs.
-    let yuv = graded(in.uv);
-    let seen = textureSampleLevel(alpha, smooth_sampler, in.uv, 0.0).r * mask_seen(in.in_frame);
+    let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    let yuv = graded(uv);
+    let texture_seen = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).r;
+    var rgb = (uniforms.to_rgb * vec4<f32>(yuv, 1.0)).rgb;
+    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
+    var seen = texture_seen;
+    if uniforms.reach.w > 0.0 {
+        let made = styled(in.in_frame, in.uv, rgb, texture_seen);
+        rgb = made.rgb;
+        seen = made.a;
+    }
+    seen *= mask_seen(in.in_frame);
     if seen <= 0.0 {
         discard;
     }
-    var rgb = (uniforms.to_rgb * vec4<f32>(yuv, 1.0)).rgb;
-    rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     rgb = mix(rgb, uniforms.wash.rgb, uniforms.wash.a);
     if uniforms.opacity_and_target.y > 0.0 {
         rgb = srgb_to_linear(rgb);

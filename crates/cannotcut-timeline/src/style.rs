@@ -357,6 +357,12 @@ pub struct Drawn {
     pub inner_shadow_angle: f32,
 }
 
+impl Default for Drawn {
+    fn default() -> Self {
+        Self::NONE
+    }
+}
+
 impl Drawn {
     pub const NONE: Drawn = Drawn {
         style: Style::NONE,

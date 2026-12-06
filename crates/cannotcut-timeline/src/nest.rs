@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::Error;
 use crate::model::{Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind};
 use crate::transform::{Framing, Transform};
+use crate::animate::Pose;
 use crate::style::{Aim, Drawn, Shadow};
 use crate::transition::{Phase, Reveal};
 
@@ -411,9 +412,9 @@ impl Timeline {
                     clip,
                     media_frame: clip.media_frame(0, self.rate),
                     folder: None,
-                    framing: Framing(vec![clip.transform_at(0)], clip.picture_grade()),
+                    framing: Framing(vec![clip.transform_at(0)], clip.picture_grade(), Drawn::NONE),
                     reveal: Reveal::FULL,
-                    drawn: Drawn::NONE,
+                    pose: None,
                 }),
                 Some(nested) => {
                     let mut shot = nested.timeline.first_shot()?;
@@ -537,9 +538,13 @@ fn shots_through<'a>(
             clip,
             media_frame: frame,
             folder: None,
-            framing: Framing(moving.into_iter().chain([clip.transform_at(offset)]).collect(), grade),
+            framing: Framing(
+                moving.into_iter().chain([clip.transform_at(offset)]).collect(),
+                grade,
+                drawn(clip, offset, timeline, at),
+            ),
             reveal: phase.reveal,
-            drawn: drawn(clip, offset, timeline, at),
+            pose: clip.pose_at(offset, timeline.rate()),
         });
         return;
     };
@@ -609,8 +614,8 @@ pub struct Shot<'a> {
     pub framing: Framing,
     /// How much of it is seen while a transition brings it in; all of it otherwise.
     pub reveal: Reveal,
-    /// Its shadows and lines.
-    pub drawn: Drawn,
+    /// For words, how they look by their animators at this frame; None without animators.
+    pub pose: Option<Pose>,
 }
 
 impl Shot<'_> {
@@ -900,7 +905,7 @@ mod tests {
         set(&mut timeline, b, styled(Aim::Clip(a), 0.0));
         timeline.apply(&Edit::SetLight { angle: 120.0 }).unwrap();
         let angles = |timeline: &Timeline| -> Vec<f32> {
-            timeline.shots_at(5).iter().map(|shot| shot.drawn.shadow_angle).collect()
+            timeline.shots_at(5).iter().map(|shot| shot.framing.2.shadow_angle).collect()
         };
         // The first follows the light; the second follows the first.
         assert_eq!(angles(&timeline), vec![120.0, 120.0]);

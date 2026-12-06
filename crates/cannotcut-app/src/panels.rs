@@ -14,7 +14,9 @@ use crate::dock::Part;
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
 use cannotcut_timeline::{
-    Clip, Dip, Ease, GROUPS, Item, MOST_BLUR, Motion, Recipe, Shape, Side as From, Title, TitleFont, presets,
+    Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, Item, MOST_BLUR, Motion, Order, Recipe,
+    Shape, Side as From, Slot, Style, StyleProperty, TextAnimation, TextProperty, Title, TitleFont,
+    Unit, presets, text_presets,
 };
 use iced::widget::{Row, canvas, column, pane_grid, row, scrollable, stack, text_editor};
 use iced::{Padding, Point, Rectangle, Vector, mouse};
@@ -136,17 +138,19 @@ pub(crate) enum DetailsTab {
     #[default]
     Video,
     Colour,
+    Style,
     Audio,
     Speed,
 }
 
 impl DetailsTab {
-    const ALL: [DetailsTab; 4] = [Self::Video, Self::Colour, Self::Audio, Self::Speed];
+    const ALL: [DetailsTab; 5] = [Self::Video, Self::Colour, Self::Style, Self::Audio, Self::Speed];
 
     fn name(self) -> &'static str {
         match self {
             Self::Video => "Video",
             Self::Colour => "Colour",
+            Self::Style => "Style",
             Self::Audio => "Audio",
             Self::Speed => "Speed",
         }
@@ -1107,6 +1111,7 @@ impl App {
                 DetailsTab::Audio => self.clip_sound(track),
                 DetailsTab::Speed => self.speed_controls(clip),
                 DetailsTab::Colour => self.grade_controls(clip),
+                DetailsTab::Style => self.style_controls(clip),
             },
             (0, _) => self.project_details(),
             (count, _) => {
@@ -1157,7 +1162,11 @@ impl App {
         }
         let mut details = column![rows].spacing(PANEL_PADDING).padding(PANEL_PADDING);
         if let Some(title) = &clip.media.title {
-            details = details.push(rule()).push(self.title_controls(title));
+            details = details
+                .push(rule())
+                .push(self.title_controls(title))
+                .push(rule())
+                .push(self.animation_controls(clip));
         }
         if video {
             details = details
@@ -1726,6 +1735,341 @@ impl App {
         .into()
     }
 
+    /// The selected clip's shadows and lines: a drop shadow, an outline, an inner line and an
+    /// inner shadow, each turned on with its colour, and its numbers keyable as the transform's.
+    fn style_controls(&self, clip: &Clip) -> Element<'_, Message> {
+        let offset = self.clip_at_playhead().map_or(0, |(_, _, offset)| offset);
+        let now = self
+            .style_drag
+            .as_ref()
+            .map_or_else(|| clip.style_at(offset), |(style, _)| *style);
+        let here = clip.source_at(offset);
+        let keying = |property: StyleProperty| Keying {
+            keyed: clip.style_keys.is_keyed(property),
+            here: clip.style_keys.key_at(property, here).is_some(),
+            before: self.next_style_key(property, false).is_some(),
+            after: self.next_style_key(property, true).is_some(),
+        };
+        let percent = |share: f32| format!("{:.0}%", share * 100.0);
+        // Sizes are shares of the frame's height, shown as such to a tenth of a percent.
+        let size = |share: f32| format!("{:.1}%", share * 100.0);
+        let degrees = |angle: f32| format!("{angle:.0}°");
+        let line = |property: StyleProperty, label: &'static str, shown: String| {
+            style_row(property, label, now, shown, keying(property))
+        };
+        let switch = |on: bool, make: fn(Style, bool) -> Style| -> Element<'_, Message> {
+            button(ui_text(if on { "On" } else { "Off" }).size(theme::text_size(DETAIL_TEXT_SIZE)))
+                .style(if on { theme::on } else { theme::normal })
+                .on_press(Message::StyleSet(make(now, !on)))
+                .into()
+        };
+        let swatches = |chosen: [u8; 3], make: fn(Style, [u8; 3]) -> Style| -> Element<'_, Message> {
+            let swatches = TITLE_COLORS.map(|[red, green, blue, _]| {
+                let color = [red, green, blue];
+                let face = Color::from_rgb8(red, green, blue);
+                let ring = if chosen == color { theme::TEXT } else { theme::TEXT_DIM };
+                button(space().width(SWATCH).height(SWATCH))
+                    .padding(0)
+                    .style(move |_, _| button::Style {
+                        background: Some(face.into()),
+                        border: iced::Border {
+                            color: ring,
+                            width: if chosen == color { 2.0 } else { 1.0 },
+                            radius: 4.0.into(),
+                        },
+                        ..button::Style::default()
+                    })
+                    .on_press(Message::StyleSet(make(now, color)))
+                    .into()
+            });
+            Row::with_children(swatches).spacing(6).into()
+        };
+        let heading = |words: &'static str, on: Element<'static, Message>| -> Element<'static, Message> {
+            row![section(words.to_string()), space().width(Fill), on]
+                .align_y(Center)
+                .into()
+        };
+        let aims = self.aim_choices(clip.id);
+        let aim_list = |aim: Aim, make: fn(Style, Aim) -> Style| -> Element<'_, Message> {
+            let chosen = aims.iter().find(|choice| choice.aim() == aim).cloned();
+            row![
+                ui_text("Direction from")
+                    .size(theme::text_size(DETAIL_TEXT_SIZE))
+                    .font(theme::small_font())
+                    .color(theme::TEXT_DIM)
+                    .width(DETAIL_LABEL_WIDTH),
+                pick_list(aims.clone(), chosen, move |picked: AimChoice| {
+                    Message::StyleSet(make(now, picked.aim()))
+                })
+                .font(theme::body_font())
+                .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+                .width(Fill),
+            ]
+            .spacing(8)
+            .align_y(Center)
+            .into()
+        };
+
+        let mut rows = column![
+            ui_text(
+                "Shadows and lines follow the picture's shape: the letters of words, otherwise \
+                 its rectangle. Sizes are shares of the frame's height."
+            )
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .font(theme::small_font())
+            .color(theme::TEXT_DIM),
+        ]
+        .spacing(8);
+
+        let shadow = now.shadow;
+        rows = rows.push(heading(
+            "Drop shadow",
+            switch(shadow.on, |mut style, on| {
+                style.shadow.on = on;
+                style
+            }),
+        ));
+        if shadow.on {
+            rows = rows
+                .push(swatches(shadow.color, |mut style, color| {
+                    style.shadow.color = color;
+                    style
+                }))
+                .push(line(StyleProperty::ShadowOpacity, "Opacity", percent(shadow.opacity)))
+                .push(line(StyleProperty::ShadowDistance, "Distance", size(shadow.distance)))
+                .push(line(StyleProperty::ShadowRadius, "Radius", size(shadow.radius)))
+                .push(line(StyleProperty::ShadowBlur, "Blur", size(shadow.blur)))
+                .push(aim_list(shadow.aim, |mut style, aim| {
+                    style.shadow.aim = aim;
+                    style
+                }));
+            if shadow.aim == Aim::Own {
+                rows = rows.push(line(StyleProperty::ShadowAngle, "Direction", degrees(shadow.angle)));
+            }
+        }
+
+        rows = rows.push(rule());
+        let outline = now.outline;
+        rows = rows.push(heading(
+            "Outline",
+            switch(outline.on, |mut style, on| {
+                style.outline.on = on;
+                style
+            }),
+        ));
+        if outline.on {
+            rows = rows
+                .push(swatches(outline.color, |mut style, color| {
+                    style.outline.color = color;
+                    style
+                }))
+                .push(line(StyleProperty::OutlineOpacity, "Opacity", percent(outline.opacity)))
+                .push(line(StyleProperty::OutlineWidth, "Width", size(outline.width)));
+        }
+
+        rows = rows.push(rule());
+        let inner_line = now.inner_line;
+        rows = rows.push(heading(
+            "Inner line",
+            switch(inner_line.on, |mut style, on| {
+                style.inner_line.on = on;
+                style
+            }),
+        ));
+        if inner_line.on {
+            rows = rows
+                .push(swatches(inner_line.color, |mut style, color| {
+                    style.inner_line.color = color;
+                    style
+                }))
+                .push(line(StyleProperty::InnerLineOpacity, "Opacity", percent(inner_line.opacity)))
+                .push(line(StyleProperty::InnerLineWidth, "Width", size(inner_line.width)));
+        }
+
+        rows = rows.push(rule());
+        let inner = now.inner_shadow;
+        rows = rows.push(heading(
+            "Inner shadow",
+            switch(inner.on, |mut style, on| {
+                style.inner_shadow.on = on;
+                style
+            }),
+        ));
+        if inner.on {
+            rows = rows
+                .push(swatches(inner.color, |mut style, color| {
+                    style.inner_shadow.color = color;
+                    style
+                }))
+                .push(line(StyleProperty::InnerShadowOpacity, "Opacity", percent(inner.opacity)))
+                .push(line(StyleProperty::InnerShadowDistance, "Distance", size(inner.distance)))
+                .push(line(StyleProperty::InnerShadowRadius, "Radius", size(inner.radius)))
+                .push(line(StyleProperty::InnerShadowBlur, "Blur", size(inner.blur)))
+                .push(aim_list(inner.aim, |mut style, aim| {
+                    style.inner_shadow.aim = aim;
+                    style
+                }));
+            if inner.aim == Aim::Own {
+                rows = rows.push(line(StyleProperty::InnerShadowAngle, "Direction", degrees(inner.angle)));
+            }
+        }
+        scrollable(rows.padding(PANEL_PADDING)).height(Fill).into()
+    }
+
+    /// Where a shadow can take its direction from: its own, the project's light, or another
+    /// clip on a video track, by name.
+    fn aim_choices(&self, own: ClipId) -> Vec<AimChoice> {
+        let timeline = self.history.timeline();
+        let mut choices = vec![AimChoice::Own, AimChoice::Light];
+        for (index, track) in timeline.tracks().enumerate() {
+            if track.kind != TrackKind::Video {
+                continue;
+            }
+            for (_, clip) in track.clips().filter(|(_, clip)| clip.id != own) {
+                choices.push(AimChoice::Clip(clip.id, format!("{} (track {})", clip.name, index + 1)));
+            }
+        }
+        choices
+    }
+
+    /// How the selected text clip's words come in, go out and loop: one of the three shown at
+    /// a time, from a ready-made one or set by hand, its numbers keyable.
+    fn animation_controls(&self, clip: &Clip) -> Element<'_, Message> {
+        let offset = self.clip_at_playhead().map_or(0, |(_, _, offset)| offset);
+        let now = self
+            .animation_drag
+            .as_ref()
+            .map_or_else(|| clip.animation_at(offset), |(animation, _)| *animation);
+        let shown = self.animator_shown;
+        let tabs = Slot::ALL.map(|slot| {
+            let words = if now.get(slot).is_some() {
+                format!("{slot} \u{2022}")
+            } else {
+                slot.to_string()
+            };
+            button(ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)))
+                .style(if slot == shown { theme::on } else { theme::normal })
+                .on_press(Message::AnimatorShown(slot))
+                .into()
+        });
+        let label = |words: &'static str| {
+            ui_text(words)
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .width(DETAIL_LABEL_WIDTH)
+        };
+        let presets = text_presets(shown);
+        let mut names = vec!["None".to_string()];
+        names.extend(presets.iter().map(|(name, _)| name.to_string()));
+        names.push("Custom".to_string());
+        let animator = now.get(shown);
+        let chosen = match animator {
+            None => "None".to_string(),
+            Some(animator) => {
+                let base = Animator { duration: animator.duration, ..animator };
+                presets
+                    .iter()
+                    .find(|(_, preset)| Animator { duration: animator.duration, ..*preset } == base)
+                    .map_or_else(|| "Custom".to_string(), |(name, _)| name.to_string())
+            }
+        };
+        let preset_list = pick_list(names, Some(chosen), move |picked: String| {
+            let mut made = now;
+            let found = text_presets(shown).into_iter().find(|(name, _)| *name == picked);
+            match (picked.as_str(), found) {
+                ("None", _) => made.set(shown, None),
+                (_, Some((_, preset))) => made.set(shown, Some(preset)),
+                _ => made.set(shown, Some(made.get(shown).unwrap_or(Animator::STILL))),
+            }
+            Message::AnimationSet(made)
+        })
+        .font(theme::body_font())
+        .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+        .width(Fill);
+        let mut rows = column![
+            section("Animation".to_string()),
+            ui_text(
+                "In plays from the clip's start, Out ends at its end, Loop repeats while it is \
+                 on screen; each sweeps across the words a unit at a time."
+            )
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .font(theme::small_font())
+            .color(theme::TEXT_DIM),
+            Row::with_children(tabs).spacing(6),
+            row![label("Preset"), preset_list].spacing(8).align_y(Center),
+        ]
+        .spacing(8);
+        let Some(animator) = animator else {
+            return rows.into();
+        };
+        let set = move |made: Animator| {
+            let mut animation = now;
+            animation.set(shown, Some(made));
+            animation
+        };
+        let choice = |words: &'static str, list: Element<'static, Message>| -> Element<'static, Message> {
+            row![label(words), list].spacing(8).align_y(Center).into()
+        };
+        rows = rows.push(choice(
+            "Unit",
+            pick_list(&Unit::ALL[..], Some(animator.unit), move |unit| {
+                Message::AnimationSet(set(Animator { unit, ..animator }))
+            })
+            .font(theme::body_font())
+            .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+            .width(Fill)
+            .into(),
+        ));
+        rows = rows.push(choice(
+            "Order",
+            pick_list(&Order::ALL[..], Some(animator.order), move |order| {
+                Message::AnimationSet(set(Animator { order, ..animator }))
+            })
+            .font(theme::body_font())
+            .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+            .width(Fill)
+            .into(),
+        ));
+        if shown != Slot::Loop {
+            rows = rows.push(choice(
+                "Speed",
+                pick_list(&Curve::ALL[..], Some(animator.curve), move |curve| {
+                    Message::AnimationSet(set(Animator { curve, ..animator }))
+                })
+                .font(theme::body_font())
+                .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+                .width(Fill)
+                .into(),
+            ));
+        }
+        let here = clip.source_at(offset);
+        let percent = |share: f32| format!("{:.0}%", share * 100.0);
+        for field in Field::ALL {
+            let property = TextProperty { slot: shown, field };
+            let keying = Keying {
+                keyed: clip.animation_keys.is_keyed(property),
+                here: clip.animation_keys.key_at(property, here).is_some(),
+                before: self.next_animation_key(property, false).is_some(),
+                after: self.next_animation_key(property, true).is_some(),
+            };
+            let value = field.of(&animator);
+            let (words, shown_value) = match field {
+                Field::Duration if shown == Slot::Loop => ("Period", format!("{value:.2} s")),
+                Field::Duration => ("Length", format!("{value:.2} s")),
+                Field::Overlap => ("Overlap", percent(value)),
+                Field::MoveX => ("Move X", percent(value)),
+                Field::MoveY => ("Move Y", percent(value)),
+                Field::Scale => ("Scale", percent(value)),
+                Field::Rotation => ("Rotation", format!("{value:.0}°")),
+                Field::Opacity => ("Opacity", percent(value)),
+                Field::Blur => ("Blur", format!("{:.1}%", value * 100.0)),
+            };
+            rows = rows.push(animation_row(property, words, now, animator, shown_value, keying));
+        }
+        rows.into()
+    }
+
     /// The selected clip's sound: its volume, and its track's.
     fn clip_sound(&self, track: usize) -> Element<'_, Message> {
         let muted = self
@@ -1770,12 +2114,37 @@ impl App {
             detail("Frame rate", format!("{fps} fps")),
             detail("Length", timecode(timeline.duration(), rate)),
             detail("Tracks", timeline.tracks().len().to_string()),
+            self.light_control(),
             ui_text("Select a clip to see its details.")
                 .size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font())
                 .color(theme::TEXT_DIM),
         ]
         .spacing(8)
         .padding(PANEL_PADDING)
+        .into()
+    }
+
+    /// The way the project's light falls: the shadows that follow it fall that way.
+    fn light_control(&self) -> Element<'_, Message> {
+        let angle = self.light_drag.unwrap_or(self.history.timeline().light());
+        row![
+            ui_text("Light")
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .width(DETAIL_LABEL_WIDTH),
+            hint(
+                iced::widget::slider(-180.0..=180.0, angle, Message::LightChanged)
+                    .step(1.0f32)
+                    .on_release(Message::LightReleased),
+                "The way shadows that follow the project's light fall",
+            ),
+            ui_text(format!("{angle:.0}°"))
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .width(TRANSFORM_VALUE_WIDTH),
+        ]
+        .spacing(8)
+        .align_y(Center)
         .into()
     }
 
@@ -2013,6 +2382,161 @@ where
     .font(theme::body_font())
     .text_size(theme::text_size(DETAIL_TEXT_SIZE))
     .width(Fill)
+    .into()
+}
+
+/// A labelled slider for one of a text animator's numbers, `animator` as it is at the playhead
+/// in `now`: its keyframe diamond, the slider, its value, and while it has keyframes the way
+/// to those either side.
+fn animation_row<'a>(
+    property: TextProperty,
+    label: &'a str,
+    now: TextAnimation,
+    animator: Animator,
+    shown: String,
+    keying: Keying,
+) -> Element<'a, Message> {
+    let (low, high) = property.field.range();
+    let slider = iced::widget::slider(low..=high, property.field.of(&animator), move |value| {
+        let mut made = animator;
+        property.field.set(&mut made, value);
+        let mut animation = now;
+        animation.set(property.slot, Some(made));
+        Message::AnimationChanged(animation)
+    })
+    .step((high - low) / 400.0)
+    .on_release(Message::AnimationReleased);
+    let (diamond, ink, words) = match (keying.here, keying.keyed) {
+        (true, _) => (Icon::Keyed, theme::accent(), "Remove the keyframe here"),
+        (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
+        (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
+    };
+    let diamond = hint(
+        key_button(diamond, ink).on_press(Message::AnimationKeyToggled(property)),
+        words,
+    );
+    let steps: Element<'a, Message> = if keying.keyed {
+        let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
+            hint(
+                key_button(which, crate::icons::ink(can))
+                    .on_press_maybe(can.then_some(Message::AnimationKeyStepped(property, forward))),
+                words,
+            )
+        };
+        row![
+            step(Icon::Previous, false, keying.before, "Its previous keyframe"),
+            step(Icon::Next, true, keying.after, "Its next keyframe"),
+        ]
+        .into()
+    } else {
+        space().width(2.0 * KEY_BUTTON_WIDTH).into()
+    };
+    row![
+        diamond,
+        ui_text(label)
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .font(theme::small_font())
+            .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
+            .width(TRANSFORM_LABEL_WIDTH),
+        slider,
+        ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        steps,
+    ]
+    .spacing(4)
+    .align_y(Center)
+    .into()
+}
+
+/// Where a shadow takes its direction from, as offered in a list.
+#[derive(Clone, Debug)]
+enum AimChoice {
+    Own,
+    Light,
+    Clip(ClipId, String),
+}
+
+impl AimChoice {
+    fn aim(&self) -> Aim {
+        match self {
+            Self::Own => Aim::Own,
+            Self::Light => Aim::Light,
+            Self::Clip(clip, _) => Aim::Clip(*clip),
+        }
+    }
+}
+
+impl PartialEq for AimChoice {
+    fn eq(&self, other: &Self) -> bool {
+        self.aim() == other.aim()
+    }
+}
+
+impl std::fmt::Display for AimChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Own => f.write_str("Its own"),
+            Self::Light => f.write_str("Project light"),
+            Self::Clip(_, name) => write!(f, "Shadow of {name}"),
+        }
+    }
+}
+
+/// A labelled slider for one of a style's numbers, `now` as it is at the playhead: its
+/// keyframe diamond, the slider, its value, and while it has keyframes the way to those
+/// either side.
+fn style_row<'a>(
+    property: StyleProperty,
+    label: &'a str,
+    now: Style,
+    shown: String,
+    keying: Keying,
+) -> Element<'a, Message> {
+    let (low, high) = property.range();
+    let slider = iced::widget::slider(low..=high, property.of(&now), move |value| {
+        let mut made = now;
+        property.set(&mut made, value);
+        Message::StyleChanged(made)
+    })
+    .step((high - low) / 400.0)
+    .on_release(Message::StyleReleased);
+    let (diamond, ink, words) = match (keying.here, keying.keyed) {
+        (true, _) => (Icon::Keyed, theme::accent(), "Remove the keyframe here"),
+        (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
+        (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
+    };
+    let diamond = hint(
+        key_button(diamond, ink).on_press(Message::StyleKeyToggled(property)),
+        words,
+    );
+    let steps: Element<'a, Message> = if keying.keyed {
+        let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
+            hint(
+                key_button(which, crate::icons::ink(can))
+                    .on_press_maybe(can.then_some(Message::StyleKeyStepped(property, forward))),
+                words,
+            )
+        };
+        row![
+            step(Icon::Previous, false, keying.before, "Its previous keyframe"),
+            step(Icon::Next, true, keying.after, "Its next keyframe"),
+        ]
+        .into()
+    } else {
+        space().width(2.0 * KEY_BUTTON_WIDTH).into()
+    };
+    row![
+        diamond,
+        ui_text(label)
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .font(theme::small_font())
+            .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
+            .width(TRANSFORM_LABEL_WIDTH),
+        slider,
+        ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        steps,
+    ]
+    .spacing(4)
+    .align_y(Center)
     .into()
 }
 

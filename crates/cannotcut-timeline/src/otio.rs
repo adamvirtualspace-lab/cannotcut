@@ -19,6 +19,7 @@ use crate::model::{
     Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
     new_id,
 };
+use crate::animate::{TextAnimation, TextProperty};
 use crate::style::{Aim, Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
@@ -243,6 +244,12 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if !clip.style_keys.is_empty() {
         own.insert("style_keys".to_string(), clip.style_keys.value());
     }
+    if !clip.animation.is_none() {
+        own.insert("animation".to_string(), clip.animation.value());
+    }
+    if !clip.animation_keys.is_empty() {
+        own.insert("animation_keys".to_string(), clip.animation_keys.value());
+    }
     if !own.is_empty() {
         clip_metadata.insert(OWN_METADATA.to_string(), Value::Object(own));
     }
@@ -317,6 +324,12 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     }
     if !clip.style_keys.is_empty() {
         own["style_keys"] = clip.style_keys.value();
+    }
+    if !clip.animation.is_none() {
+        own["animation"] = clip.animation.value();
+    }
+    if !clip.animation_keys.is_empty() {
+        own["animation_keys"] = clip.animation_keys.value();
     }
     if inner.name != clip.name {
         own["name"] = json!(inner.name);
@@ -478,6 +491,8 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         .as_ref()
         .map_or((Transform::IDENTITY, Keyframes::default()), placement);
     let (style, style_keys) = own.as_ref().map_or_else(|| (Style::NONE, Keyframes::default()), styling);
+    let (animation, animation_keys) =
+        own.as_ref().map_or_else(|| (TextAnimation::NONE, Keyframes::default()), animating);
     Ok(Clip {
         id: new_id(next_id),
         name,
@@ -493,6 +508,8 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         grade,
         style,
         style_keys,
+        animation,
+        animation_keys,
         extras,
     })
 }
@@ -508,6 +525,13 @@ fn placement(own: &Value) -> (Transform, Keyframes) {
         (None, Some(whole)) => Keyframes::from_whole(whole, transform),
         (None, None) => (transform, Keyframes::default()),
     }
+}
+
+/// A text clip's animators and their keyframes, from its own metadata.
+fn animating(own: &Value) -> (TextAnimation, Keyframes<TextProperty>) {
+    let animation = own.get("animation").map_or(TextAnimation::NONE, TextAnimation::from_value);
+    let keys = own.get("animation_keys").map(Keyframes::from_value).unwrap_or_default();
+    (animation, keys)
 }
 
 /// A clip's shadows and lines and their keyframes, from its own metadata.
@@ -604,6 +628,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         .map_or(1.0, |volume| volume as f32);
     let (transform, keyframes) = placement(&own);
     let (style, style_keys) = styling(&own);
+    let (animation, animation_keys) = animating(&own);
     Ok(Clip {
         id: new_id(next_id),
         name,
@@ -619,6 +644,8 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         grade,
         style,
         style_keys,
+        animation,
+        animation_keys,
         extras,
     })
 }

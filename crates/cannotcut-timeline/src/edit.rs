@@ -10,6 +10,7 @@ use crate::model::{
     new_id,
 };
 use crate::nest::Projects;
+use crate::animate::{TextAnimation, TextProperty};
 use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
@@ -106,6 +107,12 @@ pub enum Edit {
         style: Style,
         keyframes: Keyframes<StyleProperty>,
     },
+    /// Gives a text clip its animators, and their keyframes, in place of those it had.
+    SetAnimation {
+        clip: ClipId,
+        animation: TextAnimation,
+        keyframes: Keyframes<TextProperty>,
+    },
     /// Turns the project's light (see `Timeline::light`) to this many degrees.
     SetLight {
         angle: f32,
@@ -159,6 +166,7 @@ impl Edit {
             Self::SetKeyframes { .. } => "Keyframes",
             Self::SetStyle { .. } => "Shadow and lines",
             Self::SetLight { .. } => "Light",
+            Self::SetAnimation { .. } => "Text animation",
             Self::SetTransition { .. } => "Transition",
             Self::SetSpeed { .. } => "Speed",
             Self::SetGrade { .. } => "Colour",
@@ -309,6 +317,8 @@ impl Timeline {
                     grade: Grade::NEUTRAL,
                     style: Style::NONE,
                     style_keys: Keyframes::default(),
+                    animation: TextAnimation::NONE,
+                    animation_keys: Keyframes::default(),
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -477,6 +487,21 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::SetAnimation {
+                clip,
+                animation,
+                keyframes,
+            } => {
+                if !animation.is_valid() || !keyframes.is_valid() {
+                    return Err(EditError::OutOfBounds);
+                }
+                let (track, index) = self.locate(*clip)?;
+                if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                    clip.animation = *animation;
+                    clip.animation_keys = keyframes.clone();
+                }
+                Ok(None)
+            }
             Edit::SetLight { angle } => {
                 if !angle.is_finite() {
                     return Err(EditError::OutOfBounds);
@@ -530,6 +555,8 @@ impl Timeline {
                     grade: Grade::NEUTRAL,
                     style: Style::NONE,
                     style_keys: Keyframes::default(),
+                    animation: TextAnimation::NONE,
+                    animation_keys: Keyframes::default(),
                     extras: Extras::default(),
                 };
                 let id = clip.id;

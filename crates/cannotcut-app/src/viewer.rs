@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cannotcut_media::{Colors, Matrix};
-use cannotcut_timeline::{Framing, Reveal};
+use cannotcut_timeline::{Drawn, Framing, Reveal, shadow_offset};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Rectangle, Size, mouse, wgpu};
 
 /// A 4x4 matrix and four vectors of four; see `Uniforms` in the shader.
-const UNIFORM_FLOATS: usize = 52;
+const UNIFORM_FLOATS: usize = 84;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * size_of::<f32>();
 /// The value 8-bit chroma samples take for "no colour", as sampled from a texture.
 const NEUTRAL_CHROMA: f32 = 128.0 / 255.0;
@@ -34,12 +34,15 @@ struct Planes {
     chroma: Vec<u8>,
     /// How much of each pixel is seen, as big as `luma`; None when all of it is.
     alpha: Option<Vec<u8>>,
+    /// How far each pixel is from the edge of what it shows, in pixels, negative inside (see
+    /// `signed_distances`): for the shadows and lines of words.
+    field: Option<Vec<f32>>,
     colors: Colors,
 }
 
 impl YuvPicture {
     pub fn new(width: u32, height: u32, luma: Vec<u8>, chroma: Vec<u8>, colors: Colors) -> Self {
-        Self::with_alpha(width, height, luma, chroma, None, colors)
+        Self::with_alpha(width, height, luma, chroma, None, None, colors)
     }
 
     /// A picture parts of which are see-through, by how much in `alpha`: a byte per pixel.
@@ -49,6 +52,7 @@ impl YuvPicture {
         luma: Vec<u8>,
         chroma: Vec<u8>,
         alpha: Option<Vec<u8>>,
+        field: Option<Vec<f32>>,
         colors: Colors,
     ) -> Self {
         static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
@@ -59,6 +63,7 @@ impl YuvPicture {
             luma,
             chroma,
             alpha,
+            field,
             colors,
         }))
     }
@@ -109,8 +114,13 @@ impl shader::Primitive for Composite {
         viewport: &Viewport,
     ) {
         let frame_share = covered(self.frame, bounds.size());
+        let aspect = self.frame.0 as f32 / self.frame.1.max(1) as f32;
+        // A pixel of the viewer, as a share of the frame's height there.
+        let pixel = 1.0 / (bounds.height * frame_share[1] * viewport.scale_factor()).max(1.0);
         for (slot, (picture, framing, reveal)) in self.layers.iter().enumerate() {
             let corners = framing.corners(self.frame, (picture.0.width, picture.0.height)).0;
+            let size = (picture.0.width, picture.0.height);
+            let field = picture.0.field.is_some();
             let placed = Placed {
                 frame_share,
                 corners,
@@ -126,6 +136,7 @@ impl shader::Primitive for Composite {
                     [red, green, blue, wash.amount]
                 }),
                 grade: framing.1.uniforms(),
+                style: style_uniforms(&framing.2, corners, size, field, aspect, pixel),
             };
             pipeline.load(device, queue, slot, &picture.0, placed);
         }
@@ -174,6 +185,8 @@ struct Placed {
     travel: [f32; 2],
     /// A colour its own go towards, and how far.
     wash: [f32; 4],
+    /// Its shadows and lines (see `style_uniforms`).
+    style: [f32; 32],
     /// Its colour and filters, as `Grade::uniforms` gives them.
     grade: [f32; 8],
 }
@@ -318,10 +331,11 @@ impl Pipeline {
         if self.slots.get(slot).is_none_or(|held| !fits(held)) {
             let luma = plane_texture(device, wgpu::TextureFormat::R8Unorm, size);
             let chroma = plane_texture(device, wgpu::TextureFormat::Rg8Unorm, chroma_size);
+            // How much is seen, and how far from the edge of what is seen.
             let alpha_size = if see_through { size } else { (1, 1) };
-            let alpha = plane_texture(device, wgpu::TextureFormat::R8Unorm, alpha_size);
+            let alpha = plane_texture(device, wgpu::TextureFormat::Rg16Float, alpha_size);
             if !see_through {
-                upload(queue, &alpha, &[u8::MAX], 1, (1, 1));
+                upload(queue, &alpha, &halves(&[(u8::MAX, 0.0)]), 4, (1, 1));
             }
             let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cannotcut viewer"),
@@ -380,7 +394,11 @@ impl Pipeline {
             // Two bytes per chroma sample, so a row is as long as a luma row.
             upload(queue, &held.chroma, &picture.chroma, size.0, chroma_size);
             if let Some(alpha) = &picture.alpha {
-                upload(queue, &held.alpha, alpha, size.0, size);
+                let pairs: Vec<(u8, f32)> = match &picture.field {
+                    Some(field) => alpha.iter().copied().zip(field.iter().copied()).collect(),
+                    None => alpha.iter().map(|seen| (*seen, 0.0)).collect(),
+                };
+                upload(queue, &held.alpha, &halves(&pairs), size.0 * 4, size);
             }
             held.holds = Some(picture.serial);
         }
@@ -398,6 +416,7 @@ impl Pipeline {
         uniforms[40..43].copy_from_slice(&[height / width, 1.0 / width, 1.0 / height]);
         uniforms[44..46].copy_from_slice(&placed.travel);
         uniforms[48..52].copy_from_slice(&placed.wash);
+        uniforms[52..84].copy_from_slice(&placed.style);
         let mut bytes = [0; UNIFORM_BYTES];
         for (chunk, value) in bytes.chunks_exact_mut(size_of::<f32>()).zip(uniforms) {
             chunk.copy_from_slice(&value.to_ne_bytes());
@@ -425,6 +444,91 @@ fn plane_texture(
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     })
+}
+
+/// How much of each pixel is seen (a byte) and its distance from the edge, as pairs of 16-bit
+/// floats for an `Rg16Float` texture.
+fn halves(pairs: &[(u8, f32)]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(pairs.len() * 4);
+    for (seen, distance) in pairs {
+        bytes.extend_from_slice(&half(f32::from(*seen) / 255.0).to_le_bytes());
+        bytes.extend_from_slice(&half(*distance).to_le_bytes());
+    }
+    bytes
+}
+
+/// A 32-bit float as a 16-bit one, rounded towards zero; out of range, the largest there is.
+fn half(value: f32) -> u16 {
+    let bits = value.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exponent = ((bits >> 23) & 0xff) as i32 - 127 + 15;
+    let mantissa = bits & 0x007f_ffff;
+    if exponent <= 0 {
+        if exponent < -10 {
+            return sign;
+        }
+        return sign | ((mantissa | 0x0080_0000) >> (14 - exponent)) as u16;
+    }
+    if exponent >= 31 {
+        return sign | 0x7bff;
+    }
+    sign | ((exponent as u16) << 10) | (mantissa >> 13) as u16
+}
+
+/// A layer's shadows and lines as the shader takes them: see `Uniforms` in `viewer.wgsl`.
+/// `picture` is its size in pixels and `field` whether it has a distance field; `aspect` the
+/// frame's width over its height, and `pixel` a pixel of the viewer as a share of its height.
+fn style_uniforms(
+    drawn: &Drawn,
+    corners: [f32; 6],
+    picture: (u32, u32),
+    field: bool,
+    aspect: f32,
+    pixel: f32,
+) -> [f32; 32] {
+    let mut uniforms = [0.0; 32];
+    if !drawn.is_on() {
+        return uniforms;
+    }
+    let style = &drawn.style;
+    let color = |rgb: [u8; 3]| rgb.map(|channel| f32::from(channel) / 255.0);
+    let length = |x: f32, y: f32| ((x * aspect / 2.0).powi(2) + (y / 2.0).powi(2)).sqrt();
+    let across = length(corners[0], corners[1]).max(1e-6);
+    let up = length(corners[2], corners[3]).max(1e-6);
+    let mut reach: f32 = 2.0 * pixel;
+    let shadow = &style.shadow;
+    if shadow.on && shadow.opacity > 0.0 {
+        let [red, green, blue] = color(shadow.color);
+        let [x, y] = shadow_offset(drawn.shadow_angle, shadow.distance, aspect);
+        uniforms[0..8].copy_from_slice(&[red, green, blue, shadow.opacity, x, y, shadow.radius, shadow.blur]);
+        reach = reach.max(shadow.distance + shadow.radius + shadow.blur + 2.0 * pixel);
+    }
+    let line = |line: &cannotcut_timeline::Line| {
+        let [red, green, blue] = color(line.color);
+        let seen = if line.on && line.width > 0.0 { line.opacity } else { 0.0 };
+        [red, green, blue, seen]
+    };
+    uniforms[8..12].copy_from_slice(&line(&style.outline));
+    uniforms[12..16].copy_from_slice(&line(&style.inner_line));
+    if style.outline.on {
+        reach = reach.max(style.outline.width + 2.0 * pixel);
+    }
+    let inner = &style.inner_shadow;
+    if inner.on && inner.opacity > 0.0 {
+        let [red, green, blue] = color(inner.color);
+        let [x, y] = shadow_offset(drawn.inner_shadow_angle, inner.distance, aspect);
+        uniforms[16..24].copy_from_slice(&[red, green, blue, inner.opacity, x, y, inner.radius, inner.blur]);
+    }
+    let field_pixel = if field {
+        (2.0 * across / picture.0.max(1) as f32 * 2.0 * up / picture.1.max(1) as f32).sqrt()
+    } else {
+        0.0
+    };
+    uniforms[24..28].copy_from_slice(&[style.outline.width, style.inner_line.width, field_pixel, pixel]);
+    // A slanted picture's corners stick out further than its sides: some room to spare.
+    let room = 1.5;
+    uniforms[28..32].copy_from_slice(&[room * reach / across, room * reach / up, aspect, 1.0]);
+    uniforms
 }
 
 fn upload(

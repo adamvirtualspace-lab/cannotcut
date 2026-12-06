@@ -99,6 +99,27 @@ fn envelope(values: &[f32], out: &mut [f32]) {
     }
 }
 
+/// Where in a picture what it shows lies, in the picture's units (-1 to 1 across it, y up):
+/// left, bottom, right, top. None when nothing of it is seen.
+pub fn content_box(alpha: &[u8], width: usize, height: usize) -> Option<[f32; 4]> {
+    let (mut left, mut right, mut top, mut bottom) = (usize::MAX, 0, usize::MAX, 0);
+    for y in 0..height {
+        for x in 0..width {
+            if alpha[y * width + x] > 0 {
+                left = left.min(x);
+                right = right.max(x);
+                top = top.min(y);
+                bottom = bottom.max(y);
+            }
+        }
+    }
+    (left <= right).then(|| {
+        let across = |x: usize| x as f32 / width as f32 * 2.0 - 1.0;
+        let down = |y: usize| 1.0 - y as f32 / height as f32 * 2.0;
+        [across(left), down(bottom + 1), across(right + 1), down(top)]
+    })
+}
+
 /// A picture's shape where it is placed in the frame.
 pub struct Shape<'a> {
     /// Where the picture goes: from -1 to 1 across it to -1 to 1 across the frame, y up.
@@ -108,6 +129,9 @@ pub struct Shape<'a> {
     /// The picture's distance field (see [`signed_distances`]), with its width and height,
     /// when it has a shape of its own; its rectangle otherwise.
     pub field: Option<(&'a [f32], usize, usize)>,
+    /// Where in the picture what it shows lies (see [`content_box`]), when known: nothing of
+    /// its shadows and lines lies far from it.
+    pub content: Option<[f32; 4]>,
 }
 
 impl Shape<'_> {
@@ -118,7 +142,7 @@ impl Shape<'_> {
     }
 
     /// How far `point` of the frame is from the picture's rectangle, negative inside.
-    fn from_rectangle(&self, point: [f32; 2]) -> f32 {
+    fn to_rectangle(&self, point: [f32; 2]) -> f32 {
         let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
             .map(|corner| self.metric(self.placement.apply(corner)));
         let at = self.metric(point);
@@ -170,12 +194,11 @@ impl Shape<'_> {
     /// How far `point` of the frame is from the edge of the picture's shape, in shares of the
     /// frame's height, negative inside.
     pub fn distance(&self, point: [f32; 2]) -> f32 {
-        let rectangle = self.from_rectangle(point);
         let Some((field, width, height)) = self.field else {
-            return rectangle;
+            return self.to_rectangle(point);
         };
         let Some([x, y]) = self.picture_point(point) else {
-            return rectangle;
+            return self.to_rectangle(point);
         };
         // The field's pixel under the point, between four of them.
         let column = ((x + 1.0) / 2.0 * width as f32 - 0.5).clamp(0.0, (width - 1) as f32);
@@ -187,14 +210,20 @@ impl Shape<'_> {
         let upper = at(left, top) + (at(right, top) - at(left, top)) * across;
         let lower = at(left, bottom) + (at(right, bottom) - at(left, bottom)) * across;
         let pixels = upper + (lower - upper) * down;
+        let from_field = pixels * self.pixel_share(width, height);
         // Outside the picture, nothing of it is nearer than its rectangle.
-        (pixels * self.pixel_share(width, height)).max(rectangle)
+        if x.abs() <= 1.0 && y.abs() <= 1.0 {
+            from_field
+        } else {
+            from_field.max(self.to_rectangle(point))
+        }
     }
 
     /// How far from the middle of the frame, in the frame's units, the shape and everything
     /// `reach` (a share of the frame's height) round it can be: left, bottom, right, top.
     pub fn bounds(&self, reach: f32) -> [f32; 4] {
-        let corners = [[-1.0, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]]
+        let [left, bottom, right, top] = self.content.unwrap_or([-1.0, -1.0, 1.0, 1.0]);
+        let corners = [[left, bottom], [right, bottom], [right, top], [left, top]]
             .map(|corner| self.placement.apply(corner));
         let (grow_x, grow_y) = (2.0 * reach / self.aspect, 2.0 * reach);
         let xs = corners.map(|corner| corner[0]);
@@ -236,6 +265,7 @@ mod tests {
             placement: Affine([0.5, 0.0, 0.0, 0.5, 0.0, 0.0]),
             aspect: 1.0,
             field: None,
+            content: None,
         };
         assert!((shape.distance([0.0, 0.0]) + 0.25).abs() < 1e-6);
         assert!((shape.distance([1.0, 0.0]) - 0.25).abs() < 1e-6);
@@ -260,7 +290,9 @@ mod tests {
             placement: Affine::IDENTITY,
             aspect: 1.0,
             field: Some((&field, width, height)),
+            content: content_box(&alpha, width, height),
         };
+        assert_eq!(shape.content, Some([-0.5, -0.5, 0.5, 0.5]));
         // The middle is two pixels in from the edge: a pixel is an eighth of the height.
         assert!(shape.distance([0.0, 0.0]) < 0.0);
         // A pixel's middle just left of the letters: half a pixel out.
