@@ -283,7 +283,9 @@ pub fn options(topic: &str) -> Result<Value, String> {
             "text".to_string(),
             json!({
                 "title": {
-                    "fonts": TitleFont::ALL.iter().map(|font| font.key()).collect::<Vec<_>>(),
+                    "fonts": TitleFont::ALL.iter().map(TitleFont::key).collect::<Vec<_>>(),
+                    "installed_fonts": format!("any of the {} faces installed on this computer, by name (\"Segoe UI Bold\"); list_options with topic \"fonts\" lists them", cannotcut_export::installed_fonts().len()),
+                    "missing_characters": "a character the face lacks (an arrow, a tick, another script) is drawn from an installed face that has it",
                     "size": format!("height of a line as a share of the frame's height, {} to {}", Title::SIZES.start(), Title::SIZES.end()),
                     "color": "\"#rrggbb\" or \"#rrggbbaa\"",
                 },
@@ -329,9 +331,20 @@ pub fn options(topic: &str) -> Result<Value, String> {
             }),
         );
     }
+    // Not in "all": a computer can have hundreds.
+    if topic == "fonts" {
+        known = true;
+        all.insert(
+            "fonts".to_string(),
+            json!({
+                "shipped": TitleFont::ALL.iter().map(TitleFont::key).collect::<Vec<_>>(),
+                "installed": cannotcut_export::installed_fonts(),
+            }),
+        );
+    }
     if !known {
         return Err(format!(
-            "topic \"{topic}\" is not one: transform, colour, style, text, transitions or all"
+            "topic \"{topic}\" is not one: transform, colour, style, text, fonts, transitions or all"
         ));
     }
     Ok(Value::Object(all))

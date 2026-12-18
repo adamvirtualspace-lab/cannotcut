@@ -2,12 +2,14 @@
 //! on a thread of its own, at the size and quality asked for.
 
 mod choices;
+mod fonts;
 mod shape;
 mod title;
 
 pub use choices::{Options, Quality, Resolution};
+pub use fonts::{font_file, installed_font, installed_fonts, warm_fonts};
 pub use shape::{Shape, content_box, signed_distances};
-pub use title::{TitlePicture, draw_posed_title, draw_title, font_file};
+pub use title::{TitlePicture, draw_posed_title, draw_title};
 
 use std::fs;
 use std::path::{Path, PathBuf};

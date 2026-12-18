@@ -9,3 +9,5 @@ ab_glyph.workspace = true
 cannotcut-audio.workspace = true
 cannotcut-media.workspace = true
 cannotcut-timeline.workspace = true
+fontdb.workspace = true
+ttf-parser.workspace = true

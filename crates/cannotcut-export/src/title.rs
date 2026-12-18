@@ -1,17 +1,10 @@
 //! Text clips drawn: a title's words as a frame-sized picture with a see-through plane, the same
 //! for the viewer and the film.
 
-use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
-use cannotcut_timeline::{Pose, Title, TitleFont, UnitLook};
+use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
+use cannotcut_timeline::{Pose, Title, UnitLook};
 
-/// The faces titles are set in, shipped with the editor, which uses them for its own words too.
-pub fn font_file(font: TitleFont) -> &'static [u8] {
-    match font {
-        TitleFont::Oswald => include_bytes!("../../cannotcut-app/fonts/Oswald-Regular.ttf"),
-        TitleFont::Antonio => include_bytes!("../../cannotcut-app/fonts/Antonio-Regular.ttf"),
-        TitleFont::AntonSc => include_bytes!("../../cannotcut-app/fonts/AntonSC-Regular.ttf"),
-    }
-}
+use crate::fonts::{fallback, title_face, unseen};
 
 /// A title drawn as 4:2:0 planes, BT.709 limited range: luma, a (Cb, Cr) pair per two by two
 /// pixels, and how much of each pixel the words cover, 0 to 255. Rows are packed.
@@ -29,9 +22,11 @@ pub fn draw_title(title: &Title, size: (u32, u32)) -> TitlePicture {
     draw_posed_title(title, size, None)
 }
 
-/// A glyph laid out: which character of the text it is, and where it sits at rest.
+/// A glyph laid out: which character of the text it is, which of the faces in use it is from,
+/// and where it sits at rest.
 struct Laid {
     character: usize,
+    face: usize,
     id: GlyphId,
     x: f32,
     baseline: f32,
@@ -43,8 +38,12 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
     let width = (size.0 & !1).max(2);
     let height = (size.1 & !1).max(2);
     let mut cover = vec![0.0f32; width as usize * height as usize];
-    let font = FontRef::try_from_slice(font_file(title.font)).expect("a shipped font reads");
-    let scaled = font.as_scaled(PxScale::from(title.size * height as f32));
+    // The title's face first; then, as characters it lacks come up, faces that have them.
+    let mut faces: Vec<(Option<fontdb::ID>, FontArc)> = vec![(None, title_face(&title.font))];
+    let px = PxScale::from(title.size * height as f32);
+    // The lines are spaced as the title's own face spaces them.
+    let primary = faces[0].1.clone();
+    let scaled = primary.as_scaled(px);
     let lines: Vec<&str> = title.text.split('\n').collect();
     let line_height = scaled.height() + scaled.line_gap();
     let block = line_height * lines.len() as f32 - scaled.line_gap();
@@ -55,24 +54,28 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         // Laid out once to measure, then again where it goes.
         let mut glyphs = Vec::new();
         let mut caret = 0.0;
-        let mut previous = None;
+        let mut previous: Option<(usize, GlyphId)> = None;
         for letter in line.chars() {
             if letter != '\r' {
-                let id = font.glyph_id(letter);
-                if let Some(previous) = previous {
-                    caret += scaled.kern(previous, id);
+                let (face, id) = glyph_for(&mut faces, letter);
+                let font = faces[face].1.as_scaled(px);
+                if let Some((before, previous)) = previous
+                    && before == face
+                {
+                    caret += font.kern(previous, id);
                 }
-                glyphs.push((character, id, caret));
-                caret += scaled.h_advance(id);
-                previous = Some(id);
+                glyphs.push((character, face, id, caret));
+                caret += font.h_advance(id);
+                previous = Some((face, id));
             }
             character += 1;
         }
         // The line's end.
         character += 1;
         let left = (width as f32 - caret) / 2.0;
-        laid.extend(glyphs.into_iter().map(|(character, id, x)| Laid {
+        laid.extend(glyphs.into_iter().map(|(character, face, id, x)| Laid {
             character,
+            face,
             id,
             x: left + x,
             baseline,
@@ -92,7 +95,7 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
                     let Some(Some(unit)) = layer.of_character.get(glyph.character) else {
                         continue;
                     };
-                    let right = glyph.x + scaled.h_advance(glyph.id);
+                    let right = glyph.x + faces[glyph.face].1.as_scaled(px).h_advance(glyph.id);
                     let [left, top, far, bottom] = &mut boxes[*unit];
                     *left = left.min(glyph.x);
                     *far = far.max(right);
@@ -109,10 +112,8 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
     };
 
     for glyph in &laid {
-        let placed = glyph
-            .id
-            .with_scale_and_position(scaled.scale(), point(glyph.x, glyph.baseline));
-        let Some(outlined) = font.outline_glyph(placed) else {
+        let placed = glyph.id.with_scale_and_position(px, point(glyph.x, glyph.baseline));
+        let Some(outlined) = faces[glyph.face].1.outline_glyph(placed) else {
             continue;
         };
         let bounds = outlined.px_bounds();
@@ -178,6 +179,27 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         chroma: [cb, cr].repeat(pixels / 4),
         alpha,
     }
+}
+
+/// The face among `faces` that has `letter`, and its glyph: the title's own face when it has
+/// it, or when nothing else does (its "missing" box then); else an installed face that has it,
+/// added to `faces` when it is not there yet.
+fn glyph_for(faces: &mut Vec<(Option<fontdb::ID>, FontArc)>, letter: char) -> (usize, GlyphId) {
+    let own = faces[0].1.glyph_id(letter);
+    if own.0 != 0 || unseen(letter) {
+        return (0, own);
+    }
+    let Some((id, font)) = fallback(letter) else {
+        return (0, own);
+    };
+    let face = match faces.iter().position(|(known, _)| *known == Some(id)) {
+        Some(face) => face,
+        None => {
+            faces.push((Some(id), font));
+            faces.len() - 1
+        }
+    };
+    (face, faces[face].1.glyph_id(letter))
 }
 
 /// Where a glyph goes from where it rests: a 2x2 matrix row by row and an offset, in pixels
@@ -412,6 +434,18 @@ mod tests {
                 .count()
         };
         assert!(rows(&two) > rows(&one) * 2 - 4, "{} {}", rows(&one), rows(&two));
+    }
+
+    #[test]
+    fn characters_the_face_lacks_come_from_an_installed_one() {
+        // Oswald has no arrows or ticks: drawn from another face, they differ from the empty
+        // box it draws for what nothing has.
+        let drawn = |text: &str| draw_title(&Title::new(text), (640, 360)).alpha;
+        let boxed = drawn("\u{10FFFD}");
+        assert!(boxed.iter().any(|a| *a > 128));
+        for letter in ["→", "✓", "★"] {
+            assert_ne!(drawn(letter), boxed, "{letter} was drawn as the missing box");
+        }
     }
 
     #[test]

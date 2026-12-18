@@ -23,6 +23,7 @@ mod sound_output;
 mod theme;
 mod timeline_panel;
 mod viewer;
+mod web_search;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -44,7 +45,7 @@ use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
 use iced::futures::channel::oneshot;
 use iced::widget::{
-    Column, Stack, center, column, container, image, mouse_area, opaque, pane_grid, pick_list,
+    Column, Stack, center, column, combo_box, container, image, mouse_area, opaque, pane_grid, pick_list,
     progress_bar, responsive, row, sensor, shader, slider, space, text, text_editor, tooltip,
 };
 use iced::{
@@ -486,6 +487,11 @@ enum Message {
     /// Typing, moving or selecting in the selected text clip's words box.
     TitleEdited(text_editor::Action),
     TitleFontChosen(TitleFont),
+    /// The faces installed on this computer, looked through on a thread of its own.
+    FontsListed(Vec<String>),
+    /// A text clip's font, not installed here: its name copied, or looked up on the web.
+    FontNameCopied(String),
+    FontSearched(String),
     /// The selected text clip's size, while its slider is dragged.
     TitleSizeChanged(f32),
     TitleSizeReleased,
@@ -1002,6 +1008,8 @@ struct App {
     typing: Option<ClipId>,
     /// The words box of the selected text clip, kept with its cursor between frames.
     title_editor: Option<(ClipId, text_editor::Content)>,
+    /// The faces installed on this computer, to pick a text clip's from; empty until listed.
+    installed_fonts: combo_box::State<String>,
     /// Titles drawn for the viewer, at the size they were drawn; the one used last at the end.
     titles: Vec<(Title, (u32, u32), YuvPicture)>,
     /// Words drawn last as their animators had them, kept for as long as they stay so.
@@ -1290,6 +1298,7 @@ impl App {
             speed_drag: None,
             typing: None,
             title_editor: None,
+            installed_fonts: combo_box::State::new(Vec::new()),
             titles: Vec::new(),
             posed_title: None,
             exporting: None,
@@ -1385,7 +1394,7 @@ impl App {
                 app.hide_side(side);
             }
         }
-        let mut task = Task::batch([opened.then(title_bar::dress), away, app.add_next()]);
+        let mut task = Task::batch([opened.then(title_bar::dress), away, app.add_next(), list_fonts()]);
         if let Some(film) = export {
             task = Task::batch([task, app.export(film)]);
         }
@@ -3331,10 +3340,16 @@ impl App {
                 }
             }
             Message::TitleFontChosen(font) => {
-                if let Some(edit) = self.title_edit(|title| title.font = font) {
+                if let Some(edit) = self.title_edit(|title| title.font = font.clone()) {
                     return self.edit(&edit);
                 }
             }
+            Message::FontsListed(names) => self.installed_fonts = combo_box::State::new(names),
+            Message::FontNameCopied(name) => {
+                self.notice = Some(format!("Copied \"{name}\""));
+                return iced::clipboard::write(name);
+            }
+            Message::FontSearched(name) => web_search::search(format!("\"{name}\" font")),
             Message::TitleColorChosen(color) => {
                 if let Some(edit) = self.title_edit(|title| title.color = color) {
                     return self.edit(&edit);
@@ -6220,4 +6235,19 @@ mod tests {
 /// An angle in degrees as -180 to 180.
 fn wrap_degrees(angle: f32) -> f32 {
     (angle + 180.0).rem_euclid(360.0) - 180.0
+}
+
+/// Lists the faces installed on this computer, on a thread of its own: looking through them
+/// takes a moment, which titles drawn later then need not.
+fn list_fonts() -> Task<Message> {
+    let (sender, listed) = oneshot::channel();
+    let started = std::thread::Builder::new()
+        .name("cannotcut-fonts".to_string())
+        .spawn(move || {
+            let _ = sender.send(cannotcut_export::installed_fonts().to_vec());
+        });
+    if started.is_err() {
+        return Task::none();
+    }
+    Task::perform(async move { listed.await.unwrap_or_default() }, Message::FontsListed)
 }

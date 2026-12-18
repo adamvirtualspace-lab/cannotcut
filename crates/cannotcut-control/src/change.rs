@@ -152,6 +152,33 @@ fn add_sound(host: &mut dyn Host, args: &Args, path: &std::path::Path, seconds: 
     finish(host, &edit)
 }
 
+/// Why `font` cannot be had, with the faces it may have meant.
+fn unknown_font(font: &str) -> String {
+    let shipped: Vec<&str> = TitleFont::ALL.iter().map(TitleFont::key).collect();
+    let wanted = font.to_lowercase();
+    let words: Vec<&str> = wanted.split_whitespace().collect();
+    // Those with the most of its words first.
+    let mut near: Vec<(usize, &str)> = cannotcut_export::installed_fonts()
+        .iter()
+        .map(|name| {
+            let lower = name.to_lowercase();
+            (words.iter().filter(|word| lower.contains(*word)).count(), name.as_str())
+        })
+        .filter(|(count, _)| *count > 0)
+        .collect();
+    near.sort_by_key(|(count, _)| std::cmp::Reverse(*count));
+    let near: Vec<&str> = near.into_iter().take(12).map(|(_, name)| name).collect();
+    let mut why = format!(
+        "font \"{font}\" is neither shipped ({}) nor installed on this computer",
+        shipped.join(", ")
+    );
+    if !near.is_empty() {
+        why.push_str(&format!("; installed and alike: {}", near.join(", ")));
+    }
+    why.push_str(". list_options with topic \"fonts\" lists the installed ones");
+    why
+}
+
 /// The words, face, size and colour in `args`, over `title`.
 fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
     let mut changed = false;
@@ -160,10 +187,13 @@ fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
         changed = true;
     }
     if let Some(font) = args.text("font")? {
-        title.font = TitleFont::from_key(font).ok_or_else(|| {
-            let fonts: Vec<&str> = TitleFont::ALL.iter().map(|font| font.key()).collect();
-            format!("font \"{font}\" is not one: {}", fonts.join(", "))
-        })?;
+        title.font = match TitleFont::ALL.into_iter().find(|shipped| shipped.key() == font) {
+            Some(shipped) => shipped,
+            None => match cannotcut_export::installed_font(font) {
+                Some(name) => TitleFont::Installed(name.to_string()),
+                None => return Err(unknown_font(font)),
+            },
+        };
         changed = true;
     }
     if let Some(size) = args.number("size")? {

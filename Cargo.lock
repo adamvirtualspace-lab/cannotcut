@@ -504,6 +504,8 @@ dependencies = [
  "cannotcut-audio",
  "cannotcut-media",
  "cannotcut-timeline",
+ "fontdb",
+ "ttf-parser",
 ]
 
 [[package]]

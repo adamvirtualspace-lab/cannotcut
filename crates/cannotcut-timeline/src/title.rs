@@ -2,38 +2,51 @@
 
 use serde_json::{Value, json};
 
-/// The faces a title can be set in, all shipped with the editor.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+/// The face a title is set in: one of three shipped with the editor, or one installed on the
+/// computer, by its name ("Segoe UI Bold").
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum TitleFont {
     #[default]
     Oswald,
     Antonio,
     AntonSc,
+    Installed(String),
 }
 
 impl TitleFont {
+    /// The faces shipped with the editor.
     pub const ALL: [Self; 3] = [Self::Oswald, Self::Antonio, Self::AntonSc];
 
     /// The face's name, as shown.
-    pub fn name(self) -> &'static str {
+    pub fn name(&self) -> &str {
         match self {
             Self::Oswald => "Oswald",
             Self::Antonio => "Antonio",
             Self::AntonSc => "Anton SC",
+            Self::Installed(name) => name,
         }
     }
 
-    /// How a project file names the face.
-    pub fn key(self) -> &'static str {
+    /// How a project file names the face: a shipped one by a key of its own, an installed one
+    /// by its name.
+    pub fn key(&self) -> &str {
         match self {
             Self::Oswald => "oswald",
             Self::Antonio => "antonio",
             Self::AntonSc => "anton_sc",
+            Self::Installed(name) => name,
         }
     }
 
+    /// The face a project file names: any name not a shipped face's key is taken for an
+    /// installed face, kept even on a computer without it.
     pub fn from_key(key: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|font| font.key() == key)
+        let key = key.trim();
+        if key.is_empty() {
+            return None;
+        }
+        let shipped = Self::ALL.into_iter().find(|font| font.key() == key);
+        Some(shipped.unwrap_or_else(|| Self::Installed(key.to_string())))
     }
 }
 
@@ -130,12 +143,20 @@ mod tests {
 
     #[test]
     fn what_a_file_gets_wrong_takes_the_default() {
-        let read = Title::from_value(&json!({ "text": "x", "font": "comic", "size": 9.0,
+        let read = Title::from_value(&json!({ "text": "x", "font": "", "size": 9.0,
             "color": "red" }));
         assert_eq!(read.font, TitleFont::Oswald);
         assert_eq!(read.size, 0.5);
         assert_eq!(read.color, [255, 255, 255, 255]);
         assert_eq!(parse_color("#00ff00"), Some([0, 255, 0, 255]));
+    }
+
+    #[test]
+    fn an_installed_face_is_kept_by_its_name() {
+        let mut title = Title::new("x");
+        title.font = TitleFont::Installed("Segoe UI Bold".to_string());
+        assert_eq!(Title::from_value(&title.value()), title);
+        assert_eq!(TitleFont::from_key("anton_sc"), Some(TitleFont::AntonSc));
     }
 
     #[test]

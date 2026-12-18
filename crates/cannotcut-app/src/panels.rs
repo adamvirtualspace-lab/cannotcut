@@ -20,7 +20,7 @@ use cannotcut_timeline::{
     Unit, presets, text_presets,
 };
 use cannotcut_timeline::{BAND_NAMES, GRADE_PROPERTIES, GradeProperty, Section};
-use iced::widget::{Row, canvas, column, pane_grid, row, scrollable, stack, text_editor};
+use iced::widget::{Row, canvas, column, combo_box, pane_grid, row, scrollable, stack, text_editor};
 use iced::{Padding, Point, Rectangle, Vector, mouse};
 
 /// The bar along the top of the window.
@@ -1543,12 +1543,58 @@ impl App {
         };
         let faces = TitleFont::ALL.map(|font| {
             let lit = title.font == font;
-            button(ui_text(font.name()).size(theme::text_size(DETAIL_TEXT_SIZE)))
+            button(ui_text(font.name().to_string()).size(theme::text_size(DETAIL_TEXT_SIZE)))
                 .padding([4, 8])
                 .style(if lit { theme::on } else { theme::quiet })
                 .on_press(Message::TitleFontChosen(font))
                 .into()
         });
+        // Or any face on this computer, found by typing part of its name.
+        let installed = match &title.font {
+            TitleFont::Installed(name) => Some(name.clone()),
+            _ => None,
+        };
+        let missing = installed.as_ref().is_some_and(|name| {
+            cannotcut_export::installed_font(name).is_none() && !self.installed_fonts.options().is_empty()
+        });
+        let placeholder = if self.installed_fonts.options().is_empty() {
+            "Looking through installed fonts…"
+        } else {
+            "Installed font: type to search"
+        };
+        let picker = combo_box(&self.installed_fonts, placeholder, installed.as_ref(), |name| {
+            Message::TitleFontChosen(TitleFont::Installed(name))
+        })
+        .font(theme::body_font())
+        .size(theme::text_size(DETAIL_TEXT_SIZE))
+        .padding([4, 8])
+        .width(Fill);
+        let mut installed_row = column![picker].spacing(4);
+        if let Some(name) = installed.as_ref().filter(|_| missing) {
+            let small = |words: &'static str| ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE));
+            let copy = button(small("Copy name"))
+                .padding([4, 8])
+                .style(theme::quiet)
+                .on_press(Message::FontNameCopied(name.clone()));
+            let search = button(small("Search the web"))
+                .padding([4, 8])
+                .style(theme::quiet)
+                .on_press(Message::FontSearched(name.clone()));
+            installed_row = installed_row
+                .push(
+                    ui_text("Not installed here: drawn in Oswald until it is.")
+                        .size(theme::text_size(DETAIL_TEXT_SIZE))
+                        .font(theme::small_font())
+                        .color(theme::TEXT_DIM),
+                )
+                .push(
+                    row![
+                        hint(copy, "Copy the font's name, to look for it or ask for it"),
+                        hint(search, "Look the font up in your web browser"),
+                    ]
+                    .spacing(4),
+                );
+        }
         let size = self
             .title_drag
             .as_ref()
@@ -1582,6 +1628,7 @@ impl App {
             section("Text".to_string()),
             row![label("Words"), words].spacing(8),
             row![label("Face"), Row::with_children(faces).spacing(4)].spacing(8).align_y(Center),
+            row![label(""), installed_row].spacing(8).align_y(Center),
             row![
                 label("Size"),
                 slider,

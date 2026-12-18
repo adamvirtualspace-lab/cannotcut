@@ -94,7 +94,7 @@ fn build() -> Value {
         tool(
             "list_options",
             "Lists what can be set and the ranges: transform numbers, colour sliders, wheels and curves, shadow and line settings, fonts and text animation presets, transition presets and recipes, and the names keyframes go by.",
-            json!({ "topic": one_of(&["all", "transform", "colour", "style", "text", "transitions"], "Only this part; all when left out") }),
+            json!({ "topic": one_of(&["all", "transform", "colour", "style", "text", "fonts", "transitions"], "Only this part; all when left out. fonts (the faces installed on this computer) only when asked for by name") }),
             &[],
         ),
         tool(
@@ -131,7 +131,7 @@ fn build() -> Value {
                 "at": int("The frame it starts at; the playhead's (or 0) when left out"),
                 "duration": int("Its length in frames; 3 seconds when left out"),
                 "track": int("The track to put it on"),
-                "font": text("oswald, antonio or anton_sc"),
+                "font": text("oswald, antonio or anton_sc (shipped), or the name of a face installed on this computer, as list_options with topic \"fonts\" gives it"),
                 "size": number("A line's height as a share of the frame's height, 0.02 to 0.5; 0.12 when left out"),
                 "color": text("\"#rrggbb\" or \"#rrggbbaa\"; white when left out"),
             }),
@@ -210,7 +210,7 @@ fn build() -> Value {
                 "speed": number("0.1 to 10: 2 twice as fast. The clip gets shorter or longer to match"),
                 "transparency": flag("For a video with an alpha channel: true lets what it leaves see-through show what is under it (as it starts), false shows all of its picture"),
                 "text": text("A text clip's words"),
-                "font": text("oswald, antonio or anton_sc"),
+                "font": text("oswald, antonio or anton_sc (shipped), or the name of a face installed on this computer, as list_options with topic \"fonts\" gives it"),
                 "size": number("0.02 to 0.5"),
                 "color": text("\"#rrggbb\" or \"#rrggbbaa\""),
             }),
