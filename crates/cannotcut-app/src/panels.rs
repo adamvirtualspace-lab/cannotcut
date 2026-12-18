@@ -647,7 +647,18 @@ impl App {
         )
         .selecting(self.selecting)
         .height(height);
-        row![self.track_headers(height), panel].into()
+        // More tracks than room: they scroll up and down, a lane at a time.
+        let tracks = timeline.tracks().len();
+        let most = crate::timeline_panel::most_scrolled(tracks, height);
+        let first = self.tracks_scrolled.min(most);
+        let bar = canvas(crate::lane_bar::LaneBar {
+            tracks,
+            shown: crate::timeline_panel::lanes_shown(height),
+            first,
+        })
+        .width(crate::lane_bar::LANE_BAR_WIDTH)
+        .height(height);
+        row![self.track_headers(height, first, most), bar, panel.scrolled(first)].into()
     }
 
     /// The button that hides or shows a side panel, at the end of the top bar on its side:

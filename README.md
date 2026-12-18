@@ -76,6 +76,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save |
 | <kbd>Ctrl</kbd>+<kbd>[</kbd> / <kbd>]</kbd> | Hide or show the left / right panel |
 | <kbd>Ctrl</kbd>+mouse wheel | Zoom the timeline |
+| <kbd>Shift</kbd>+mouse wheel | Scroll the tracks up and down |
 
 ## Let an AI agent edit
 

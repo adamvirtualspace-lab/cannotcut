@@ -16,6 +16,7 @@ mod grade_widgets;
 mod motion;
 mod number_box;
 mod icons;
+mod lane_bar;
 mod panels;
 mod placement;
 mod title_bar;
@@ -426,6 +427,11 @@ enum Message {
     Cut,
     /// Put the copied clips in at the playhead.
     Paste,
+    /// This many lanes at the top of the timeline are scrolled out of sight.
+    TracksScrolled(usize),
+    /// The wheel turned over the tracks' buttons: up and down through the tracks, from the
+    /// lanes scrolled past then, as far as the most there were to scroll past.
+    TracksWheel(iced::mouse::ScrollDelta, usize, usize),
     AddTrack,
     /// Silence a track, or let it be heard again.
     ToggleMute(usize),
@@ -917,6 +923,10 @@ struct App {
     selected: Vec<ClipId>,
     /// Clips copied to paste, the earliest first.
     copied: Vec<copies::Copied>,
+    /// Lanes at the top of the timeline scrolled out of sight, to see the tracks below.
+    tracks_scrolled: usize,
+    /// A touchpad's scrolling over the tracks' buttons that has not made a lane yet.
+    tracks_wheel_rest: f32,
     preview: Option<Preview>,
     /// The timeline frame the viewer shows.
     playhead: i64,
@@ -1250,6 +1260,8 @@ impl App {
             project_folder: None,
             selected: Vec::new(),
             copied: Vec::new(),
+            tracks_scrolled: 0,
+            tracks_wheel_rest: 0.0,
             preview: None,
             playhead: 0,
             sources: Vec::new(),
@@ -2868,6 +2880,7 @@ impl App {
             Message::Timeline(action) => match action {
                 Action::Scrub(frame) => return self.move_playhead(frame),
                 Action::View(view) => self.timeline_view = view,
+                Action::Lanes(first) => self.tracks_scrolled = first,
                 Action::Select(clips) => self.selected = clips,
                 Action::Preview(edit) => {
                     let mut timeline = self.history.timeline().clone();
@@ -2982,6 +2995,11 @@ impl App {
                     self.selected.clear();
                     return task;
                 }
+            }
+            Message::TracksScrolled(first) => self.tracks_scrolled = first,
+            Message::TracksWheel(delta, first, most) => {
+                let lanes = timeline_panel::wheel_lanes(delta, &mut self.tracks_wheel_rest);
+                self.tracks_scrolled = timeline_panel::scrolled_by(first, lanes, most);
             }
             Message::Paste => {
                 let pasted = copies::paste(self.history.timeline(), &self.copied, self.playhead);
@@ -5834,10 +5852,11 @@ impl App {
 
     /// Buttons beside each lane of the timeline panel, lined up with it: whether its clips
     /// keep together, and whether its sound is heard.
-    fn track_headers(&self, height: f32) -> Element<'_, Message> {
+    /// Lanes scrolled out of sight at the top are left out, as in the panel.
+    fn track_headers(&self, height: f32, first: usize, most: usize) -> Element<'_, Message> {
         let tracks = self.history.timeline().tracks();
         // The top of the stack is the top lane.
-        let buttons = tracks.enumerate().rev().map(|(index, track)| {
+        let buttons = tracks.enumerate().rev().skip(first).map(|(index, track)| {
             let (magnet_style, magnet_ink, magnet_about): (
                 fn(&Theme, button::Status) -> button::Style,
                 _,
@@ -5883,10 +5902,10 @@ impl App {
                 top: RULER_HEIGHT + LANE_GAP,
                 ..iced::Padding::ZERO
             });
-        container(column)
-            .width(HEADER_WIDTH)
-            .height(height)
-            .clip(true)
+        let headers = container(column).width(HEADER_WIDTH).height(height).clip(true);
+        // The wheel over the buttons goes up and down through the tracks.
+        iced::widget::mouse_area(headers)
+            .on_scroll(move |delta| Message::TracksWheel(delta, first, most))
             .into()
     }
 

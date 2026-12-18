@@ -64,6 +64,46 @@ const MAX_SCALE: f32 = 40.0;
 const ZOOM_STEP: f32 = 1.25;
 /// Pixels scrolled per line of the wheel.
 const WHEEL_LINE: f32 = 60.0;
+/// From one lane's top to the next.
+const LANE_STEP: f32 = LANE_HEIGHT + LANE_GAP;
+
+/// How many lanes a panel `height` tall shows whole.
+pub fn lanes_shown(height: f32) -> usize {
+    ((height - RULER_HEIGHT) / LANE_STEP).floor().max(1.0) as usize
+}
+
+/// How many lanes at the top can be scrolled out of sight when there are `tracks`, in a panel
+/// `height` tall: enough to bring the bottom lane in, no more.
+pub fn most_scrolled(tracks: usize, height: f32) -> usize {
+    tracks.saturating_sub(lanes_shown(height))
+}
+
+/// The lanes a turn of the wheel scrolls by, later lanes (further down) when positive. A
+/// touchpad's pixels add up in `rest` until they make a lane.
+pub fn wheel_lanes(delta: mouse::ScrollDelta, rest: &mut f32) -> i64 {
+    // A wheel turned with Shift may come as across rather than up and down.
+    let pick = |x: f32, y: f32| if y.abs() >= x.abs() { y } else { x };
+    match delta {
+        mouse::ScrollDelta::Lines { x, y } => {
+            *rest = 0.0;
+            let lines = pick(x, y);
+            // Each notch is a lane, however far the system says it went.
+            -(lines.signum() * lines.abs().round().max(1.0)) as i64
+        }
+        mouse::ScrollDelta::Pixels { x, y } => {
+            *rest -= pick(x, y);
+            let lanes = (*rest / LANE_STEP).trunc();
+            *rest -= lanes * LANE_STEP;
+            lanes as i64
+        }
+    }
+}
+
+/// `first` moved by `lanes`, kept between none scrolled and `most`.
+pub fn scrolled_by(first: usize, lanes: i64, most: usize) -> usize {
+    (first as i64 + lanes).clamp(0, most as i64) as usize
+}
+
 /// Labelled ticks on the ruler are at least this far apart.
 const MIN_LABEL_GAP: f32 = 90.0;
 /// Clips narrower than this get no name.
@@ -135,6 +175,8 @@ pub enum Action {
     Scrub(i64),
     /// Zoomed or scrolled; None shows everything.
     View(Option<View>),
+    /// Scrolled up or down: this many lanes at the top are out of sight.
+    Lanes(usize),
     /// Chose these clips; none clears the selection.
     Select(Vec<ClipId>),
     /// Is dragging towards this edit: show it without making it.
@@ -162,6 +204,8 @@ pub struct TimelinePanel<'a, Message> {
     selecting: bool,
     /// In logical pixels; tracks below it are cut off.
     height: f32,
+    /// Lanes at the top scrolled out of sight.
+    scrolled: usize,
     waveforms: &'a Waveforms,
     on_action: Box<dyn Fn(Action) -> Message + 'a>,
 }
@@ -185,6 +229,7 @@ pub fn timeline_panel<'a, Message>(
         selected,
         selecting: false,
         height: PANEL_HEIGHT,
+        scrolled: 0,
         waveforms,
         on_action: Box::new(on_action),
     }
@@ -200,6 +245,12 @@ impl<Message> TimelinePanel<'_, Message> {
     /// Taller than [`PANEL_HEIGHT`] shows more tracks.
     pub fn height(mut self, height: f32) -> Self {
         self.height = height;
+        self
+    }
+
+    /// With this many lanes at the top scrolled out of sight (as far as there is to scroll).
+    pub fn scrolled(mut self, lanes: usize) -> Self {
+        self.scrolled = lanes;
         self
     }
 }
@@ -219,6 +270,8 @@ struct State {
     /// While a rectangle is drawn to select clips: what was selected before it, which it
     /// adds to (nothing unless adding).
     marquee_base: Vec<ClipId>,
+    /// A touchpad's scrolling up or down that has not made a lane yet.
+    wheel_rest: f32,
 }
 
 /// What a press that is still held down is doing.
@@ -273,9 +326,24 @@ impl<Message> TimelinePanel<'_, Message> {
         shell.publish((self.on_action)(action));
     }
 
+    /// Lanes at the top out of sight.
+    fn first_lane(&self) -> usize {
+        self.scrolled.min(most_scrolled(self.timeline.tracks().len(), self.height))
+    }
+
+    /// Height of the top of lane `lane` (0 the top of the stack), as scrolled.
+    fn lane_top(&self, lane: usize) -> f32 {
+        RULER_HEIGHT + LANE_GAP + (lane as f32 - self.first_lane() as f32) * LANE_STEP
+    }
+
+    /// The lane at height `y`, as scrolled; below zero above the top lane.
+    fn lane_at(&self, y: f32) -> f32 {
+        ((y - RULER_HEIGHT - LANE_GAP / 2.0) / LANE_STEP).floor() + self.first_lane() as f32
+    }
+
     /// The track drawn in the lane at height `y`; the top of the stack is the top lane.
     fn track_at(&self, y: f32) -> Option<usize> {
-        let lane = ((y - RULER_HEIGHT - LANE_GAP / 2.0) / (LANE_HEIGHT + LANE_GAP)).floor();
+        let lane = self.lane_at(y);
         let tracks = self.timeline.tracks().len();
         (y >= RULER_HEIGHT && lane >= 0.0 && (lane as usize) < tracks)
             .then(|| tracks - 1 - lane as usize)
@@ -325,8 +393,7 @@ impl<Message> TimelinePanel<'_, Message> {
         let mut inside = Vec::new();
         for (index, track) in self.timeline.tracks().enumerate() {
             // The top of the stack is the top lane.
-            let lane = (tracks - 1 - index) as f32;
-            let lane_top = RULER_HEIGHT + LANE_GAP + lane * (LANE_HEIGHT + LANE_GAP);
+            let lane_top = self.lane_top(tracks - 1 - index);
             if lane_top > bottom || lane_top + LANE_HEIGHT < top {
                 continue;
             }
@@ -429,7 +496,7 @@ impl<Message> TimelinePanel<'_, Message> {
             return (None, None);
         };
         let tracks = self.timeline.tracks().len();
-        let lane = ((point.y - RULER_HEIGHT - LANE_GAP / 2.0) / (LANE_HEIGHT + LANE_GAP)).floor();
+        let lane = self.lane_at(point.y);
         let to = tracks - 1 - (lane.max(0.0) as usize).min(tracks - 1);
         let mut wanted = (view.frame(point.x) - grab).round() as i64;
         let ripple = self.magnetic(from);
@@ -739,7 +806,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 if let Some(position) = cursor.position_over(bounds) {
                     let zoom = state.modifiers.command();
-                    self.scroll_or_zoom(*delta, position.x - bounds.x, bounds.width, zoom, shell);
+                    if state.modifiers.shift() && !zoom {
+                        // Up and down through the tracks.
+                        let lanes = wheel_lanes(*delta, &mut state.wheel_rest);
+                        let most = most_scrolled(self.timeline.tracks().len(), self.height);
+                        let first = scrolled_by(self.first_lane(), lanes, most);
+                        if first != self.scrolled {
+                            self.publish(Action::Lanes(first), shell);
+                        }
+                    } else {
+                        self.scroll_or_zoom(*delta, position.x - bounds.x, bounds.width, zoom, shell);
+                    }
                     shell.capture_event();
                 }
             }
@@ -820,8 +897,10 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
             }
 
             // The top of the stack is the top lane, as it covers the ones below it.
-            for (lane, track) in self.shown.tracks().rev().enumerate() {
-                let y = bounds.y + RULER_HEIGHT + LANE_GAP + lane as f32 * (LANE_HEIGHT + LANE_GAP);
+            // Lanes scrolled up out of sight are not drawn: they would cover the ruler.
+            let first = self.first_lane();
+            for (lane, track) in self.shown.tracks().rev().enumerate().skip(first) {
+                let y = bounds.y + self.lane_top(lane);
                 if y >= bounds.y + bounds.height {
                     break;
                 }
@@ -1244,6 +1323,38 @@ mod tests {
     fn lane_y(timeline: &Timeline, track: usize) -> f32 {
         let lane = (timeline.tracks().len() - 1 - track) as f32;
         RULER_HEIGHT + LANE_GAP + lane * (LANE_HEIGHT + LANE_GAP) + LANE_HEIGHT / 2.0
+    }
+
+    #[test]
+    fn scrolled_down_the_lanes_in_sight_are_the_lower_tracks() {
+        let (timeline, ids) = project();
+        // Room for one lane: the top track (the overlay) is in it until scrolled past.
+        let height = RULER_HEIGHT + LANE_GAP + LANE_STEP;
+        assert_eq!((lanes_shown(height), most_scrolled(2, height)), (1, 1));
+        let top_lane = RULER_HEIGHT + LANE_GAP + LANE_HEIGHT / 2.0;
+        let unscrolled = panel(&timeline, 0).height(height);
+        assert_eq!(unscrolled.track_at(top_lane), Some(1));
+        let scrolled = panel(&timeline, 0).height(height).scrolled(1);
+        assert_eq!(scrolled.track_at(top_lane), Some(MAIN_TRACK));
+        assert!(scrolled.hit(PLAIN, Point::new(50.0, top_lane)) == Hit::Body { id: ids[0], start: 0 });
+        // Scrolled further than there is to scroll counts as all the way.
+        let too_far = panel(&timeline, 0).height(height).scrolled(9);
+        assert_eq!(too_far.track_at(top_lane), Some(MAIN_TRACK));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_a_lane_a_notch_and_a_touchpad_by_how_far_it_went() {
+        let mut rest = 0.0;
+        // Turned towards the user, the wheel goes down the tracks.
+        assert_eq!(wheel_lanes(mouse::ScrollDelta::Lines { x: 0.0, y: -1.0 }, &mut rest), 1);
+        assert_eq!(wheel_lanes(mouse::ScrollDelta::Lines { x: 0.0, y: 3.0 }, &mut rest), -3);
+        // Shift may turn it into scrolling across.
+        assert_eq!(wheel_lanes(mouse::ScrollDelta::Lines { x: -1.0, y: 0.0 }, &mut rest), 1);
+        let half = mouse::ScrollDelta::Pixels { x: 0.0, y: -LANE_STEP / 2.0 - 1.0 };
+        assert_eq!(wheel_lanes(half, &mut rest), 0);
+        assert_eq!(wheel_lanes(half, &mut rest), 1);
+        assert_eq!(scrolled_by(0, -1, 4), 0);
+        assert_eq!(scrolled_by(3, 5, 4), 4);
     }
 
     #[test]
