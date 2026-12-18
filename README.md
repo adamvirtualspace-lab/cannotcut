@@ -71,6 +71,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 | <kbd>←</kbd> <kbd>→</kbd> | Step one frame |
 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Split the clip at the playhead |
 | <kbd>Delete</kbd> | Delete selected clips |
+| <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> | Copy / cut selected clips, paste them at the playhead |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Undo / redo |
 | <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save |
 | <kbd>Ctrl</kbd>+<kbd>[</kbd> / <kbd>]</kbd> | Hide or show the left / right panel |

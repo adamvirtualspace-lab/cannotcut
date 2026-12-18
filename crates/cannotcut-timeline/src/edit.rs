@@ -40,6 +40,14 @@ pub enum Edit {
         clip: NewClip,
         mode: Placement,
     },
+    /// Puts a copy of a clip on a track, starting at frame `at`, as [`Edit::Place`] does: with
+    /// all it has (its words, look, speed, keyframes), under an id of its own.
+    PlaceCopy {
+        track: usize,
+        at: i64,
+        clip: Box<Clip>,
+        mode: Placement,
+    },
     /// Cuts the clip playing at frame `at` in two.
     Split {
         track: usize,
@@ -167,6 +175,7 @@ impl Edit {
             Self::AddTrack { .. } => "Add track",
             Self::RemoveTrack { .. } => "Remove track",
             Self::Place { .. } => "Add clip",
+            Self::PlaceCopy { .. } => "Paste",
             Self::Split { .. } => "Split",
             Self::Trim { .. } => "Trim",
             Self::Remove { .. } => "Delete",
@@ -338,6 +347,19 @@ impl Timeline {
                     transparency: true,
                     extras: Extras::default(),
                 };
+                let id = clip.id;
+                self.place(*track, *at, clip, *mode)?;
+                Ok(Some(id))
+            }
+            Edit::PlaceCopy {
+                track,
+                at,
+                clip,
+                mode,
+            } => {
+                check_span(*at, clip.duration)?;
+                let mut clip = Clip::clone(clip);
+                clip.id = new_id(&mut self.next_id);
                 let id = clip.id;
                 self.place(*track, *at, clip, *mode)?;
                 Ok(Some(id))
@@ -976,6 +998,31 @@ mod tests {
         assert_eq!(layout(&timeline, 0), "c0+30 c700+100 g30 c0+50");
         assert_eq!(timeline.duration(), 210);
         assert_tidy(&timeline);
+    }
+
+    #[test]
+    fn a_pasted_copy_keeps_all_the_clip_has_under_an_id_of_its_own() {
+        let mut timeline = Timeline::new("test", RATE);
+        let first = place(&mut timeline, 0, clip(200, 100), Placement::Overwrite);
+        timeline.apply(&Edit::SetVolume { clip: first, volume: 0.5 }).unwrap();
+        timeline.apply(&Edit::SetSpeed { clip: first, speed: 2.0 }).unwrap();
+        let (_, original, _) = timeline.clip(first).unwrap();
+        let original = original.clone();
+        let paste = Edit::PlaceCopy {
+            track: 0,
+            at: 120,
+            clip: Box::new(original.clone()),
+            mode: Placement::Overwrite,
+        };
+        let copy = timeline.apply(&paste).unwrap().unwrap();
+        assert_ne!(copy, first);
+        let (_, pasted, start) = timeline.clip(copy).unwrap();
+        assert_eq!(start, 120);
+        assert_eq!(Clip { id: first, ..pasted.clone() }, original);
+        assert_tidy(&timeline);
+        // Changing the copy leaves the clip it came from as it was.
+        timeline.apply(&Edit::SetVolume { clip: copy, volume: 1.0 }).unwrap();
+        assert_eq!(timeline.clip(first).unwrap().1.volume, 0.5);
     }
 
     #[test]

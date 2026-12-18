@@ -2376,6 +2376,18 @@ impl App {
             tool(Icon::Redo, "Redo (Ctrl+Y)", self.history.redo_label().map(|_| Message::Redo), 5),
             tool(Icon::Split, "Split (Ctrl+B)", self.split_edit().map(|_| Message::Split), 7),
             tool(Icon::Delete, "Delete (Del)", self.delete_edit().map(|_| Message::Delete), 7),
+            tool(
+                Icon::Copy,
+                "Copy (Ctrl+C)",
+                (!self.selected.is_empty()).then_some(Message::Copy),
+                4,
+            ),
+            tool(
+                Icon::Paste,
+                "Paste at the playhead (Ctrl+V)",
+                (!self.copied.is_empty()).then_some(Message::Paste),
+                4,
+            ),
         ];
         controls.extend(self.select_control());
         controls.extend(self.step_inside_control());

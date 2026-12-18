@@ -7,6 +7,7 @@
 mod about;
 mod appearance;
 mod control;
+mod copies;
 mod dock;
 mod fit;
 mod frame_meter;
@@ -419,6 +420,12 @@ enum Message {
     Split,
     /// Take the selected clip off the timeline.
     Delete,
+    /// Keep copies of the selected clips, to paste.
+    Copy,
+    /// Keep copies of the selected clips and take them off the timeline.
+    Cut,
+    /// Put the copied clips in at the playhead.
+    Paste,
     AddTrack,
     /// Silence a track, or let it be heard again.
     ToggleMute(usize),
@@ -908,6 +915,8 @@ struct App {
     project_folder: Option<PathBuf>,
     /// The selected clips, in the order they were picked.
     selected: Vec<ClipId>,
+    /// Clips copied to paste, the earliest first.
+    copied: Vec<copies::Copied>,
     preview: Option<Preview>,
     /// The timeline frame the viewer shows.
     playhead: i64,
@@ -1240,6 +1249,7 @@ impl App {
             project_path: None,
             project_folder: None,
             selected: Vec::new(),
+            copied: Vec::new(),
             preview: None,
             playhead: 0,
             sources: Vec::new(),
@@ -2954,6 +2964,39 @@ impl App {
                     return self.edit(&edit);
                 }
             }
+            Message::Copy => {
+                let copied = copies::copy(self.history.timeline(), &self.selected);
+                if !copied.is_empty() {
+                    self.copied = copied;
+                }
+            }
+            Message::Cut => {
+                let copied = copies::copy(self.history.timeline(), &self.selected);
+                if let Some(edit) = self.delete_edit().filter(|_| !copied.is_empty()) {
+                    self.copied = copied;
+                    let cut = Edit::Many {
+                        label: "Cut",
+                        edits: vec![edit],
+                    };
+                    let task = self.edit(&cut);
+                    self.selected.clear();
+                    return task;
+                }
+            }
+            Message::Paste => {
+                let pasted = copies::paste(self.history.timeline(), &self.copied, self.playhead);
+                if let Some((edit, made)) = pasted {
+                    self.typing = None;
+                    match self.history.apply(&edit) {
+                        Ok(_) => {
+                            self.notice = None;
+                            self.selected = made;
+                        }
+                        Err(error) => self.notice = Some(error.to_string()),
+                    }
+                    return self.timeline_changed();
+                }
+            }
             Message::AddTrack => {
                 let tracks = self.history.timeline().tracks().len();
                 return self.edit(&Edit::AddTrack {
@@ -3573,6 +3616,9 @@ impl App {
                     _ if letter("z") && !modifiers.shift() => Some(Message::Undo),
                     _ if letter("z") || letter("y") => Some(Message::Redo),
                     _ if letter("b") => Some(Message::Split),
+                    _ if letter("c") => Some(Message::Copy),
+                    _ if letter("x") => Some(Message::Cut),
+                    _ if letter("v") => Some(Message::Paste),
                     _ if letter("s") => Some(Message::SaveRequested),
                     _ if letter("o") => Some(Message::OpenRequested),
                     _ if letter("n") => Some(Message::NewRequested),

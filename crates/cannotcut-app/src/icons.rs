@@ -47,6 +47,7 @@ macro_rules! icons {
 icons! {
     AddTrack = "row-insert-bottom",
     Compound = "stack-2",
+    Copy = "copy",
     Delete = "trash",
     Details = "layout-sidebar-right",
     Down = "chevron-down",
@@ -66,6 +67,7 @@ icons! {
     Mute = "volume",
     Muted = "volume-off",
     Next = "chevron-right",
+    Paste = "clipboard",
     Pause = "player-pause-filled",
     Play = "player-play-filled",
     Previous = "chevron-left",
