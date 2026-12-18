@@ -31,10 +31,13 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 **Edit**
 - Put clips on a timeline with as many tracks as you like
 - Move, trim, split and delete clips
+- Click a picture in the viewer to select its clip
+- Type exact values into any number in *Details*, sums too: `120*2` gives 240
 - Undo and redo (up to 500 steps)
 
 **Make it look good**
 - Layer videos and move, resize, stretch, rotate, slant or fade each one, by dragging handles on the picture or in *Details*
+- Use videos with transparency (such as ProRes 4444 MOVs with alpha); switch it off per clip
 - Animate any of those with keyframes, each on its own
 - Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
@@ -48,7 +51,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Save projects as `.otio` files, which other editors can open too
 
 **Let an AI agent edit**
-- Claude Code, opencode or any MCP client can add clips and text, trim, grade, animate, add transitions and keyframes, look at frames, and export (see [below](#let-an-ai-agent-edit))
+- Claude Code, opencode or any MCP client can add clips, sound files and text, trim, grade, animate, add transitions and keyframes, look at frames, and export (see [below](#let-an-ai-agent-edit))
 
 **Make it yours**
 - Move panels around, hide them, or drag them into their own windows

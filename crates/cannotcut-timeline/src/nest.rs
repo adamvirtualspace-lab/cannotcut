@@ -403,6 +403,8 @@ impl Timeline {
     /// one a film takes its shape from.
     pub fn first_shot(&self) -> Option<Shot<'_>> {
         self.tracks()
+            // A clip on an audio track is heard, not seen.
+            .filter(|track| track.kind == TrackKind::Video)
             .flat_map(|track| track.clips())
             .find_map(|(_, clip)| match &clip.media.project {
                 // Words take the shape of the frame; they do not give it one.
@@ -572,6 +574,7 @@ fn drawn(clip: &Clip, offset: i64, timeline: &Timeline, at: i64) -> Drawn {
         style,
         shadow_angle: angle_of(&style.shadow, timeline, at, 0),
         inner_shadow_angle: angle_of(&style.inner_shadow, timeline, at, 0),
+        see_through: clip.transparency,
     }
 }
 

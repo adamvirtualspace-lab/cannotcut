@@ -295,6 +295,10 @@ pub struct Clip {
     /// number that has keyframes goes by those.
     pub animation: TextAnimation,
     pub animation_keys: Keyframes<TextProperty>,
+    /// Whether what its media leaves see-through (a MOV with alpha, say) is seen through to
+    /// what is under it; off, its pictures cover whole. Media without alpha covers whole
+    /// either way.
+    pub transparency: bool,
     pub extras: Extras,
 }
 

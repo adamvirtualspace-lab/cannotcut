@@ -198,6 +198,7 @@ impl Session {
 
         let (width, height) = (decoder.width(), decoder.height());
         let info = ClipInfo {
+            has_alpha: has_alpha(parameters_format(&source.parameters)),
             path: path.to_path_buf(),
             codec: codec.name().to_string(),
             width,
@@ -537,9 +538,12 @@ impl Session {
 
         let (format, width, height) = (source.format(), source.width(), source.height());
         let (preview_width, preview_height) = self.preview_size;
+        // Pictures with see-through parts keep them, in a plane of their own.
+        let preview_format = if has_alpha(format.into()) { Pixel::YUVA420P } else { PREVIEW_FORMAT };
         let stale = self.preview_scaler.as_ref().is_none_or(|scaler| {
             let (input, output) = (scaler.input(), scaler.output());
             input.format != format
+                || output.format != preview_format
                 || input.width != width
                 || input.height != height
                 || output.width != preview_width
@@ -550,7 +554,7 @@ impl Session {
                 format,
                 width,
                 height,
-                PREVIEW_FORMAT,
+                preview_format,
                 preview_width,
                 preview_height,
                 scaling::Flags::BILINEAR,
@@ -624,11 +628,23 @@ fn to_pixels(
             let colors =
                 colors.ok_or_else(|| Error("picture has no colour information".to_string()))?;
             let (width, height) = (picture.width() as usize, picture.height() as usize);
+            if picture.format() == Pixel::YUVA420P {
+                // Cb and Cr in planes of their own, put side by side as NV12 has them.
+                let (blue, red) = (packed_rows(picture, 1, width / 2, height / 2), packed_rows(picture, 2, width / 2, height / 2));
+                let chroma = blue.iter().zip(&red).flat_map(|(blue, red)| [*blue, *red]).collect();
+                return Ok(Pixels::Nv12 {
+                    luma: packed_rows(picture, 0, width, height),
+                    chroma,
+                    colors,
+                    alpha: Some(packed_rows(picture, 3, width, height)),
+                });
+            }
             Ok(Pixels::Nv12 {
                 luma: packed_rows(picture, 0, width, height),
                 // Half as many samples per row, two bytes each.
                 chroma: packed_rows(picture, 1, width, height / 2),
                 colors,
+                alpha: None,
             })
         }
     }
@@ -768,6 +784,19 @@ fn picture_bytes(picture: &frame::Video) -> usize {
     (0..picture.planes())
         .map(|plane| picture.data(plane).len())
         .sum()
+}
+
+/// Whether pictures in `format` have see-through parts.
+pub(crate) fn has_alpha(format: ffi::AVPixelFormat) -> bool {
+    // SAFETY: FFmpeg's descriptors are static; an unknown format has none.
+    let descriptor = unsafe { ffi::av_pix_fmt_desc_get(format) };
+    !descriptor.is_null() && unsafe { (*descriptor).flags } & ffi::AV_PIX_FMT_FLAG_ALPHA as u64 != 0
+}
+
+/// The picture format a stream's parameters say its pictures come in.
+pub(crate) fn parameters_format(parameters: &codec::Parameters) -> ffi::AVPixelFormat {
+    // SAFETY: the parameters are a video stream's, whose `format` is a pixel format.
+    unsafe { std::mem::transmute::<i32, ffi::AVPixelFormat>((*parameters.as_ptr()).format) }
 }
 
 /// A video stream's frame rate, and how many frames it holds, as far as the file says.

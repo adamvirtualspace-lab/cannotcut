@@ -382,8 +382,12 @@ impl<'a> Composer<'a> {
             let drawn_into = if plain { &mut *picture } else { &mut *spare };
             // Past the end of its media a clip shows its last picture, which stays drawn.
             reader
-                .draw(frame, drawn_into)
+                .draw_with(frame, drawn_into, shot.framing.2.see_through)
                 .map_err(|error| format!("{}: {error}", clip.name))?;
+            if plain {
+                // Nothing under it but black: what it leaves see-through shows that.
+                drawn_into.flatten();
+            }
             if !plain && let Some(area) = reader.drawn_area() {
                 // Its colour and filters, worked out here as the viewer works them on the GPU.
                 let grade = shot.framing.1;

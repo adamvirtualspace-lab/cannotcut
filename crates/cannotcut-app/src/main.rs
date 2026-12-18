@@ -13,6 +13,7 @@ mod frame_meter;
 mod gizmo;
 mod grade_widgets;
 mod motion;
+mod number_box;
 mod icons;
 mod panels;
 mod placement;
@@ -34,7 +35,7 @@ use cannotcut_media::{
     ClipInfo, Colors, Event, Matrix, Options, Output, Pixels, Scrubber, Waveform, picture_size,
 };
 use cannotcut_timeline::{
-    ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
+    Affine, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
     Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
     Transition,
@@ -310,6 +311,17 @@ struct Away {
 enum Message {
     /// A request from another program, such as an AI agent (see `control`).
     Control(control::Request),
+    /// The selected clip's media's see-through parts seen through, or not.
+    TransparencyToggled(bool),
+    /// What is typed in one of the number boxes in Details, as it is typed.
+    NumberTyped(number_box::NumberKey, String),
+    /// The number box typed in is done with (Enter, or a click elsewhere): its sum is put in.
+    NumberCommitted,
+    /// The number box typed in is given up (Esc).
+    NumberCancelled,
+    /// The viewer pressed away from the selected clip's handles, at this point of the frame
+    /// (-1 to 1 across, y up): the picture on top there is selected.
+    ViewerPressed([f32; 2]),
     AddRequested,
     FilesChosen(Vec<PathBuf>),
     /// Start an empty project in place of this one.
@@ -737,11 +749,14 @@ impl From<Event> for Media {
                         luma,
                         chroma,
                         colors,
-                    } => Surface::Yuv(YuvPicture::new(
+                        alpha,
+                    } => Surface::Yuv(YuvPicture::with_alpha(
                         picture.width,
                         picture.height,
                         luma,
                         chroma,
+                        alpha,
+                        None,
                         colors,
                     )),
                 },
@@ -1005,6 +1020,8 @@ struct App {
     /// The selected text clip's animators being dragged, and the edit they make.
     animation_drag: Option<(TextAnimation, Edit)>,
     exporting: Option<Exporting>,
+    /// What is being typed in a number box in Details, and which.
+    number_draft: Option<(number_box::NumberKey, String)>,
     /// What an AI agent (see `control`) did last, shown in the status line.
     agent_note: Option<String>,
     /// How the last export ended, for a program asking.
@@ -1083,6 +1100,8 @@ struct App {
     divider_hover: Option<Divider>,
     /// The picture sizes of media files, by their names in the project, as far as known.
     picture_sizes: HashMap<String, (u32, u32)>,
+    /// The media files known to have see-through parts (an alpha channel), by the same names.
+    see_through_files: HashSet<String>,
     /// Files whose picture size is being read.
     sizing: HashSet<String>,
 }
@@ -1276,6 +1295,7 @@ impl App {
             exporting: None,
             export_outcome: None,
             agent_note: None,
+            number_draft: None,
             export_dialog: false,
             about: None,
             compound_dialog: false,
@@ -1316,6 +1336,7 @@ impl App {
             dividing_window: None,
             divider_hover: None,
             picture_sizes: HashMap::new(),
+            see_through_files: HashSet::new(),
             sizing: HashSet::new(),
         };
         let mut playhead = 0;
@@ -2786,6 +2807,28 @@ impl App {
             }
             Message::Exported(event) => self.export_event(event),
             Message::Control(request) => return self.control(request),
+            Message::TransparencyToggled(on) => {
+                if let Some(clip) = self.selected_clip() {
+                    let task = self.edit(&Edit::SetTransparency { clip, on });
+                    self.place_again();
+                    return task;
+                }
+            }
+            Message::NumberTyped(key, words) => self.number_draft = Some((key, words)),
+            Message::NumberCancelled => self.number_draft = None,
+            Message::NumberCommitted => {
+                let Some((key, words)) = self.number_draft.take() else {
+                    return Task::none();
+                };
+                let Some(number) = number_box::evaluate(&words) else {
+                    return Task::none();
+                };
+                return self.number_set(key, (number / f64::from(key.factor())) as f32);
+            }
+            Message::ViewerPressed(at) => {
+                self.typing = None;
+                self.selected = self.picture_at(at).into_iter().collect();
+            }
             Message::ExportCancelled => {
                 if let Some(exporting) = &self.exporting {
                     exporting.export.cancel();
@@ -3601,6 +3644,9 @@ impl App {
             Media::Opened(info) => {
                 source.info = Some(info.clone());
                 let target = source.target.clone();
+                if info.has_alpha {
+                    self.see_through_files.insert(target.clone());
+                }
                 self.picture_sizes.insert(target, (info.width, info.height));
                 if self.opening == Some(generation) {
                     self.opening = None;
@@ -4071,14 +4117,146 @@ impl App {
         })
     }
 
-    /// The handles over the selected clip's picture, while it is on screen and not playing.
-    fn gizmo(&self) -> Option<gizmo::Gizmo> {
+    /// What is over the viewer: the handles over the selected clip's picture while it is on
+    /// screen and not playing, and a way to pick a picture by pressing on it.
+    fn gizmo(&self) -> gizmo::Gizmo {
+        let picker = gizmo::Gizmo {
+            frame: self.frame_shape(),
+            picture: self.frame_shape(),
+            transform: Transform::IDENTITY,
+            handles: false,
+            above: Vec::new(),
+        };
+        self.handles().unwrap_or(picker)
+    }
+
+    /// Where `layer`'s picture is in the frame, if it is seen at all.
+    fn layer_placement(&self, layer: &Layer) -> Option<Affine> {
+        let picture = layer.shown.as_ref()?.size;
+        if layer.framing.opacity() * layer.reveal.fade <= 0.0 {
+            return None;
+        }
+        Some(layer.framing.corners(self.frame_shape(), picture))
+    }
+
+    /// Gives the value of a number box in Details `value` (in its own units, not as shown),
+    /// as its slider would, kept within what it can be: one step to undo.
+    fn number_set(&mut self, key: number_box::NumberKey, value: f32) -> Task<Message> {
+        use number_box::NumberKey;
+        if !value.is_finite() {
+            return Task::none();
+        }
+        let then = |app: &mut Self, first: Message, second: Message| {
+            let one = app.update(first);
+            let two = app.update(second);
+            Task::batch([one, two])
+        };
+        let Some((clip, _, offset)) = self.clip_at_playhead() else {
+            return match key {
+                NumberKey::Light => then(self, Message::LightChanged(wrap_degrees(value)), Message::LightReleased),
+                _ => Task::none(),
+            };
+        };
+        let clip = clip.clone();
+        match key {
+            NumberKey::Transform(property) => {
+                let now = clip.transform_at(offset);
+                let mut made = now;
+                let value = match property {
+                    Property::ScaleX | Property::ScaleY => value.clamp(Transform::LEAST_SCALE, gizmo::MOST_SCALE),
+                    Property::SkewX | Property::SkewY => value.clamp(-Transform::MOST_SKEW, Transform::MOST_SKEW),
+                    Property::Opacity => value.clamp(0.0, 1.0),
+                    Property::Rotation => value,
+                    Property::X | Property::Y => value.clamp(-10.0, 10.0),
+                };
+                property.set(&mut made, value);
+                let other = match property {
+                    Property::ScaleX => Some(Property::ScaleY),
+                    Property::ScaleY => Some(Property::ScaleX),
+                    _ => None,
+                };
+                if let Some(other) = other.filter(|_| self.scale_linked) {
+                    let ratio = value / property.of(&now).max(Transform::LEAST_SCALE);
+                    let kept = (other.of(&now) * ratio).clamp(Transform::LEAST_SCALE, gizmo::MOST_SCALE);
+                    other.set(&mut made, kept);
+                }
+                if !made.is_valid() {
+                    return Task::none();
+                }
+                then(self, Message::TransformChanged(made), Message::TransformReleased)
+            }
+            NumberKey::Grade(property) => {
+                let setting = property.setting();
+                let grade = setting.set(&clip.grade_at(offset), value.clamp(setting.min, setting.max));
+                self.update(Message::GradeSet(grade))
+            }
+            NumberKey::Style(property) => {
+                let (low, high) = property.range();
+                let mut style = clip.style_at(offset);
+                property.set(&mut style, value.clamp(low, high));
+                self.update(Message::StyleSet(style))
+            }
+            NumberKey::Text(property) => {
+                let mut animation = clip.animation_at(offset);
+                let Some(mut animator) = animation.get(property.slot) else {
+                    return Task::none();
+                };
+                let (low, high) = property.field.range();
+                property.field.set(&mut animator, value.clamp(low, high));
+                animation.set(property.slot, Some(animator));
+                self.update(Message::AnimationSet(animation))
+            }
+            NumberKey::TitleSize => then(
+                self,
+                Message::TitleSizeChanged(value.clamp(*Title::SIZES.start(), *Title::SIZES.end())),
+                Message::TitleSizeReleased,
+            ),
+            NumberKey::Speed => {
+                let speed = f64::from(value).clamp(*cannotcut_timeline::SPEEDS.start(), *cannotcut_timeline::SPEEDS.end());
+                self.update(Message::SpeedChosen(speed))
+            }
+            NumberKey::TransitionLength => {
+                then(self, Message::TransitionLengthChanged(value.max(0.0)), Message::TransitionLengthReleased)
+            }
+            NumberKey::Softness | NumberKey::Flash | NumberKey::TransitionBlur => {
+                let Some(way) = clip.transition_in else {
+                    return Task::none();
+                };
+                let recipe = match key {
+                    NumberKey::Softness => Recipe { softness: value.clamp(0.0, 1.0), ..way.recipe },
+                    NumberKey::Flash => Recipe { flash: value.clamp(0.0, 1.0), ..way.recipe },
+                    _ => Recipe { blur: value.clamp(0.0, cannotcut_timeline::MOST_BLUR), ..way.recipe },
+                };
+                self.update(Message::TransitionRecipeSet(recipe))
+            }
+            NumberKey::Light => then(self, Message::LightChanged(wrap_degrees(value)), Message::LightReleased),
+        }
+    }
+
+    /// The clip on top at `at`, a point of the frame (-1 to 1 across, y up), as the viewer shows
+    /// it at the playhead: a layer inside a nested project is its clip on this timeline.
+    fn picture_at(&self, at: [f32; 2]) -> Option<ClipId> {
+        self.layers.iter().rev().find_map(|layer| {
+            let clip = *layer.key.first()?;
+            let placement = self.layer_placement(layer)?;
+            let [x, y] = gizmo::on_picture(&placement, at)?;
+            (x.abs() <= 1.0 && y.abs() <= 1.0).then_some(clip)
+        })
+    }
+
+    fn handles(&self) -> Option<gizmo::Gizmo> {
         if self.playback.is_some() {
             return None;
         }
         let (clip, _, offset) = self.clip_at_playhead()?;
         // Its picture, or that of a clip in the project it plays: on screen at the playhead.
-        let layer = self.layers.iter().find(|layer| layer.key.first() == Some(&clip.id))?;
+        let place = self.layers.iter().position(|layer| layer.key.first() == Some(&clip.id))?;
+        let layer = &self.layers[place];
+        let above = self.layers[place + 1..]
+            .iter()
+            .filter(|over| over.key.first() != Some(&clip.id))
+            .filter_map(|over| self.layer_placement(over))
+            .collect();
         let frame = self.frame_shape();
         let picture = if layer.key.len() == 1 {
             layer.shown.as_ref()?.size
@@ -4094,6 +4272,8 @@ impl App {
             frame,
             picture,
             transform,
+            handles: true,
+            above,
         })
     }
 
@@ -6035,4 +6215,9 @@ mod tests {
         }
         assert_eq!(seen, [1..2, 1..3, 1..4, 1..5, 0..4, 0..5]);
     }
+}
+
+/// An angle in degrees as -180 to 180.
+fn wrap_degrees(angle: f32) -> f32 {
+    (angle + 180.0).rem_euclid(360.0) - 180.0
 }

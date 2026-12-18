@@ -41,10 +41,6 @@ struct Planes {
 }
 
 impl YuvPicture {
-    pub fn new(width: u32, height: u32, luma: Vec<u8>, chroma: Vec<u8>, colors: Colors) -> Self {
-        Self::with_alpha(width, height, luma, chroma, None, None, colors)
-    }
-
     /// A picture parts of which are see-through, by how much in `alpha`: a byte per pixel.
     pub fn with_alpha(
         width: u32,
@@ -125,6 +121,7 @@ impl shader::Primitive for Composite {
                 frame_share,
                 corners,
                 opacity: framing.opacity() * reveal.fade,
+                see_through: framing.2.see_through,
                 // Without a shape, every point of the frame shows it.
                 mask: reveal.mask.map_or([0.0; 4], |mask| {
                     let aspect = self.frame.0 as f32 / self.frame.1.max(1) as f32;
@@ -180,6 +177,8 @@ struct Placed {
     /// corner from -1 to 1 across the picture to -1 to 1 across the frame (y up).
     corners: [f32; 6],
     opacity: f32,
+    /// What the picture leaves see-through is seen through; else all of it is seen.
+    see_through: bool,
     /// The shape it shows in during a way in: its number, how far grown, its softness, and
     /// the frame's width over its height; then the way it travels (see `Mask`).
     mask: [f32; 4],
@@ -412,6 +411,7 @@ impl Pipeline {
         uniforms[22..24].copy_from_slice(&placed.frame_share);
         uniforms[24] = placed.opacity;
         uniforms[25] = f32::from(u8::from(self.linear_target));
+        uniforms[26] = f32::from(u8::from(!placed.see_through));
         uniforms[28..32].copy_from_slice(&placed.mask);
         uniforms[32..40].copy_from_slice(&placed.grade);
         // For blurring and sharpening: the picture's height over its width, and a pixel's size.

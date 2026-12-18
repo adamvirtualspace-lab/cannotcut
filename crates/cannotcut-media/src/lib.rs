@@ -96,6 +96,9 @@ pub enum Pixels {
         luma: Vec<u8>,
         chroma: Vec<u8>,
         colors: Colors,
+        /// How much of each pixel is seen, as big as `luma`, for a clip whose pictures have
+        /// see-through parts (a MOV with alpha, say); None when all of every pixel is.
+        alpha: Option<Vec<u8>>,
     },
 }
 
@@ -129,6 +132,8 @@ impl Default for Options {
 
 #[derive(Clone, Debug)]
 pub struct ClipInfo {
+    /// Its pictures have see-through parts: an alpha channel.
+    pub has_alpha: bool,
     pub path: PathBuf,
     pub codec: String,
     pub width: u32,

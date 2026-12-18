@@ -232,6 +232,9 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if clip.volume != 1.0 {
         own.insert("volume".to_string(), json!(clip.volume));
     }
+    if !clip.transparency {
+        own.insert("transparency".to_string(), json!(false));
+    }
     if !clip.transform.is_identity() {
         own.insert("transform".to_string(), clip.transform.value());
     }
@@ -504,6 +507,10 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
     let (style, style_keys) = own.as_ref().map_or_else(|| (Style::NONE, Keyframes::default()), styling);
     let (animation, animation_keys) =
         own.as_ref().map_or_else(|| (TextAnimation::NONE, Keyframes::default()), animating);
+    let transparency = own
+        .as_ref()
+        .and_then(|own| own.get("transparency")?.as_bool())
+        .unwrap_or(true);
     Ok(Clip {
         id: new_id(next_id),
         name,
@@ -522,6 +529,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         style_keys,
         animation,
         animation_keys,
+        transparency,
         extras,
     })
 }
@@ -660,6 +668,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         style_keys,
         animation,
         animation_keys,
+        transparency: true,
         extras,
     })
 }

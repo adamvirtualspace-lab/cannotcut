@@ -69,6 +69,12 @@ pub enum Edit {
         mode: Placement,
         ripple: bool,
     },
+    /// Lets what a clip's media leaves see-through be seen through, or makes its pictures
+    /// cover whole (see [`Clip::transparency`]).
+    SetTransparency {
+        clip: ClipId,
+        on: bool,
+    },
     /// Sets how loud a clip's sound plays: 1 as recorded, 0 silent.
     SetVolume {
         clip: ClipId,
@@ -166,6 +172,8 @@ impl Edit {
             Self::Remove { .. } => "Delete",
             Self::Move { .. } => "Move",
             Self::SetVolume { .. } => "Volume",
+            Self::SetTransparency { on: true, .. } => "Use transparency",
+            Self::SetTransparency { on: false, .. } => "Ignore transparency",
             Self::SetMuted { muted: true, .. } => "Mute",
             Self::SetMuted { muted: false, .. } => "Unmute",
             Self::SetTransform { .. } => "Transform",
@@ -327,6 +335,7 @@ impl Timeline {
                     style_keys: Keyframes::default(),
                     animation: TextAnimation::NONE,
                     animation_keys: Keyframes::default(),
+                    transparency: true,
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -399,6 +408,13 @@ impl Timeline {
                 let (track, index) = self.locate(*clip)?;
                 if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
                     clip.volume = *volume;
+                }
+                Ok(None)
+            }
+            Edit::SetTransparency { clip, on } => {
+                let (track, index) = self.locate(*clip)?;
+                if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                    clip.transparency = *on;
                 }
                 Ok(None)
             }
@@ -576,6 +592,7 @@ impl Timeline {
                     style_keys: Keyframes::default(),
                     animation: TextAnimation::NONE,
                     animation_keys: Keyframes::default(),
+                    transparency: true,
                     extras: Extras::default(),
                 };
                 let id = clip.id;

@@ -11,6 +11,7 @@ use std::cell::Cell;
 
 use super::*;
 use crate::dock::Part;
+use crate::number_box::{NumberKey, number_box};
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
 use cannotcut_timeline::{
@@ -67,7 +68,7 @@ const ICON_TAB_SPACING: f32 = 2.0;
 const ENTRY_ICON_SIZE: f32 = 20.0;
 const PANEL_PADDING: f32 = 12.0;
 const BAR_PADDING: f32 = 8.0;
-const DETAIL_TEXT_SIZE: f32 = 13.0;
+pub(crate) const DETAIL_TEXT_SIZE: f32 = 13.0;
 const DETAIL_LABEL_WIDTH: f32 = 84.0;
 const SECTION_TEXT_SIZE: f32 = 15.0;
 /// Room left beside a slid-out panel, to tap away from it.
@@ -750,10 +751,12 @@ impl App {
             .width(Fill)
             .height(Fill)
             .style(|_| container::background(Color::BLACK));
-        // The selected clip's handles, over its picture where the GPU viewer places it.
-        let picture: Element<'_, Message> = match self.gizmo().filter(|_| on_gpu) {
-            Some(gizmo) => stack![picture, canvas(gizmo).width(Fill).height(Fill)].into(),
-            None => picture.into(),
+        // The selected clip's handles, over its picture where the GPU viewer places it; and a
+        // press on another picture selects it.
+        let picture: Element<'_, Message> = if on_gpu {
+            stack![picture, canvas(self.gizmo()).width(Fill).height(Fill)].into()
+        } else {
+            picture.into()
         };
         let mut picture: Element<'_, Message> =
             sensor(picture).on_resize(Message::ViewerResized).into();
@@ -1157,6 +1160,39 @@ impl App {
         if let Some(size) = size {
             rows = rows.push(detail("Picture", size));
         }
+        let see_through = clip
+            .media
+            .file(self.project_folder.as_deref())
+            .is_some_and(|path| self.see_through_files.contains(&file_key(&path)));
+        if see_through {
+            let on = clip.transparency;
+            let switch = button(
+                ui_text(if on { "Transparent" } else { "Solid" }).size(theme::text_size(DETAIL_TEXT_SIZE)),
+            )
+            .padding([4, 8])
+            .style(if on { theme::on } else { theme::normal })
+            .on_press(Message::TransparencyToggled(!on));
+            let about = if on {
+                "The file has an alpha channel: what it leaves see-through shows what is under it."
+            } else {
+                "The file's alpha channel is not used: all of its picture is seen."
+            };
+            rows = rows.push(
+                row![
+                    ui_text("Alpha")
+                        .size(theme::text_size(DETAIL_TEXT_SIZE))
+                        .font(theme::small_font())
+                        .color(theme::TEXT_DIM)
+                        .width(DETAIL_LABEL_WIDTH),
+                    hint(switch, "Use the file's alpha channel as transparency, or not"),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
+            rows = rows.push(
+                ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
+            );
+        }
         if clip.media.project.is_some() {
             let inside = Message::StepInside(clip.id);
             rows = rows.push(button(theme::display("Step inside")).on_press(inside));
@@ -1207,9 +1243,7 @@ impl App {
                     .color(theme::TEXT_DIM)
                     .width(DETAIL_LABEL_WIDTH),
                 slider,
-                ui_text(format!("{speed:.2}x"))
-                    .size(theme::text_size(DETAIL_TEXT_SIZE))
-                    .width(TRANSFORM_VALUE_WIDTH),
+                number_box(NumberKey::Speed, format!("{speed:.2}x"), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH),
             ]
             .spacing(8)
             .align_y(Center),
@@ -1253,7 +1287,7 @@ impl App {
                 before: self.next_grade_key(property, false).is_some(),
                 after: self.next_grade_key(property, true).is_some(),
             };
-            grade_row(property, grade, keying)
+            grade_row(property, grade, keying, self.number_draft.as_ref())
         };
         let rows_of = |wanted: Section| -> Element<'_, Message> {
             Column::with_children(
@@ -1551,9 +1585,7 @@ impl App {
             row![
                 label("Size"),
                 slider,
-                ui_text(format!("{:.0}%", size * 100.0))
-                    .size(theme::text_size(DETAIL_TEXT_SIZE))
-                    .width(TRANSFORM_VALUE_WIDTH),
+                number_box(NumberKey::TitleSize, format!("{:.0}%", size * 100.0), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH),
             ]
             .spacing(8)
             .align_y(Center),
@@ -1663,15 +1695,13 @@ impl App {
                 .color(theme::TEXT_DIM)
                 .width(DETAIL_LABEL_WIDTH)
         };
-        let value = |words: String| {
-            ui_text(words)
-                .size(theme::text_size(DETAIL_TEXT_SIZE))
-                .width(TRANSFORM_VALUE_WIDTH)
-        };
+        let draft = self.number_draft.clone();
+        let value = move |key: NumberKey, words: String| number_box(key, words, draft.as_ref(), TRANSFORM_VALUE_WIDTH);
         let line = |words: &'static str, control: Element<'static, Message>| -> Element<'static, Message> {
             row![label(words), control].spacing(8).align_y(Center).into()
         };
         let dragged = |words: &'static str,
+                       key: NumberKey,
                        range: std::ops::RangeInclusive<f32>,
                        now: f32,
                        shown: String,
@@ -1684,14 +1714,14 @@ impl App {
                 })
                 .step(0.01f32)
                 .on_release(Message::TransitionRecipeReleased),
-                value(shown),
+                value(key, shown),
             ]
             .spacing(8)
             .align_y(Center)
             .into()
         };
         rows = rows.push(
-            row![label("Length"), slider, value(format!("{seconds:.2} s"))]
+            row![label("Length"), slider, value(NumberKey::TransitionLength, format!("{seconds:.2} s"))]
                 .spacing(8)
                 .align_y(Center),
         );
@@ -1712,6 +1742,7 @@ impl App {
         if recipe.shape != Shape::None {
             rows = rows.push(dragged(
                 "Edge",
+                NumberKey::Softness,
                 0.0..=1.0,
                 recipe.softness,
                 format!("{:.0}%", recipe.softness * 100.0),
@@ -1734,6 +1765,7 @@ impl App {
         ));
         rows = rows.push(dragged(
             "Flash",
+            NumberKey::Flash,
             0.0..=1.0,
             recipe.flash,
             format!("{:.0}%", recipe.flash * 100.0),
@@ -1741,6 +1773,7 @@ impl App {
         ));
         rows = rows.push(dragged(
             "Blur",
+            NumberKey::TransitionBlur,
             0.0..=MOST_BLUR,
             recipe.blur,
             format!("{:.0}%", recipe.blur / MOST_BLUR * 100.0),
@@ -1791,7 +1824,7 @@ impl App {
                 before: self.next_key(Some(property), false).is_some(),
                 after: self.next_key(Some(property), true).is_some(),
             };
-            transform_row(property, label, range, step, now, shown, keying, linked)
+            transform_row(property, label, range, step, now, shown, keying, linked, self.number_draft.as_ref())
         };
         let skew = -Transform::MOST_SKEW..=Transform::MOST_SKEW;
         let scale = Transform::LEAST_SCALE..=gizmo::MOST_SCALE;
@@ -1895,7 +1928,7 @@ impl App {
         let size = |share: f32| format!("{:.1}%", share * 100.0);
         let degrees = |angle: f32| format!("{angle:.0}°");
         let line = |property: StyleProperty, label: &'static str, shown: String| {
-            style_row(property, label, now, shown, keying(property))
+            style_row(property, label, now, shown, keying(property), self.number_draft.as_ref())
         };
         let switch = |on: bool, make: fn(Style, bool) -> Style| -> Element<'_, Message> {
             button(ui_text(if on { "On" } else { "Off" }).size(theme::text_size(DETAIL_TEXT_SIZE)))
@@ -2205,7 +2238,7 @@ impl App {
                 Field::Opacity => ("Opacity", percent(value)),
                 Field::Blur => ("Blur", format!("{:.1}%", value * 100.0)),
             };
-            rows = rows.push(animation_row(property, words, now, animator, shown_value, keying));
+            rows = rows.push(animation_row(property, words, now, animator, shown_value, keying, self.number_draft.as_ref()));
         }
         rows.into()
     }
@@ -2279,9 +2312,7 @@ impl App {
                     .on_release(Message::LightReleased),
                 "The way shadows that follow the project's light fall",
             ),
-            ui_text(format!("{angle:.0}°"))
-                .size(theme::text_size(DETAIL_TEXT_SIZE))
-                .width(TRANSFORM_VALUE_WIDTH),
+            number_box(NumberKey::Light, format!("{angle:.0}°"), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH),
         ]
         .spacing(8)
         .align_y(Center)
@@ -2491,7 +2522,7 @@ const SWATCH: f32 = 22.0;
 /// The longest a transition's slider goes, in seconds.
 const MOST_TRANSITION_SECONDS: f32 = 5.0;
 /// Wide enough for "-100%" and "-180°", so the slider beside it stays put.
-const TRANSFORM_VALUE_WIDTH: f32 = 44.0;
+const TRANSFORM_VALUE_WIDTH: f32 = 52.0;
 /// The labels of a transform's numbers, after their diamonds.
 const TRANSFORM_LABEL_WIDTH: f32 = 62.0;
 /// The keyframe diamonds and arrows beside a transform's numbers.
@@ -2541,6 +2572,7 @@ fn animation_row<'a>(
     animator: Animator,
     shown: String,
     keying: Keying,
+    draft: Option<&(NumberKey, String)>,
 ) -> Element<'a, Message> {
     let (low, high) = property.field.range();
     let slider = iced::widget::slider(low..=high, property.field.of(&animator), move |value| {
@@ -2585,7 +2617,7 @@ fn animation_row<'a>(
             .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
             .width(TRANSFORM_LABEL_WIDTH),
         slider,
-        ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        number_box(NumberKey::Text(property), shown, draft, TRANSFORM_VALUE_WIDTH),
         steps,
     ]
     .spacing(4)
@@ -2602,7 +2634,12 @@ const CURVE_HEIGHT: f32 = 200.0;
 /// A labelled slider for one of a grade's sliders, `grade` as it is at the playhead: its
 /// keyframe diamond, the slider, its value, and while it has keyframes the way to those either
 /// side.
-fn grade_row<'a>(property: GradeProperty, grade: cannotcut_timeline::Grade, keying: Keying) -> Element<'a, Message> {
+fn grade_row<'a>(
+    property: GradeProperty,
+    grade: cannotcut_timeline::Grade,
+    keying: Keying,
+    draft: Option<&(NumberKey, String)>,
+) -> Element<'a, Message> {
     let setting = property.setting();
     let value = setting.get(&grade);
     let slider = iced::widget::slider(setting.min..=setting.max, value, move |value| {
@@ -2661,7 +2698,7 @@ fn grade_row<'a>(property: GradeProperty, grade: cannotcut_timeline::Grade, keyi
             .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
             .width(TRANSFORM_LABEL_WIDTH),
         slider,
-        ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        number_box(NumberKey::Grade(property), shown, draft, TRANSFORM_VALUE_WIDTH),
         steps,
     ]
     .spacing(4)
@@ -2712,6 +2749,7 @@ fn style_row<'a>(
     now: Style,
     shown: String,
     keying: Keying,
+    draft: Option<&(NumberKey, String)>,
 ) -> Element<'a, Message> {
     let (low, high) = property.range();
     let slider = iced::widget::slider(low..=high, property.of(&now), move |value| {
@@ -2754,7 +2792,7 @@ fn style_row<'a>(
             .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
             .width(TRANSFORM_LABEL_WIDTH),
         slider,
-        ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        number_box(NumberKey::Style(property), shown, draft, TRANSFORM_VALUE_WIDTH),
         steps,
     ]
     .spacing(4)
@@ -2783,6 +2821,7 @@ fn transform_row<'a>(
     shown: String,
     keying: Keying,
     linked: bool,
+    draft: Option<&(NumberKey, String)>,
 ) -> Element<'a, Message> {
     let value = property.of(&now);
     let slider = iced::widget::slider(range, value, move |value| {
@@ -2835,7 +2874,7 @@ fn transform_row<'a>(
             .color(if keying.keyed { theme::TEXT } else { theme::TEXT_DIM })
             .width(TRANSFORM_LABEL_WIDTH),
         slider,
-        ui_text(shown).size(theme::text_size(DETAIL_TEXT_SIZE)).width(TRANSFORM_VALUE_WIDTH),
+        number_box(NumberKey::Transform(property), shown, draft, TRANSFORM_VALUE_WIDTH),
         steps,
     ]
     .spacing(4)

@@ -355,6 +355,8 @@ pub struct Drawn {
     pub style: Style,
     pub shadow_angle: f32,
     pub inner_shadow_angle: f32,
+    /// What the picture leaves see-through is seen through (see `Clip::transparency`).
+    pub see_through: bool,
 }
 
 impl Default for Drawn {
@@ -368,6 +370,7 @@ impl Drawn {
         style: Style::NONE,
         shadow_angle: 45.0,
         inner_shadow_angle: 45.0,
+        see_through: true,
     };
 
     pub fn is_on(&self) -> bool {

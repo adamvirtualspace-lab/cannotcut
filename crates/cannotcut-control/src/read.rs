@@ -136,6 +136,7 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     value["source_start"] = json!(clip.source_start);
     value["speed"] = json!(clip.speed);
     value["volume"] = json!(clip.volume);
+    value["transparency"] = json!(clip.transparency);
     value["enabled"] = json!(clip.enabled);
     value["transform"] = clip.transform.value();
     value["colour"] = clip.grade.value();
@@ -351,15 +352,28 @@ fn section_name(section: Section) -> &'static str {
 /// What a media file holds.
 pub fn media_info(path: &Path) -> Result<Value, String> {
     let facts = cannotcut_media::probe(path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let seconds = (facts.seconds * 1000.0).round() / 1000.0;
+    if !facts.has_pictures {
+        return Ok(json!({
+            "path": path,
+            "kind": "sound only",
+            "seconds": seconds,
+            "codec": facts.codec,
+            "has_sound": true,
+            "notes": "add_media puts it on an audio track",
+        }));
+    }
     let fps = f64::from(facts.frame_rate.num) / f64::from(facts.frame_rate.den.max(1));
     Ok(json!({
         "path": path,
+        "kind": "video",
         "width": facts.width,
         "height": facts.height,
         "fps": fps,
         "frames": facts.frame_count,
-        "seconds": (facts.frame_count as f64 / fps * 1000.0).round() / 1000.0,
+        "seconds": seconds,
         "codec": facts.codec,
         "has_sound": facts.has_sound,
+        "has_alpha": facts.has_alpha,
     }))
 }

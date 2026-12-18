@@ -9,7 +9,7 @@ use ffmpeg::software::scaling;
 use ffmpeg::{Dictionary, Packet, codec, decoder, encoder, ffi, format, frame, media};
 use ffmpeg_next as ffmpeg;
 
-use crate::session::{DecoderSource, Device, HARDWARE, init, raw_rational, timing};
+use crate::session::{DecoderSource, Device, HARDWARE, has_alpha, init, parameters_format, raw_rational, timing};
 use crate::{CHANNELS, Colors, Error, Matrix};
 
 /// Video encoders tried in turn: the graphics card's own first, then the system's, then one
@@ -48,25 +48,53 @@ pub fn picture_size(path: &Path) -> Result<(u32, u32), Error> {
 /// What a media file holds, as far as it says without being decoded.
 #[derive(Clone, Debug)]
 pub struct MediaFacts {
+    /// Whether it has pictures: one with sound alone has no size, frame rate or frames.
+    pub has_pictures: bool,
+    /// Its pictures have see-through parts: an alpha channel.
+    pub has_alpha: bool,
     pub width: u32,
     pub height: u32,
     /// Frames per second as a fraction.
     pub frame_rate: crate::Ratio,
     /// As a clip of it is made in the editor.
     pub frame_count: u64,
-    /// The pictures' codec.
+    /// How long it lasts.
+    pub seconds: f64,
+    /// The pictures' codec, or the sound's when it has no pictures.
     pub codec: String,
     pub has_sound: bool,
 }
 
-/// What a media file with pictures holds; refused for a file without any.
+/// What a media file holds: its pictures, or its sound when it has nothing else.
 pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
     init();
     let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
-    let stream = input
-        .streams()
-        .best(media::Type::Video)
-        .ok_or_else(|| Error("the file has no pictures".to_string()))?;
+    let has_sound = input.streams().best(media::Type::Audio).is_some();
+    let Some(stream) = input.streams().best(media::Type::Video) else {
+        let stream = input
+            .streams()
+            .best(media::Type::Audio)
+            .ok_or_else(|| Error("the file has neither pictures nor sound".to_string()))?;
+        let base = stream.time_base();
+        let seconds = match stream.duration() {
+            duration if duration > 0 && base.denominator() > 0 => {
+                duration as f64 * f64::from(base.numerator()) / f64::from(base.denominator())
+            }
+            _ => input.duration().max(0) as f64 / 1_000_000.0,
+        };
+        let id = stream.parameters().id();
+        return Ok(MediaFacts {
+            has_pictures: false,
+            has_alpha: false,
+            width: 0,
+            height: 0,
+            frame_rate: crate::Ratio { num: 0, den: 1 },
+            frame_count: 0,
+            seconds,
+            codec: decoder::find(id).map_or_else(|| format!("{id:?}"), |codec| codec.name().to_string()),
+            has_sound: true,
+        });
+    };
     let (frame_rate, frame_count) = timing(&input, &stream);
     let parameters = stream.parameters();
     let (width, height) = unsafe {
@@ -75,6 +103,8 @@ pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
     };
     let codec = decoder::find(parameters.id()).map_or_else(|| format!("{:?}", parameters.id()), |codec| codec.name().to_string());
     Ok(MediaFacts {
+        has_pictures: true,
+        has_alpha: has_alpha(parameters_format(&parameters)),
         width: width.max(0) as u32,
         height: height.max(0) as u32,
         frame_rate: crate::Ratio {
@@ -82,8 +112,9 @@ pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
             den: frame_rate.den,
         },
         frame_count,
+        seconds: frame_count as f64 * f64::from(frame_rate.den) / f64::from(frame_rate.num.max(1)),
         codec,
-        has_sound: input.streams().best(media::Type::Audio).is_some(),
+        has_sound,
     })
 }
 
@@ -539,6 +570,57 @@ impl FilmPicture {
         }
     }
 
+    /// Lays it over black, wherever it has see-through parts, so that all of it is seen.
+    pub fn flatten(&mut self) {
+        let Some(alpha) = self.alpha.take() else {
+            return;
+        };
+        let width = self.frame.width() as usize;
+        let height = self.frame.height() as usize;
+        let seen = |x: usize, y: usize| f32::from(alpha[y * width + x]) / 255.0;
+        let stride = self.frame.stride(0);
+        let luma = self.frame.data_mut(0);
+        for y in 0..height {
+            for x in 0..width {
+                let at = y * stride + x;
+                let value = f32::from(BLACK_LUMA) + (f32::from(luma[at]) - f32::from(BLACK_LUMA)) * seen(x, y);
+                luma[at] = value.round() as u8;
+            }
+        }
+        // Chroma by the mean of its block's alpha.
+        let block = |x: usize, y: usize| {
+            (seen(2 * x, 2 * y) + seen(2 * x + 1, 2 * y) + seen(2 * x, 2 * y + 1) + seen(2 * x + 1, 2 * y + 1)) / 4.0
+        };
+        let towards = |value: u8, amount: f32| {
+            (f32::from(BLACK_CHROMA) + (f32::from(value) - f32::from(BLACK_CHROMA)) * amount).round() as u8
+        };
+        let (chroma_width, chroma_height) = (width / 2, height / 2);
+        if self.frame.format() == Pixel::NV12 {
+            let stride = self.frame.stride(1);
+            let chroma = self.frame.data_mut(1);
+            for y in 0..chroma_height {
+                for x in 0..chroma_width {
+                    let amount = block(x, y);
+                    for side in 0..2 {
+                        let at = y * stride + 2 * x + side;
+                        chroma[at] = towards(chroma[at], amount);
+                    }
+                }
+            }
+        } else {
+            for plane in [1, 2] {
+                let stride = self.frame.stride(plane);
+                let chroma = self.frame.data_mut(plane);
+                for y in 0..chroma_height {
+                    for x in 0..chroma_width {
+                        let at = y * stride + x;
+                        chroma[at] = towards(chroma[at], block(x, y));
+                    }
+                }
+            }
+        }
+    }
+
     /// Makes it all black, and all of it seen.
     pub fn clear(&mut self) {
         self.alpha = None;
@@ -611,6 +693,13 @@ pub struct ClipReader {
     last: Option<frame::Video>,
     /// The first time asked for that lay past the end of the clip.
     ended_at: Option<i64>,
+    /// Its pictures have see-through parts, and they are to be seen through.
+    alpha: bool,
+    /// Makes the see-through parts' plane, and what it was made for, as `scaler_for`.
+    alpha_scaler: *mut ffi::SwsContext,
+    alpha_scaler_for: Option<(i32, u32, u32, u32, u32)>,
+    /// Where it is made.
+    alpha_frame: frame::Video,
 }
 
 // The scaler is only used by the reader that owns it, on one thread at a time.
@@ -637,12 +726,14 @@ impl ClipReader {
             start => start,
         };
         let parameters = stream.parameters().clone();
+        let alpha = has_alpha(parameters_format(&parameters));
         let codec = decoder::find(parameters.id())
             .ok_or_else(|| Error(format!("no decoder for {:?}", parameters.id())))?;
         let source = DecoderSource {
             parameters,
             codec,
-            device: hardware.then(|| Device::create(&codec)).flatten(),
+            // The graphics card's pictures have no see-through parts.
+            device: (hardware && !alpha).then(|| Device::create(&codec)).flatten(),
         };
         let decoder = source.open()?;
         let mut input = input;
@@ -674,7 +765,16 @@ impl ClipReader {
             drawn: None,
             last: None,
             ended_at: None,
+            alpha,
+            alpha_scaler: ptr::null_mut(),
+            alpha_scaler_for: None,
+            alpha_frame: frame::Video::empty(),
         })
+    }
+
+    /// Whether its pictures have see-through parts.
+    pub fn has_alpha(&self) -> bool {
+        self.alpha
     }
 
     /// Where the last picture drawn went in the film's frame: left, top, width and height, in
@@ -692,6 +792,21 @@ impl ClipReader {
     /// no such frame (past its end): its last frame is drawn again then, as it is held on
     /// screen, since `picture` may hold another clip's by now.
     pub fn draw(&mut self, frame: u64, picture: &mut FilmPicture) -> Result<bool, Error> {
+        self.draw_with(frame, picture, true)
+    }
+
+    /// As [`draw`](Self::draw); with `transparency`, the picture's see-through parts are
+    /// given with it (see `FilmPicture::lay_over`), else all of it is seen.
+    pub fn draw_with(&mut self, frame: u64, picture: &mut FilmPicture, transparency: bool) -> Result<bool, Error> {
+        let drawn = self.draw_frame(frame, picture)?;
+        picture.alpha = None;
+        if self.alpha && transparency && self.drawn.is_some() {
+            self.convert_alpha(picture)?;
+        }
+        Ok(drawn)
+    }
+
+    fn draw_frame(&mut self, frame: u64, picture: &mut FilmPicture) -> Result<bool, Error> {
         let target = self.frame_to_pts(frame);
         if self.ended_at.is_some_and(|ended| target >= ended) {
             return self.draw_last(picture);
@@ -890,9 +1005,73 @@ impl ClipReader {
     }
 }
 
+impl ClipReader {
+    /// Gives `picture` the see-through parts of the frame last drawn into it: a plane as big
+    /// as the film's, nothing seen outside where the picture went.
+    fn convert_alpha(&mut self, picture: &mut FilmPicture) -> Result<(), Error> {
+        let Some([left, top, fit_width, fit_height]) = self.drawn else {
+            return Ok(());
+        };
+        let source = &self.decoded;
+        let (width, height) = (source.width(), source.height());
+        let source_format = unsafe { (*source.as_ptr()).format };
+        let wanted = (source_format, width, height, fit_width, fit_height);
+        unsafe {
+            if self.alpha_scaler_for != Some(wanted) {
+                ffi::sws_freeContext(self.alpha_scaler);
+                self.alpha_scaler = ffi::sws_getContext(
+                    width as i32,
+                    height as i32,
+                    std::mem::transmute::<i32, ffi::AVPixelFormat>(source_format),
+                    fit_width as i32,
+                    fit_height as i32,
+                    Pixel::YUVA420P.into(),
+                    (scaling::Flags::BICUBIC | scaling::Flags::ACCURATE_RND).bits(),
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    ptr::null(),
+                );
+                if self.alpha_scaler.is_null() {
+                    self.alpha_scaler_for = None;
+                    return Err(Error("cannot scale the clip's see-through parts".to_string()));
+                }
+                self.alpha_scaler_for = Some(wanted);
+                self.alpha_frame = frame::Video::new(Pixel::YUVA420P, fit_width, fit_height);
+            }
+            let made = self.alpha_frame.as_mut_ptr();
+            let source = source.as_ptr();
+            let scaled = ffi::sws_scale(
+                self.alpha_scaler,
+                (*source).data.as_ptr() as *const *const u8,
+                (*source).linesize.as_ptr(),
+                0,
+                height as i32,
+                (*made).data.as_ptr(),
+                (*made).linesize.as_ptr(),
+            );
+            if scaled < 0 {
+                return Err(Error::new("scale see-through parts", ffmpeg::Error::from(scaled)));
+            }
+        }
+        let (out_width, out_height) = (picture.frame.width() as usize, picture.frame.height() as usize);
+        let mut alpha = vec![0u8; out_width * out_height];
+        let stride = self.alpha_frame.stride(3);
+        let plane = self.alpha_frame.data(3);
+        for row in 0..fit_height as usize {
+            let to = (top as usize + row) * out_width + left as usize;
+            alpha[to..to + fit_width as usize].copy_from_slice(&plane[row * stride..][..fit_width as usize]);
+        }
+        picture.alpha = Some(alpha);
+        Ok(())
+    }
+}
+
 impl Drop for ClipReader {
     fn drop(&mut self) {
-        unsafe { ffi::sws_freeContext(self.scaler) };
+        unsafe {
+            ffi::sws_freeContext(self.scaler);
+            ffi::sws_freeContext(self.alpha_scaler);
+        }
     }
 }
 

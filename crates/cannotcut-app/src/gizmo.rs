@@ -4,7 +4,8 @@
 //! steps of 15 degrees). Esc gives a drag up.
 //!
 //! A drag sends the transform it makes as it goes, as the sliders in Details do, and is one
-//! edit once let go.
+//! edit once let go. A press anywhere else on the viewer says where, so that the picture there
+//! can be selected.
 
 use cannotcut_timeline::{Affine, Transform};
 use iced::keyboard::{self, key};
@@ -37,6 +38,12 @@ pub struct Gizmo {
     pub frame: (u32, u32),
     pub picture: (u32, u32),
     pub transform: Transform,
+    /// Whether the handles are there: not while no selected clip is on screen, or while
+    /// playing; a press still picks a picture then.
+    pub handles: bool,
+    /// Where the pictures over the selected clip's are: a press on one of them picks it,
+    /// rather than taking hold of the selected picture under it.
+    pub above: Vec<Affine>,
 }
 
 /// What part of the handles is taken hold of. Points on the picture run from -1 to 1 across it,
@@ -70,6 +77,17 @@ struct Drag {
 impl Gizmo {
     fn placement(&self) -> Affine {
         self.transform.corners(self.frame, self.picture)
+    }
+
+    /// What of the handles is at `position`, if they are there. The selected picture itself is
+    /// not where another picture covers it.
+    fn grip(&self, area: Rectangle, size: Size, position: Point) -> Option<Grip> {
+        let grip = self.handles.then(|| grip_at(&self.placement(), area, size, position)).flatten()?;
+        let at = to_frame(position, area);
+        let covered = self.above.iter().any(|placement| {
+            on_picture(placement, at).is_some_and(|[x, y]| x.abs() <= 1.0 && y.abs() <= 1.0)
+        });
+        (grip != Grip::Move || !covered).then_some(grip)
     }
 
     /// The transform a drag of `grip` from `start` to `now` makes of `from`.
@@ -120,8 +138,12 @@ impl canvas::Program<Message> for Gizmo {
             }
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 let position = cursor.position_in(bounds)?;
-                let grip = grip_at(&self.placement(), area, bounds.size(), position)?;
                 let at = to_frame(position, area);
+                let Some(grip) = self.grip(area, bounds.size(), position) else {
+                    // Not taken by the handles: the picture there is chosen. Not captured, so
+                    // that a double click still fills the screen.
+                    return Some(canvas::Action::publish(Message::ViewerPressed(at)));
+                };
                 state.drag = Some(Drag {
                     grip,
                     start: at,
@@ -148,7 +170,7 @@ impl canvas::Program<Message> for Gizmo {
                 }
                 let hover = cursor
                     .position_in(bounds)
-                    .and_then(|at| grip_at(&self.placement(), area, bounds.size(), at));
+                    .and_then(|at| self.grip(area, bounds.size(), at));
                 (hover != state.hover).then(|| {
                     state.hover = hover;
                     canvas::Action::request_redraw()
@@ -176,6 +198,9 @@ impl canvas::Program<Message> for Gizmo {
         _cursor: mouse::Cursor,
     ) -> Vec<canvas::Geometry> {
         let mut frame = Frame::new(renderer, bounds.size());
+        if !self.handles {
+            return vec![frame.into_geometry()];
+        }
         let area = frame_area(bounds.size(), self.frame);
         let placement = self.placement();
         let at = |point: [f32; 2]| to_screen(placement.apply(point), area);
@@ -275,7 +300,7 @@ impl canvas::Program<Message> for Gizmo {
             Some(drag) => Some(drag.grip),
             None => cursor.position_in(bounds).and_then(|at| {
                 let area = frame_area(bounds.size(), self.frame);
-                grip_at(&self.placement(), area, bounds.size(), at)
+                self.grip(area, bounds.size(), at)
             }),
         };
         let area = frame_area(bounds.size(), self.frame);
@@ -398,7 +423,7 @@ pub fn to_screen([x, y]: [f32; 2], area: Rectangle) -> Point {
 
 /// The point on the picture that `placement` puts at `[x, y]` in the frame; None when the
 /// picture is squashed flat.
-fn on_picture(placement: &Affine, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+pub fn on_picture(placement: &Affine, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
     let [a, b, c, d, e, f] = placement.0;
     let determinant = a * d - b * c;
     if determinant.abs() < 1e-9 {

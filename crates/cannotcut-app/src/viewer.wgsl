@@ -10,7 +10,8 @@ struct Uniforms {
     // xy: the offset after that. zw: the share of the viewer the frame covers once fitted.
     offset_and_frame: vec4<f32>,
     // x: how much of the layer is seen, 0 to 1. y: above zero when the target stores linear
-    // light and encodes it again on write.
+    // light and encodes it again on write. z: above zero when what the picture leaves
+    // see-through is to be seen anyway.
     opacity_and_target: vec4<f32>,
     // During a way in, the shape the layer shows in (see `Mask::seen`): x its number, 0 for
     // none; y how far it has grown; z its edge's softness; w the frame's width over its height.
@@ -419,7 +420,8 @@ fn fragment(in: Corner) -> @location(0) vec4<f32> {
     // Sampled first: a texture is only sampled where every fragment around still runs.
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let yuv = graded(uv);
-    let texture_seen = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).r;
+    let sampled_seen = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).r;
+    let texture_seen = select(sampled_seen, 1.0, uniforms.opacity_and_target.z > 0.0);
     var rgb = (uniforms.to_rgb * vec4<f32>(yuv, 1.0)).rgb;
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     if uniforms.grade_rgb[2].x > 0.5 {

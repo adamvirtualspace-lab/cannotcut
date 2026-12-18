@@ -87,9 +87,12 @@ fn placement(args: &Args, track: &Track) -> Result<Placement, String> {
 fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     let path = resolve(host, args.need_text("path")?)?;
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("otio")) {
-        return Err("a project goes in as a compound clip from the editor's own media panel; add_media takes video files".to_string());
+        return Err("a project goes in as a compound clip from the editor's own media panel; add_media takes video and sound files".to_string());
     }
     let facts = cannotcut_media::probe(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    if !facts.has_pictures {
+        return add_sound(host, args, &path, facts.seconds);
+    }
     let media_rate = Rate::new(facts.frame_rate.num.max(1) as u32, facts.frame_rate.den.max(1) as u32);
     // The first clip decides the project's frame rate, as in the editor.
     let empty = host.timeline().tracks().all(|track| track.items().is_empty());
@@ -104,6 +107,48 @@ fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     let (track, found) = track_at(timeline, args.index("track")?.unwrap_or(0))?;
     let at = args.int("at")?.unwrap_or_else(|| found.duration());
     let edit = Edit::Place { track, at, clip, mode: placement(args, found)? };
+    finish(host, &edit)
+}
+
+/// Puts all of a file with sound alone on an audio track: the one asked for, else the lowest
+/// one, else a new one on top; at its end unless asked otherwise.
+fn add_sound(host: &mut dyn Host, args: &Args, path: &std::path::Path, seconds: f64) -> Result<Value, String> {
+    let timeline = host.timeline();
+    let rate = timeline.rate();
+    // Kept at the project's frame rate: sound has no frames of its own.
+    let frames = (seconds * rate.as_f64()).ceil() as i64;
+    let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
+    let media = Media::from_path(path, rate, frames);
+    let clip = NewClip::whole(name, Arc::new(media), rate).ok_or("the sound is shorter than one frame of the project")?;
+    let mut edits = Vec::new();
+    let track = match args.index("track")? {
+        Some(index) => {
+            let (index, found) = track_at(timeline, index)?;
+            if found.kind != TrackKind::Audio {
+                return Err(format!("track {index} is a video track: a file with sound alone goes on an audio track"));
+            }
+            index
+        }
+        None => match timeline.tracks().position(|track| track.kind == TrackKind::Audio) {
+            Some(index) => index,
+            None => {
+                let index = timeline.tracks().len();
+                edits.push(Edit::AddTrack { index, kind: TrackKind::Audio, name: format!("Audio {}", index + 1) });
+                index
+            }
+        },
+    };
+    let at = match (args.int("at")?, timeline.track(track)) {
+        (Some(at), _) => at,
+        (None, Some(found)) => found.duration(),
+        (None, None) => 0,
+    };
+    let mode = match timeline.track(track) {
+        Some(found) => placement(args, found)?,
+        None => Placement::Overwrite,
+    };
+    edits.push(Edit::Place { track, at, clip, mode });
+    let edit = if edits.len() == 1 { edits.remove(0) } else { Edit::Many { label: "Add sound", edits } };
     finish(host, &edit)
 }
 
@@ -296,6 +341,9 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         }
         edits.push(Edit::SetSpeed { clip: clip.id, speed });
     }
+    if let Some(on) = args.flag("transparency")? {
+        edits.push(Edit::SetTransparency { clip: clip.id, on });
+    }
     let words = ["text", "font", "size", "color"].iter().any(|name| args.has(name));
     if words {
         let Some(title) = clip.media.title.clone() else {
@@ -304,7 +352,7 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         let (title, _) = titled(title, args)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }
-    one_or_many("Clip", edits, "give at least one of volume, speed, text, font, size, color")
+    one_or_many("Clip", edits, "give at least one of volume, speed, transparency, text, font, size, color")
 }
 
 /// Refuses changing numbers that go by their keyframes: their own value would not be seen.

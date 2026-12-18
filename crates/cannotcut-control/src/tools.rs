@@ -99,7 +99,7 @@ fn build() -> Value {
         ),
         tool(
             "media_info",
-            "Reads a video file without adding it: its size, frame rate, number of frames, length and whether it has sound.",
+            "Reads a video or sound file without adding it: its size, frame rate, number of frames, length and whether it has sound.",
             json!({ "path": text("The file's full path") }),
             &["path"],
         ),
@@ -114,9 +114,9 @@ fn build() -> Value {
         ),
         tool(
             "add_media",
-            "Adds all of a video file as a clip. On the main track (0) at its end unless told otherwise. The first clip in an empty project sets the project's frame rate. Gives the new clip's number.",
+            "Adds all of a video or sound file as a clip. A video goes on the main track (0) at its end unless told otherwise, and the first one in an empty project sets the project's frame rate. A file with sound alone (wav, mp3, m4a, or an mp4 without pictures) goes on an audio track: the lowest, or a new one. Gives the new clip's number.",
             json!({
-                "path": text("The video file's full path (or one relative to the project's file)"),
+                "path": text("The file's full path (or one relative to the project's file)"),
                 "track": int("The track to put it on; 0, the main track, when left out"),
                 "at": int("The frame it starts at; the end of the track when left out"),
                 "mode": one_of(&["insert", "overwrite"], "insert pushes what is there later; overwrite cuts it away. Insert on magnetic tracks, overwrite on others, when left out"),
@@ -203,11 +203,12 @@ fn build() -> Value {
         ),
         tool(
             "set_clip",
-            "Changes a clip's volume or speed, or a text clip's words, font, size and colour.",
+            "Changes a clip's volume or speed, whether a video with an alpha channel (a MOV with alpha, say) is see-through there, or a text clip's words, font, size and colour.",
             json!({
                 "clip": clip(),
                 "volume": number("0 silent, 1 as recorded, 2 twice as loud"),
                 "speed": number("0.1 to 10: 2 twice as fast. The clip gets shorter or longer to match"),
+                "transparency": flag("For a video with an alpha channel: true lets what it leaves see-through show what is under it (as it starts), false shows all of its picture"),
                 "text": text("A text clip's words"),
                 "font": text("oswald, antonio or anton_sc"),
                 "size": number("0.02 to 0.5"),
