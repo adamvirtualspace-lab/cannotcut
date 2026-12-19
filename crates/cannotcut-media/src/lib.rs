@@ -9,6 +9,7 @@
 
 mod audio;
 mod export;
+mod gate;
 mod session;
 
 use std::fmt;
@@ -22,6 +23,7 @@ pub use export::{
     AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, picture_size,
     probe,
 };
+use gate::Gate;
 use session::{Converted, Session};
 
 /// How many frames behind the playhead are decoded ahead of need, for stepping backwards.
@@ -37,6 +39,9 @@ const REST_DELAY: Duration = Duration::from_secs(6);
 /// make the first steps back after a pause instant, and the rest come in when it settles (see
 /// [`Worker::look_behind`]).
 const PLAYING_CACHE_FRAMES: usize = 12;
+/// Files being opened or closed down at once. Enough for the layers at a cut to open side by
+/// side; scrubbing on across more clips than that skips those already passed.
+static OPENING: Gate = Gate::new(4);
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -309,12 +314,23 @@ impl Scrubber {
                 let mailbox = mailbox.clone();
                 let path = path.to_path_buf();
                 // FFmpeg contexts are created and used on this thread only.
-                move || match Session::open(&path, options) {
-                    Ok(session) => {
-                        sink(Event::Opened(session.info().clone()));
-                        Worker::new(session, mailbox, Box::new(sink), options).run();
+                move || {
+                    // By its turn the clip may have been scrubbed past: then it is never opened.
+                    let Some(opening) = OPENING.enter(|| mailbox.is_closed()) else {
+                        return;
+                    };
+                    match Session::open(&path, options) {
+                        Ok(session) => {
+                            drop(opening);
+                            sink(Event::Opened(session.info().clone()));
+                            let mut worker = Worker::new(session, mailbox, Box::new(sink), options);
+                            worker.run();
+                            // Freeing the decoder and its pictures takes a moment.
+                            let _closing = OPENING.push_in();
+                            drop(worker);
+                        }
+                        Err(error) => sink(Event::Failed(error.to_string())),
                     }
-                    Err(error) => sink(Event::Failed(error.to_string())),
                 }
             })
             .map_err(|error| Error::new("start decode thread", error))?;
@@ -371,6 +387,7 @@ impl Drop for Scrubber {
         // The decode thread notices between frames and exits by itself; waiting for it here would
         // stall whoever drops the scrubber, usually the UI.
         self.mailbox.close();
+        OPENING.recheck();
     }
 }
 
@@ -415,7 +432,7 @@ impl Worker {
         }
     }
 
-    fn run(mut self) {
+    fn run(&mut self) {
         let mut next = None;
         loop {
             let request = match next.take() {
