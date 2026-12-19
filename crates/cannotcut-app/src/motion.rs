@@ -315,6 +315,8 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, iced::Renderer> for Button<
                             seed: now.elapsed().subsec_nanos() ^ (position.x as u32) << 8
                                 ^ position.y as u32,
                         });
+                        // An overlay more.
+                        shell.invalidate_layout();
                         // Shown now, and gone when its time is up: two frames, no more.
                         shell.request_redraw();
                         shell.request_redraw_at(window::RedrawRequest::At(now + SPLASH));
@@ -339,7 +341,11 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, iced::Renderer> for Button<
                 Some(splash) if now - splash.start < SPLASH => {
                     shell.request_redraw_at(window::RedrawRequest::At(splash.start + SPLASH));
                 }
-                Some(_) => state.splash = None,
+                Some(_) => {
+                    state.splash = None;
+                    // An overlay less: the others are to be laid out without it.
+                    shell.invalidate_layout();
+                }
                 None => {}
             },
             _ => {}
@@ -432,10 +438,11 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, iced::Renderer> for Button<
         viewport: &Rectangle,
         translation: Vector,
     ) -> Option<overlay::Element<'b, Message, Theme, iced::Renderer>> {
-        // A splash goes over everything, so that nothing around the button cuts it off.
-        if let Some(splash) = tree.state.downcast_ref::<State>().splash
-            && splash.start.elapsed() < SPLASH
-        {
+        // A splash goes over everything, so that nothing around the button cuts it off. It is
+        // there until `update` takes it away, never by the clock: iced asks for the overlays to
+        // lay them out and again to draw them, and has to be given the same ones. One whose
+        // time is up in between draws nothing.
+        if let Some(splash) = tree.state.downcast_ref::<State>().splash {
             let button = layout.bounds() + translation;
             return Some(overlay::Element::new(Box::new(SplashOverlay { button, splash })));
         }
@@ -785,6 +792,61 @@ mod tests {
         if on() {
             assert_eq!(tween.duration, Duration::from_millis(100));
         }
+    }
+
+    /// iced lays overlays out and draws them a moment later, and pairs the two up by their
+    /// order: a splash whose time runs out in between must not leave its place to the tooltip.
+    #[test]
+    fn a_splash_ending_between_layout_and_drawing_leaves_the_tooltip_whole() {
+        use iced::advanced::renderer::Headless;
+        use iced::widget::{text, tooltip};
+        use iced_runtime::user_interface::{Cache, UserInterface};
+
+        assert!(on(), "there are only splashes with motion on");
+        let made = <iced::Renderer as Headless>::new(
+            iced::Font::DEFAULT,
+            iced::Pixels(16.0),
+            Some("tiny-skia"),
+        );
+        let mut renderer = iced::futures::executor::block_on(made).expect("a software renderer");
+        let play = tooltip(
+            Button::new(text("Play")).on_press(()),
+            text("Play or pause (Space)"),
+            tooltip::Position::Bottom,
+        )
+        .delay(Duration::ZERO);
+        let mut interface = UserInterface::build(
+            Element::<(), Theme, iced::Renderer>::from(play),
+            Size::new(400.0, 300.0),
+            Cache::new(),
+            &mut renderer,
+        );
+        let cursor = mouse::Cursor::Available(Point::new(10.0, 10.0));
+        let mut messages = Vec::new();
+        let mut send = |interface: &mut UserInterface<'_, (), Theme, iced::Renderer>,
+                        renderer: &mut iced::Renderer,
+                        event: Event| {
+            let mut clipboard = iced::advanced::clipboard::Null;
+            interface.update(&[event], cursor, renderer, &mut clipboard, &mut messages);
+        };
+        let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let style = renderer::Style { text_color: Color::WHITE };
+
+        // The tooltip is up, and the button is clicked.
+        send(&mut interface, &mut renderer, redraw());
+        let pressed = mouse::Event::ButtonPressed(mouse::Button::Left);
+        send(&mut interface, &mut renderer, Event::Mouse(pressed));
+        send(&mut interface, &mut renderer, redraw());
+        interface.draw(&mut renderer, &Theme::Dark, &style, cursor);
+
+        // Laid out while it splashes, drawn when that is over.
+        send(&mut interface, &mut renderer, redraw());
+        std::thread::sleep(SPLASH + Duration::from_millis(20));
+        interface.draw(&mut renderer, &Theme::Dark, &style, cursor);
+
+        // And taken away by the frame after.
+        send(&mut interface, &mut renderer, redraw());
+        interface.draw(&mut renderer, &Theme::Dark, &style, cursor);
     }
 
     #[test]
