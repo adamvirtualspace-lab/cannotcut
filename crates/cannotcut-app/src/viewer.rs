@@ -337,7 +337,7 @@ impl Pipeline {
             let alpha_size = if see_through { size } else { (1, 1) };
             let alpha = plane_texture(device, wgpu::TextureFormat::Rg16Float, alpha_size);
             if !see_through {
-                upload(queue, &alpha, &halves(&[(u8::MAX, 0.0)]), 4, (1, 1));
+                upload(queue, &alpha, &halves([(u8::MAX, 0.0)].into_iter()), 4, (1, 1));
             }
             let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("cannotcut viewer"),
@@ -396,11 +396,12 @@ impl Pipeline {
             // Two bytes per chroma sample, so a row is as long as a luma row.
             upload(queue, &held.chroma, &picture.chroma, size.0, chroma_size);
             if let Some(alpha) = &picture.alpha {
-                let pairs: Vec<(u8, f32)> = match &picture.field {
-                    Some(field) => alpha.iter().copied().zip(field.iter().copied()).collect(),
-                    None => alpha.iter().map(|seen| (*seen, 0.0)).collect(),
+                let seen = alpha.iter().copied();
+                let pairs = match &picture.field {
+                    Some(field) => halves(seen.zip(field.iter().copied())),
+                    None => halves(seen.map(|seen| (seen, 0.0))),
                 };
-                upload(queue, &held.alpha, &halves(&pairs), size.0 * 4, size);
+                upload(queue, &held.alpha, &pairs, size.0 * 4, size);
             }
             held.holds = Some(picture.serial);
         }
@@ -452,11 +453,11 @@ fn plane_texture(
 
 /// How much of each pixel is seen (a byte) and its distance from the edge, as pairs of 16-bit
 /// floats for an `Rg16Float` texture.
-fn halves(pairs: &[(u8, f32)]) -> Vec<u8> {
+fn halves(pairs: impl ExactSizeIterator<Item = (u8, f32)>) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(pairs.len() * 4);
     for (seen, distance) in pairs {
-        bytes.extend_from_slice(&half(f32::from(*seen) / 255.0).to_le_bytes());
-        bytes.extend_from_slice(&half(*distance).to_le_bytes());
+        bytes.extend_from_slice(&half(f32::from(seen) / 255.0).to_le_bytes());
+        bytes.extend_from_slice(&half(distance).to_le_bytes());
     }
     bytes
 }

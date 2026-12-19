@@ -10,92 +10,117 @@ use cannotcut_timeline::Affine;
 /// How far each pixel of a picture is from the edge of what it shows, in pixels: negative
 /// inside (where `alpha` is at least half), positive outside. Exact Euclidean distances to the
 /// nearest pixel across the edge, less half a pixel.
+///
+/// Only the part of the picture the shape covers is worked from, so a line of words on a
+/// frame-sized picture costs little more than the words do.
 pub fn signed_distances(alpha: &[u8], width: usize, height: usize) -> Vec<f32> {
-    let inside: Vec<bool> = alpha.iter().map(|value| *value >= 128).collect();
-    let to_inside = squared_distances(&inside, width, height, true);
-    let to_outside = squared_distances(&inside, width, height, false);
-    to_inside
-        .iter()
-        .zip(&to_outside)
-        .map(|(to_inside, to_outside)| {
-            if *to_inside == 0.0 {
-                -(to_outside.sqrt() - 0.5).max(0.0)
-            } else {
-                (to_inside.sqrt() - 0.5).max(0.0)
-            }
-        })
-        .collect()
-}
+    let inside = |x: usize, y: usize| alpha[y * width + x] >= 128;
+    let (mut left, mut right, mut top, mut bottom) = (width, 0, height, 0);
+    for (y, row) in alpha.chunks_exact(width.max(1)).enumerate().take(height) {
+        if let Some(first) = row.iter().position(|value| *value >= 128) {
+            let last = row.iter().rposition(|value| *value >= 128).unwrap_or(first);
+            (left, right) = (left.min(first), right.max(last));
+            (top, bottom) = (top.min(y), bottom.max(y));
+        }
+    }
+    let mut field = vec![FAR.sqrt() - 0.5; width * height];
+    if left > right {
+        return field;
+    }
+    let mut envelope = Envelope::default();
 
-/// For each pixel, the squared distance to the nearest pixel that is `inside` == `towards`
-/// (zero on those pixels): Felzenszwalb and Huttenlocher's two passes of lower envelopes.
-fn squared_distances(inside: &[bool], width: usize, height: usize, towards: bool) -> Vec<f32> {
-    const FAR: f32 = 1e12;
-    let mut grid: Vec<f32> = inside
-        .iter()
-        .map(|&pixel| if pixel == towards { 0.0 } else { FAR })
-        .collect();
-    let mut line = vec![0.0; width.max(height)];
+    // Outside: to the nearest pixel of the shape, all of which are in these columns and rows.
+    let across = right - left + 1;
+    let mut columns = vec![FAR; across * height];
     let mut out = vec![0.0; width.max(height)];
-    for x in 0..width {
-        for y in 0..height {
-            line[y] = grid[y * width + x];
-        }
-        envelope(&line[..height], &mut out[..height]);
-        for y in 0..height {
-            grid[y * width + x] = out[y];
+    for column in 0..across {
+        let shape = (top..=bottom).filter(|y| inside(left + column, *y));
+        envelope.measure(shape.map(|y| (y, 0.0)), &mut out[..height]);
+        for (y, distance) in out[..height].iter().enumerate() {
+            columns[y * across + column] = *distance;
         }
     }
-    for y in 0..height {
-        let row = &mut grid[y * width..(y + 1) * width];
-        line[..width].copy_from_slice(row);
-        envelope(&line[..width], &mut out[..width]);
-        row.copy_from_slice(&out[..width]);
+    for (row, distances) in field.chunks_exact_mut(width).zip(columns.chunks_exact(across)) {
+        let reached = distances.iter().enumerate().filter(|(_, distance)| **distance < FAR);
+        envelope.measure(reached.map(|(column, distance)| (left + column, *distance)), row);
+        for distance in row {
+            *distance = (distance.sqrt() - 0.5).max(0.0);
+        }
     }
-    grid
+
+    // Inside: to the nearest pixel not of the shape. However far in, none is nearer beyond the
+    // pixels right round it than there.
+    let (from_x, to_x) = (left.saturating_sub(1), (right + 1).min(width - 1));
+    let (from_y, to_y) = (top.saturating_sub(1), (bottom + 1).min(height - 1));
+    let (across, down) = (to_x - from_x + 1, to_y - from_y + 1);
+    let mut columns = vec![FAR; across * down];
+    for column in 0..across {
+        let around = (0..down).filter(|row| !inside(from_x + column, from_y + row));
+        envelope.measure(around.map(|row| (row, 0.0)), &mut out[..down]);
+        for (row, distance) in out[..down].iter().enumerate() {
+            columns[row * across + column] = *distance;
+        }
+    }
+    for (row, distances) in columns.chunks_exact(across).enumerate() {
+        let reached = distances.iter().enumerate().filter(|(_, distance)| **distance < FAR);
+        envelope.measure(reached.map(|(column, distance)| (column, *distance)), &mut out[..across]);
+        let y = from_y + row;
+        for (column, distance) in out[..across].iter().enumerate() {
+            if inside(from_x + column, y) {
+                field[y * width + from_x + column] = -(distance.sqrt() - 0.5).max(0.0);
+            }
+        }
+    }
+    field
 }
 
-/// The one-dimensional distance transform of `values` into `out`.
-fn envelope(values: &[f32], out: &mut [f32]) {
-    let count = values.len();
-    if count == 0 {
-        return;
-    }
-    let mut hulls = vec![0usize; count];
-    let mut bounds = vec![0.0f32; count + 1];
-    let mut top = 0;
-    bounds[0] = f32::NEG_INFINITY;
-    bounds[1] = f32::INFINITY;
-    for q in 1..count {
-        loop {
-            let p = hulls[top];
-            let cross = ((values[q] + (q * q) as f32) - (values[p] + (p * p) as f32))
-                / (2.0 * q as f32 - 2.0 * p as f32);
-            if cross <= bounds[top] && top > 0 {
-                top -= 1;
-                continue;
+/// The squared distance given where there is nothing to measure to.
+const FAR: f32 = 1e12;
+
+/// The one-dimensional step of Felzenszwalb and Huttenlocher's distance transform, with the
+/// room it works in, kept from one line to the next.
+#[derive(Default)]
+struct Envelope {
+    /// The places whose parabolas are lowest somewhere, left to right, with their heights.
+    hulls: Vec<(usize, f32)>,
+    /// Where each of those starts being the lowest.
+    starts: Vec<f32>,
+}
+
+impl Envelope {
+    /// For each place of `out`, the least of its squared distance to a place in `from` plus the
+    /// height there. `from` goes from left to right; without any, everything is [`FAR`].
+    fn measure(&mut self, from: impl Iterator<Item = (usize, f32)>, out: &mut [f32]) {
+        self.hulls.clear();
+        self.starts.clear();
+        for (q, height) in from {
+            let mut start = f32::NEG_INFINITY;
+            while let (Some((p, lower)), Some(since)) = (self.hulls.last(), self.starts.last()) {
+                let cross = ((height + (q * q) as f32) - (lower + (p * p) as f32))
+                    / (2.0 * q as f32 - 2.0 * *p as f32);
+                if cross > *since {
+                    start = cross;
+                    break;
+                }
+                self.hulls.pop();
+                self.starts.pop();
             }
-            if cross <= bounds[top] {
-                hulls[0] = q;
-                bounds[0] = f32::NEG_INFINITY;
-                bounds[1] = f32::INFINITY;
-                break;
+            self.hulls.push((q, height));
+            self.starts.push(start);
+        }
+        if self.hulls.is_empty() {
+            out.fill(FAR);
+            return;
+        }
+        let mut at = 0;
+        for (place, out) in out.iter_mut().enumerate() {
+            while self.starts.get(at + 1).is_some_and(|start| *start < place as f32) {
+                at += 1;
             }
-            top += 1;
-            hulls[top] = q;
-            bounds[top] = cross;
-            bounds[top + 1] = f32::INFINITY;
-            break;
+            let (from, height) = self.hulls[at];
+            let step = place as f32 - from as f32;
+            *out = step * step + height;
         }
-    }
-    let mut at = 0;
-    for (q, out) in out.iter_mut().enumerate() {
-        while bounds[at + 1] < q as f32 {
-            at += 1;
-        }
-        let p = hulls[at];
-        let step = q as f32 - p as f32;
-        *out = step * step + values[p];
     }
 }
 
@@ -255,6 +280,55 @@ mod tests {
         assert_eq!(at(2, 4), 0.5);
         assert_eq!(at(0, 4), 2.5);
         assert!((at(0, 0) - (18.0f32.sqrt() - 0.5)).abs() < 1e-4);
+    }
+
+    /// The distances found the slow, plain way: every pixel against every other.
+    fn plainly(alpha: &[u8], width: usize, height: usize) -> Vec<f32> {
+        let inside = |at: usize| alpha[at] >= 128;
+        (0..width * height)
+            .map(|at| {
+                let nearest = (0..width * height)
+                    .filter(|other| inside(*other) != inside(at))
+                    .map(|other| {
+                        let (dx, dy) = ((at % width).abs_diff(other % width), (at / width).abs_diff(other / width));
+                        (dx * dx + dy * dy) as f32
+                    })
+                    .fold(FAR, f32::min);
+                let distance = (nearest.sqrt() - 0.5).max(0.0);
+                if inside(at) { -distance } else { distance }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn distances_are_exact_for_any_shape() {
+        let mut seed = 12345u32;
+        let mut random = move |below: u32| {
+            seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12_345);
+            (seed >> 16) % below
+        };
+        for round in 0..400 {
+            let (width, height) = (1 + random(24) as usize, 1 + random(17) as usize);
+            let mut alpha = vec![0u8; width * height];
+            match round % 4 {
+                // Nothing, or everything, or specks with gaps between them.
+                0 => alpha.fill(if random(2) == 0 { 0 } else { 255 }),
+                1 => alpha.iter_mut().for_each(|value| *value = if random(12) == 0 { 255 } else { 0 }),
+                2 => alpha.iter_mut().for_each(|value| *value = random(256) as u8),
+                // Blocks, which may touch the picture's edges.
+                _ => {
+                    for _ in 0..3 {
+                        let (x, y) = (random(width as u32) as usize, random(height as u32) as usize);
+                        let (wide, tall) = (1 + random(9) as usize, 1 + random(7) as usize);
+                        for row in y..(y + tall).min(height) {
+                            alpha[row * width + x..row * width + (x + wide).min(width)].fill(200);
+                        }
+                    }
+                }
+            }
+            let (field, wanted) = (signed_distances(&alpha, width, height), plainly(&alpha, width, height));
+            assert_eq!(field, wanted, "round {round}, {width} by {height}");
+        }
     }
 
     #[test]
