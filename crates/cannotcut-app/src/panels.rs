@@ -137,8 +137,9 @@ impl MediaTab {
 /// What the details panel shows of the selected clip.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) enum DetailsTab {
+    /// What it is: its file, words, place in the frame and way in.
     #[default]
-    Video,
+    Clip,
     Colour,
     Style,
     Audio,
@@ -146,11 +147,11 @@ pub(crate) enum DetailsTab {
 }
 
 impl DetailsTab {
-    const ALL: [DetailsTab; 5] = [Self::Video, Self::Colour, Self::Style, Self::Audio, Self::Speed];
+    const ALL: [DetailsTab; 5] = [Self::Clip, Self::Colour, Self::Style, Self::Audio, Self::Speed];
 
     fn name(self) -> &'static str {
         match self {
-            Self::Video => "Video",
+            Self::Clip => "Clip",
             Self::Colour => "Colour",
             Self::Style => "Style",
             Self::Audio => "Audio",
@@ -647,18 +648,13 @@ impl App {
         )
         .selecting(self.selecting)
         .height(height);
-        // More tracks than room: they scroll up and down, a lane at a time.
-        let tracks = timeline.tracks().len();
-        let most = crate::timeline_panel::most_scrolled(tracks, height);
-        let first = self.tracks_scrolled.min(most);
-        let bar = canvas(crate::lane_bar::LaneBar {
-            tracks,
-            shown: crate::timeline_panel::lanes_shown(height),
-            first,
-        })
-        .width(crate::lane_bar::LANE_BAR_WIDTH)
-        .height(height);
-        row![self.track_headers(height, first, most), bar, panel.scrolled(first)].into()
+        // More tracks than room: they scroll up and down, by whole pixels to stay sharp.
+        let most = crate::timeline_panel::most_scrolled(timeline.tracks().len(), height);
+        let down = self.tracks_scrolled.place().min(most).round();
+        let bar = canvas(crate::lane_bar::LaneBar { scrolled: down, most })
+            .width(crate::lane_bar::LANE_BAR_WIDTH)
+            .height(height);
+        row![bar, self.track_headers(height, down, most), panel.scrolled(down)].into()
     }
 
     /// The button that hides or shows a side panel, at the end of the top bar on its side:
@@ -1117,7 +1113,7 @@ impl App {
         let selected = self.selected_clip().and_then(|id| timeline.clip(id));
         match (self.selected.len(), selected) {
             (1, Some((track, clip, start))) => match self.details_tab {
-                DetailsTab::Video => {
+                DetailsTab::Clip => {
                     let video = timeline
                         .track(track)
                         .is_some_and(|track| track.kind == TrackKind::Video);
@@ -1272,7 +1268,7 @@ impl App {
     /// a way back to the picture as recorded.
     fn grade_controls(&self, clip: &Clip) -> Element<'_, Message> {
         if clip.media.title.is_some() {
-            let about = "Words keep the colour picked for them in the Video tab.";
+            let about = "Words keep the colour picked for them in the Clip tab.";
             return column![
                 section("Colour".to_string()),
                 ui_text(about)
@@ -1579,6 +1575,14 @@ impl App {
         .font(theme::body_font())
         .size(theme::text_size(DETAIL_TEXT_SIZE))
         .padding([4, 8])
+        // The arrow the other lists have, as this opens one too.
+        .icon(iced::widget::text_input::Icon {
+            font: <iced::Renderer as iced::advanced::text::Renderer>::ICON_FONT,
+            code_point: <iced::Renderer as iced::advanced::text::Renderer>::ARROW_DOWN_ICON,
+            size: None,
+            spacing: 8.0,
+            side: iced::widget::text_input::Side::Right,
+        })
         .width(Fill);
         let mut installed_row = column![picker].spacing(4);
         if let Some(name) = installed.as_ref().filter(|_| missing) {

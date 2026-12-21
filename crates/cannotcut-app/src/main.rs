@@ -427,11 +427,10 @@ enum Message {
     Cut,
     /// Put the copied clips in at the playhead.
     Paste,
-    /// This many lanes at the top of the timeline are scrolled out of sight.
-    TracksScrolled(usize),
-    /// The wheel turned over the tracks' buttons: up and down through the tracks, from the
-    /// lanes scrolled past then, as far as the most there were to scroll past.
-    TracksWheel(iced::mouse::ScrollDelta, usize, usize),
+    /// The timeline's lanes are scrolled this far down, in logical pixels.
+    TracksScrolled(f32),
+    /// The wheel turned to go up or down through the tracks, which can be scrolled this far.
+    TracksWheel(iced::mouse::ScrollDelta, f32),
     AddTrack,
     /// Silence a track, or let it be heard again.
     ToggleMute(usize),
@@ -949,10 +948,8 @@ struct App {
     selected: Vec<ClipId>,
     /// Clips copied to paste, the earliest first.
     copied: Vec<copies::Copied>,
-    /// Lanes at the top of the timeline scrolled out of sight, to see the tracks below.
-    tracks_scrolled: usize,
-    /// A touchpad's scrolling over the tracks' buttons that has not made a lane yet.
-    tracks_wheel_rest: f32,
+    /// How far down the timeline's lanes are scrolled, in logical pixels.
+    tracks_scrolled: motion::Glide,
     preview: Option<Preview>,
     /// The timeline frame the viewer shows.
     playhead: i64,
@@ -1286,8 +1283,7 @@ impl App {
             project_folder: None,
             selected: Vec::new(),
             copied: Vec::new(),
-            tracks_scrolled: 0,
-            tracks_wheel_rest: 0.0,
+            tracks_scrolled: motion::Glide::at(0.0),
             preview: None,
             playhead: 0,
             sources: Vec::new(),
@@ -2501,6 +2497,7 @@ impl App {
             }
             Message::MotionFrame => {
                 let now = Instant::now();
+                self.tracks_scrolled.step(now);
                 if let Some(motion) = &self.panel_motion {
                     let along = motion.progress.value(now);
                     let (from, to) = if motion.hiding {
@@ -2908,7 +2905,7 @@ impl App {
             Message::Timeline(action) => match action {
                 Action::Scrub(frame) => return self.move_playhead(frame),
                 Action::View(view) => self.timeline_view = view,
-                Action::Lanes(first) => self.tracks_scrolled = first,
+                Action::Lanes(delta, most) => return self.update(Message::TracksWheel(delta, most)),
                 Action::Select(clips) => self.selected = clips,
                 Action::Preview(edit) => {
                     let mut timeline = self.history.timeline().clone();
@@ -3024,10 +3021,19 @@ impl App {
                     return task;
                 }
             }
-            Message::TracksScrolled(first) => self.tracks_scrolled = first,
-            Message::TracksWheel(delta, first, most) => {
-                let lanes = timeline_panel::wheel_lanes(delta, &mut self.tracks_wheel_rest);
-                self.tracks_scrolled = timeline_panel::scrolled_by(first, lanes, most);
+            Message::TracksScrolled(down) => self.tracks_scrolled = motion::Glide::at(down),
+            Message::TracksWheel(delta, most) => {
+                let from = self.tracks_scrolled.end().min(most);
+                let to = (from + timeline_panel::wheel_down(delta)).clamp(0.0, most);
+                // A touchpad already moves smoothly, and is to be followed closely.
+                match delta {
+                    iced::mouse::ScrollDelta::Pixels { .. } => {
+                        self.tracks_scrolled = motion::Glide::at(to);
+                    }
+                    iced::mouse::ScrollDelta::Lines { .. } => {
+                        self.tracks_scrolled.go(to, Instant::now());
+                    }
+                }
             }
             Message::Paste => {
                 let pasted = copies::paste(self.history.timeline(), &self.copied, self.playhead);
@@ -4640,7 +4646,7 @@ impl App {
             Ok(created) => {
                 self.notice = None;
                 self.selected = created.into_iter().collect();
-                self.details_tab = DetailsTab::Video;
+                self.details_tab = DetailsTab::Clip;
             }
             Err(error) => self.notice = Some(error.to_string()),
         }
@@ -5318,6 +5324,7 @@ impl App {
     /// frame. Buttons ask for their own frames.
     fn moving(&self, now: Instant) -> bool {
         self.panel_motion.is_some()
+            || self.tracks_scrolled.moving()
             || self.drawer_out.moving(now)
             || (self.drawer.is_none() && self.drawer_shown.is_some())
             || self.menu_in.moving(now)
@@ -5991,11 +5998,11 @@ impl App {
 
     /// Buttons beside each lane of the timeline panel, lined up with it: whether its clips
     /// keep together, and whether its sound is heard.
-    /// Lanes scrolled out of sight at the top are left out, as in the panel.
-    fn track_headers(&self, height: f32, first: usize, most: usize) -> Element<'_, Message> {
+    /// Scrolled `down` as the lanes are, out of the `most` they can be.
+    fn track_headers(&self, height: f32, down: f32, most: f32) -> Element<'_, Message> {
         let tracks = self.history.timeline().tracks();
         // The top of the stack is the top lane.
-        let buttons = tracks.enumerate().rev().skip(first).map(|(index, track)| {
+        let buttons = tracks.enumerate().rev().map(|(index, track)| {
             let (magnet_style, magnet_ink, magnet_about): (
                 fn(&Theme, button::Status) -> button::Style,
                 _,
@@ -6038,13 +6045,19 @@ impl App {
         let column = Column::with_children(buttons)
             .spacing(LANE_GAP)
             .padding(iced::Padding {
-                top: RULER_HEIGHT + LANE_GAP,
+                top: LANE_GAP,
                 ..iced::Padding::ZERO
             });
-        let headers = container(column).width(HEADER_WIDTH).height(height).clip(true);
+        // Cut off beside the ruler's bottom, as the lanes are.
+        let lanes = (height - RULER_HEIGHT).max(0.0);
+        let headers = column![
+            iced::widget::space().height(RULER_HEIGHT),
+            lane_bar::Scrolled::new(column, down, HEADER_WIDTH, lanes),
+        ]
+        .width(HEADER_WIDTH);
         // The wheel over the buttons goes up and down through the tracks.
         iced::widget::mouse_area(headers)
-            .on_scroll(move |delta| Message::TracksWheel(delta, first, most))
+            .on_scroll(move |delta| Message::TracksWheel(delta, most))
             .into()
     }
 

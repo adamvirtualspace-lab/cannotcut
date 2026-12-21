@@ -112,6 +112,58 @@ impl Tween {
     }
 }
 
+/// How long a glide takes to cover about two thirds of what is left of its way.
+const GLIDE: f32 = 0.055;
+
+/// A place that follows where it is sent, fast at first and slowing as it arrives; sent on
+/// while still on its way it only goes faster, as when a wheel is turned several notches.
+#[derive(Clone, Copy, Debug)]
+pub struct Glide {
+    at: f32,
+    to: f32,
+    last: Instant,
+}
+
+impl Glide {
+    pub fn at(place: f32) -> Self {
+        Self { at: place, to: place, last: Instant::now() }
+    }
+
+    /// Where it is now, and where it is on its way to.
+    pub fn place(&self) -> f32 {
+        self.at
+    }
+
+    pub fn end(&self) -> f32 {
+        self.to
+    }
+
+    /// Sends it on its way to `to`, starting at `now` if it was standing.
+    pub fn go(&mut self, to: f32, now: Instant) {
+        if !self.moving() {
+            self.last = now;
+        }
+        self.to = to;
+        if !on() {
+            self.at = to;
+        }
+    }
+
+    /// Takes it as far as it gets by `now`.
+    pub fn step(&mut self, now: Instant) {
+        let passed = now.saturating_duration_since(self.last).as_secs_f32();
+        self.last = now;
+        self.at = self.to + (self.at - self.to) * (-passed / GLIDE).exp();
+        if (self.at - self.to).abs() < 0.5 {
+            self.at = self.to;
+        }
+    }
+
+    pub fn moving(&self) -> bool {
+        self.at != self.to
+    }
+}
+
 /// How long the splash of a click shows: a flash.
 pub const SPLASH: Duration = Duration::from_millis(110);
 /// How far apart the strokes of a splash are, round the oval they are spread on; and the
@@ -741,6 +793,26 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for Wipe<'_, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_glide_slows_into_its_place_and_can_be_sent_on() {
+        let start = Instant::now();
+        let mut glide = Glide { at: 0.0, to: 0.0, last: start };
+        glide.last = start;
+        glide.to = 100.0;
+        let after = |ms| start + Duration::from_millis(ms);
+        glide.step(after(30));
+        let first = glide.place();
+        glide.step(after(60));
+        let second = glide.place() - first;
+        assert!(first > second && second > 0.0, "{first} {second}");
+        // Sent on half way there, it never goes back.
+        glide.go(200.0, after(60));
+        glide.step(after(75));
+        assert!(glide.place() >= first + second);
+        glide.step(after(900));
+        assert_eq!((glide.place(), glide.moving()), (200.0, false));
+    }
 
     #[test]
     fn a_tween_eases_from_where_it_is_to_where_it_goes() {
