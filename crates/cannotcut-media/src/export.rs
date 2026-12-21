@@ -1007,6 +1007,9 @@ impl ClipReader {
         if let Some(last) = &self.last {
             self.decoded = last.clone();
             self.convert(picture)?;
+        } else {
+            // What it holds is some other frame's.
+            picture.clear();
         }
         Ok(false)
     }
@@ -1370,6 +1373,18 @@ impl FilmWriter {
     pub fn spare_picture(&self) -> FilmPicture {
         let frame = &self.picture.frame;
         FilmPicture::new(frame.format(), frame.width(), frame.height())
+    }
+
+    /// Puts `picture`, one of [`spare_picture`](Self::spare_picture)'s, in the place of the
+    /// film's own, which is given back to be drawn into again.
+    pub fn swap_picture(&mut self, picture: &mut FilmPicture) -> Result<(), Error> {
+        std::mem::swap(&mut self.picture, picture);
+        // An encoder may still be reading it: then it is given back with memory of its own.
+        let result = unsafe { ffi::av_frame_make_writable(picture.frame.as_mut_ptr()) };
+        if result < 0 {
+            return Err(Error::new("make picture", ffmpeg::Error::from(result)));
+        }
+        Ok(())
     }
 
     /// Encodes the picture as frame `index` of the film.

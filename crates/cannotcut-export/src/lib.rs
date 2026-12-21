@@ -1,6 +1,7 @@
 //! Export for cannotcut: a timeline made into an MP4 film, picture by picture with its sound,
 //! on a thread of its own, at the size and quality asked for.
 
+mod awake;
 mod choices;
 mod fonts;
 mod shape;
@@ -15,6 +16,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -25,6 +27,8 @@ use cannotcut_timeline::{Affine, ClipId, Drawn, Grade, Shot, Timeline, Title, sh
 const SAMPLE_RATE: u32 = 48_000;
 /// Sound is mixed this many samples at a time.
 const CHUNK: usize = 1024;
+/// Pictures drawn while others are encoded.
+const PICTURES_AHEAD: usize = 2;
 /// How often progress is reported.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// Clips whose readers are kept open, for timelines that go back and forth between them; and
@@ -127,6 +131,7 @@ fn run(
     sink: &mut dyn FnMut(Event),
 ) -> Result<Summary, String> {
     let began = Instant::now();
+    let _awake = awake::Awake::keep();
     let total = timeline.duration();
     if total == 0 {
         return Err("there is nothing on the timeline to export".to_string());
@@ -182,7 +187,7 @@ fn make(
     film: FilmFormat,
     cancelled: &AtomicBool,
     sink: &mut dyn FnMut(Event),
-    locate: &dyn Fn(&Shot) -> Result<PathBuf, String>,
+    locate: &(dyn Fn(&Shot) -> Result<PathBuf, String> + Sync),
 ) -> Result<(), String> {
     let mut writer = FilmWriter::create(path, film).map_err(|error| error.to_string())?;
     sink(Event::Started {
@@ -194,36 +199,63 @@ fn make(
     let rate = timeline.rate();
     let mut mixer = Mixer::new(timeline.clone(), 0, SAMPLE_RATE, folder.map(Path::to_path_buf));
     let mut sound = vec![0.0; CHUNK * CHANNELS];
-    let mut composer = Composer::new(timeline, locate, writer.picture(), true);
     let mut reported = Instant::now();
-    for index in 0..total {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err("cancelled".to_string());
+    // Pictures are drawn on a thread of their own while this one encodes those before them.
+    // They go round: drawn, encoded, and back to be drawn into again.
+    thread::scope(|scope| -> Result<(), String> {
+        let (drawn_to, drawn) = mpsc::channel();
+        let (empty_to, empty) = mpsc::channel();
+        for _ in 0..PICTURES_AHEAD {
+            let _ = empty_to.send(writer.spare_picture());
         }
-        composer.draw(index, writer.picture())?;
-        writer.write_picture(index).map_err(|error| error.to_string())?;
+        let like = writer.spare_picture();
+        thread::Builder::new()
+            .name("cannotcut-draw".to_string())
+            .spawn_scoped(scope, move || {
+                let mut composer = Composer::new(timeline, locate, &like, true);
+                // Either channel ends when the export does, early or not.
+                for (index, mut picture) in (0..total).zip(empty) {
+                    let result = composer.draw(index, &mut picture).map(|()| picture);
+                    let failed = result.is_err();
+                    if drawn_to.send(result).is_err() || failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(|error| format!("start drawing: {error}"))?;
+        for index in 0..total {
+            if cancelled.load(Ordering::Relaxed) {
+                return Err("cancelled".to_string());
+            }
+            let mut picture: FilmPicture =
+                drawn.recv().map_err(|_| "drawing the pictures stopped".to_string())??;
+            writer.swap_picture(&mut picture).map_err(|error| error.to_string())?;
+            let _ = empty_to.send(picture);
+            writer.write_picture(index).map_err(|error| error.to_string())?;
 
-        // The sound up to the end of this frame.
-        let until = frame_to_sample(index + 1, rate, SAMPLE_RATE);
-        while mixer.position() < until && !mixer.finished() {
-            let wanted = ((until - mixer.position()) as usize).min(CHUNK);
-            let count = mixer.mix(&mut sound[..wanted * CHANNELS]);
-            writer
-                .write_sound(&sound[..count * CHANNELS])
-                .map_err(|error| error.to_string())?;
-            if let Some(problem) = mixer.problem.take() {
-                return Err(problem);
+            // The sound up to the end of this frame.
+            let until = frame_to_sample(index + 1, rate, SAMPLE_RATE);
+            while mixer.position() < until && !mixer.finished() {
+                let wanted = ((until - mixer.position()) as usize).min(CHUNK);
+                let count = mixer.mix(&mut sound[..wanted * CHANNELS]);
+                writer
+                    .write_sound(&sound[..count * CHANNELS])
+                    .map_err(|error| error.to_string())?;
+                if let Some(problem) = mixer.problem.take() {
+                    return Err(problem);
+                }
+            }
+
+            if reported.elapsed() >= PROGRESS_EVERY {
+                reported = Instant::now();
+                sink(Event::Progress {
+                    done: index + 1,
+                    total,
+                });
             }
         }
-
-        if reported.elapsed() >= PROGRESS_EVERY {
-            reported = Instant::now();
-            sink(Event::Progress {
-                done: index + 1,
-                total,
-            });
-        }
-    }
+        Ok(())
+    })?;
     sink(Event::Progress { done: total, total });
     writer.finish().map_err(|error| error.to_string())
 }
