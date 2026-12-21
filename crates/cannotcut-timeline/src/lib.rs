@@ -30,9 +30,10 @@ pub use grade::{
     Setting, Wheel, hue_color,
 };
 pub use model::{
-    Clip, ClipId, Extras, FrameRange, Item, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
+    CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MOST_VOLUME, Media, Rate, SPEEDS, Timeline, Track,
+    TrackKind, VolumeProperty,
 };
-pub use nest::{Nested, Projects, Shot, Sound, frame_to_sample};
+pub use nest::{Nested, Projects, Shot, Sound, Swell, frame_to_sample};
 pub use transform::{Affine, Framing, Key, Keyed, Keyframes, Property, Transform, transform_at};
 pub use style::{
     Aim, Drawn, Line, MOST_DISTANCE, MOST_RADIUS, MOST_WIDTH, Shadow, Style, StyleProperty,

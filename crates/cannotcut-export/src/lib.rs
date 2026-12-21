@@ -21,8 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cannotcut_audio::{Mixer, frame_to_sample};
-use cannotcut_media::{CHANNELS, ClipReader, FilmFormat, FilmPicture, FilmWriter, picture_size};
-use cannotcut_timeline::{Affine, ClipId, Drawn, Grade, Shot, Timeline, Title, shadow_offset};
+use cannotcut_media::{CHANNELS, ClipReader, FilmFormat, FilmPicture, FilmWriter, fit, picture_size};
+use cannotcut_timeline::{Affine, ClipId, Drawn, Framing, Grade, Shot, Timeline, Title, shadow_offset};
 
 const SAMPLE_RATE: u32 = 48_000;
 /// Sound is mixed this many samples at a time.
@@ -141,14 +141,19 @@ fn run(
             .ok_or_else(|| format!("the media of \"{}\" is missing", shot.clip.name))
     };
 
-    // The film takes its shape from the first clip on the main track, as the project's
-    // pictures were first seen; inside a nested project if that is what it plays.
-    let first = timeline
-        .first_shot()
-        .ok_or_else(|| "there are no clips with media on the timeline".to_string())?;
-    let first_path = locate(&first)?;
-    let source =
-        picture_size(&first_path).map_err(|error| format!("{}: {error}", first.clip.name))?;
+    // Without a canvas chosen the film takes its shape from the first clip on the main track,
+    // as the project's pictures were first seen; inside a nested project if that is what it
+    // plays.
+    let source = match timeline.canvas() {
+        Some(canvas) => canvas,
+        None => {
+            let first = timeline
+                .first_shot()
+                .ok_or_else(|| "there are no clips with media on the timeline".to_string())?;
+            let first_path = locate(&first)?;
+            picture_size(&first_path).map_err(|error| format!("{}: {error}", first.clip.name))?
+        }
+    };
     let rate = timeline.rate();
     let (width, height) = options.resolution.film_size(source);
     let film = FilmFormat {
@@ -260,6 +265,25 @@ fn make(
     writer.finish().map_err(|error| error.to_string())
 }
 
+/// The size to read a clip's pictures at when `framing` shows them larger than they fit inside a
+/// film of `film` pixels: about as large as they are seen, and no larger than the `source` is.
+/// None when fitted is large enough. It goes in steps, so a clip growing by keyframes is not read
+/// at another size for every frame.
+fn larger_than_fitted(framing: &Framing, film: (u32, u32), source: (u32, u32)) -> Option<(u32, u32)> {
+    let fitted = fit(source.0, source.1, film.0, film.1);
+    let Affine([across_x, across_y, up_x, up_y, ..]) = framing.corners(film, fitted);
+    let (width, height) = (film.0 as f32, film.1 as f32);
+    let across = (across_x * width).hypot(across_y * height) / fitted.0 as f32;
+    let up = (up_x * width).hypot(up_y * height) / fitted.1 as f32;
+    let seen = (across.max(up) * 4.0 - 0.01).ceil() / 4.0;
+    if seen <= 1.0 || source.0 <= fitted.0 {
+        return None;
+    }
+    let scaled = |side: u32| ((side as f32 * seen).min(16_384.0) as u32) & !1;
+    let size = (scaled(fitted.0), scaled(fitted.1));
+    Some(if size.0 >= source.0 { (source.0 & !1, source.1 & !1) } else { size })
+}
+
 /// A frame of a timeline drawn on its own, as the film would show it.
 pub struct Still {
     pub width: u32,
@@ -277,12 +301,13 @@ pub fn still(timeline: &Timeline, folder: Option<&Path>, frame: i64, longest: u3
         shot.file(folder)
             .ok_or_else(|| format!("the media of \"{}\" is missing", shot.clip.name))
     };
-    let source = match timeline.first_shot() {
-        Some(first) => {
+    let source = match (timeline.canvas(), timeline.first_shot()) {
+        (Some(canvas), _) => canvas,
+        (None, Some(first)) => {
             let path = locate(&first)?;
             picture_size(&path).map_err(|error| format!("{}: {error}", first.clip.name))?
         }
-        None => (1920, 1080),
+        (None, None) => (1920, 1080),
     };
     let shrink = (longest.max(16) as f32 / source.0.max(source.1).max(1) as f32).min(1.0);
     let size = |side: u32| (side as f32 * shrink).round() as u32;
@@ -306,6 +331,8 @@ struct Composer<'a> {
     readers: Vec<(Vec<ClipId>, ClipReader)>,
     /// Where a layer is drawn before it is laid over the frame's picture.
     spare: FilmPicture,
+    /// The same for a clip scaled up, larger than the film so that it stays sharp.
+    large: Option<FilmPicture>,
     /// Text clips' words, drawn once each, with how much of each pixel they cover and, once
     /// asked for, how far each is from the edge of the letters; the one used last at the end.
     titles: Vec<DrawnTitle>,
@@ -332,6 +359,7 @@ impl<'a> Composer<'a> {
             hardware,
             readers: Vec::new(),
             spare: like.blank_like(),
+            large: None,
             titles: Vec::new(),
             tables: GradeTables::default(),
             film_size,
@@ -440,7 +468,16 @@ impl<'a> Composer<'a> {
                 }
             };
             let frame = shot.media_frame.max(0) as u64;
-            let spare = &mut self.spare;
+            let larger = if plain { None } else { larger_than_fitted(&shot.framing, film_size, reader.size()) };
+            let spare = match larger {
+                Some(size) => {
+                    if self.large.as_ref().is_none_or(|large| large.size() != size) {
+                        self.large = Some(self.spare.blank_sized(size.0, size.1));
+                    }
+                    self.large.as_mut().expect("just made")
+                }
+                None => &mut self.spare,
+            };
             let drawn_into = if plain { &mut *picture } else { &mut *spare };
             // Past the end of its media a clip shows its last picture, which stays drawn.
             reader
@@ -575,6 +612,24 @@ fn paint_style(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cannotcut_timeline::Transform;
+
+    #[test]
+    fn a_clip_scaled_up_is_read_as_large_as_it_is_seen() {
+        let scaled = |scale: f32| {
+            let transform = Transform { scale_x: scale, scale_y: scale, ..Transform::IDENTITY };
+            Framing(vec![transform], Grade::NEUTRAL, Drawn::default())
+        };
+        let (portrait, uhd) = ((1080, 1920), (3840, 2160));
+        // Fitted inside, or smaller, as large as the film needs.
+        assert_eq!(larger_than_fitted(&scaled(1.0), portrait, uhd), None);
+        assert_eq!(larger_than_fitted(&scaled(0.4), portrait, uhd), None);
+        // Filling a portrait film: 3.16 times as large, read a step above that.
+        assert_eq!(larger_than_fitted(&scaled(3.16), portrait, uhd), Some((3510, 1968)));
+        // Never larger than it was recorded, nor when that is no larger than it fits.
+        assert_eq!(larger_than_fitted(&scaled(5.0), portrait, uhd), Some(uhd));
+        assert_eq!(larger_than_fitted(&scaled(2.0), (1920, 1080), (1920, 1080)), None);
+    }
 
     #[test]
     fn a_grade_gets_its_table_the_second_time_it_is_met() {

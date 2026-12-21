@@ -1,6 +1,8 @@
 //! Text clips drawn: a title's words as a frame-sized picture with a see-through plane, the same
 //! for the viewer and the film.
 
+use std::ops::Range;
+
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
 use cannotcut_timeline::{Pose, Title, UnitLook};
 
@@ -44,15 +46,14 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
     // The lines are spaced as the title's own face spaces them.
     let primary = faces[0].1.clone();
     let scaled = primary.as_scaled(px);
-    let lines: Vec<&str> = title.text.split('\n').collect();
     let line_height = scaled.height() + scaled.line_gap();
-    let block = line_height * lines.len() as f32 - scaled.line_gap();
-    let mut baseline = (height as f32 - block) / 2.0 + scaled.ascent();
-    let mut laid = Vec::new();
+    let widest = title.wrap.map(|wrap| wrap * width as f32);
+    // Laid out once to measure, each row from 0; then where they go.
+    let mut rows: Vec<Vec<(usize, usize, GlyphId, f32, f32)>> = Vec::new();
     let mut character = 0;
-    for line in lines {
-        // Laid out once to measure, then again where it goes.
+    for line in title.text.split('\n') {
         let mut glyphs = Vec::new();
+        let mut blank = Vec::new();
         let mut caret = 0.0;
         let mut previous: Option<(usize, GlyphId)> = None;
         for letter in line.chars() {
@@ -64,16 +65,32 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
                 {
                     caret += font.kern(previous, id);
                 }
-                glyphs.push((character, face, id, caret));
-                caret += font.h_advance(id);
+                let end = caret + font.h_advance(id);
+                glyphs.push((character, face, id, caret, end));
+                blank.push(letter.is_whitespace());
+                caret = end;
                 previous = Some((face, id));
             }
             character += 1;
         }
         // The line's end.
         character += 1;
-        let left = (width as f32 - caret) / 2.0;
-        laid.extend(glyphs.into_iter().map(|(character, face, id, x)| Laid {
+        match widest {
+            None => rows.push(glyphs),
+            Some(widest) => {
+                let spans: Vec<(f32, f32)> = glyphs.iter().map(|(.., start, end)| (*start, *end)).collect();
+                rows.extend(wrapped(&spans, &blank, widest).into_iter().map(|row| glyphs[row].to_vec()));
+            }
+        }
+    }
+    let block = line_height * rows.len() as f32 - scaled.line_gap();
+    let mut baseline = (height as f32 - block) / 2.0 + scaled.ascent();
+    let mut laid = Vec::new();
+    for row in rows {
+        let start = row.first().map_or(0.0, |(.., start, _)| *start);
+        let end = row.last().map_or(0.0, |(.., end)| *end);
+        let left = (width as f32 - (end - start)) / 2.0 - start;
+        laid.extend(row.into_iter().map(|(character, face, id, x, _)| Laid {
             character,
             face,
             id,
@@ -181,6 +198,65 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         chroma: [cb, cr].repeat(pixels / 4),
         alpha,
     }
+}
+
+/// The rows a line is broken into to stay within `widest`: which of its letters are in each, the
+/// spaces between rows in none. `spans` is where each letter starts and ends, `blank` which are
+/// spaces. The rows are made about as long as each other, so no last word is left on its own.
+fn wrapped(spans: &[(f32, f32)], blank: &[bool], widest: f32) -> Vec<Range<usize>> {
+    let rows = broken(spans, blank, widest);
+    if rows.len() < 2 {
+        return rows;
+    }
+    // The narrowest that takes no more rows; not so narrow that a word would be cut.
+    let words = spans.iter().zip(blank).collect::<Vec<_>>();
+    let longest = words
+        .split(|(_, blank)| **blank)
+        .filter_map(|word| Some(word.last()?.0.1 - word.first()?.0.0))
+        .fold(0.0f32, f32::max);
+    let (mut low, mut high) = (longest.min(widest), widest);
+    for _ in 0..12 {
+        let middle = (low + high) / 2.0;
+        if broken(spans, blank, middle).len() <= rows.len() {
+            high = middle;
+        } else {
+            low = middle;
+        }
+    }
+    broken(spans, blank, high)
+}
+
+/// The rows of [`wrapped`], each as long as `widest` lets it be. A word wider than that is cut.
+fn broken(spans: &[(f32, f32)], blank: &[bool], widest: f32) -> Vec<Range<usize>> {
+    let mut rows = Vec::new();
+    let mut start = 0;
+    let mut at = 0;
+    // Where the row can end: before the last space met, once there is a word before it.
+    let mut end = None;
+    while at < spans.len() {
+        if blank[at] {
+            if at == start {
+                // A row does not start with the space it was broken at.
+                start += if rows.is_empty() { 0 } else { 1 };
+            } else if !blank[at - 1] {
+                end = Some(at);
+            }
+        } else if spans[at].1 - spans[start].0 > widest && at > start {
+            let row_end = end.take().unwrap_or(at);
+            rows.push(start..row_end);
+            start = row_end;
+            while start < spans.len() && blank[start] {
+                start += 1;
+            }
+            at = start;
+            continue;
+        }
+        at += 1;
+    }
+    if start < spans.len() || rows.is_empty() {
+        rows.push(start..spans.len());
+    }
+    rows
 }
 
 /// The face among `faces` that has `letter`, and its glyph: the title's own face when it has
@@ -383,6 +459,51 @@ mod tests {
         assert!((140..180).any(|x| covered(x, 90) == 255));
         // White, in limited range.
         assert_eq!((picture.luma[0], picture.chroma[0], picture.chroma[1]), (235, 128, 128));
+    }
+
+    /// `text` as letters a tenth wide each, broken into rows no wider than `widest`.
+    fn rows_of(text: &str, widest: f32) -> Vec<&str> {
+        let spans: Vec<(f32, f32)> = (0..text.len()).map(|at| (at as f32 / 10.0, (at + 1) as f32 / 10.0)).collect();
+        let blank: Vec<bool> = text.chars().map(char::is_whitespace).collect();
+        wrapped(&spans, &blank, widest).into_iter().map(|row| &text[row]).collect()
+    }
+
+    #[test]
+    fn long_lines_go_on_in_the_next_about_as_long_as_each_other() {
+        assert_eq!(rows_of("short enough", 2.0), ["short enough"]);
+        // Filled up, the second row would be "road" alone.
+        assert_eq!(rows_of("so dinner was just across the road", 3.05), ["so dinner was just", "across the road"]);
+        assert_eq!(rows_of("one two  three", 0.65), ["one", "two", "three"]);
+        // A word too long for a row is cut; the rest is not.
+        assert_eq!(rows_of("a aaaaaaaa b", 0.45), ["a", "aaaa", "aaaa", "b"]);
+        assert_eq!(rows_of("", 1.0), [""]);
+        assert_eq!(rows_of("trailing ", 0.85), ["trailing "]);
+    }
+
+    #[test]
+    fn words_stay_within_the_width_they_wrap_to() {
+        let mut title = Title::new("she was already waiting right at the exit");
+        let (width, height) = (270, 480);
+        let across = |title: &Title| {
+            let alpha = draw_title(title, (width, height)).alpha;
+            let inked = |x: usize| (0..height as usize).any(|y| alpha[y * width as usize + x] > 0);
+            let columns: Vec<usize> = (0..width as usize).filter(|x| inked(*x)).collect();
+            (columns[0], *columns.last().unwrap())
+        };
+        title.size = 0.05;
+        title.wrap = Some(0.6);
+        let (left, right) = across(&title);
+        assert!(right - left <= 162 + 2, "{left} to {right}");
+        // In the middle, as a line on its own is.
+        assert!((left as i64 - (269 - right as i64)).abs() <= 3, "{left} to {right}");
+        // Lines as they are written when it does not wrap: this one runs off the frame.
+        title.wrap = None;
+        title.size = 0.08;
+        assert_eq!(across(&title), (0, 269));
+        // A line that fits is drawn as it is without wrapping.
+        let short = Title { text: "hello".to_string(), wrap: Some(0.9), ..title.clone() };
+        let plain = Title { wrap: None, ..short.clone() };
+        assert_eq!(draw_title(&short, (width, height)).alpha, draw_title(&plain, (width, height)).alpha);
     }
 
     #[test]

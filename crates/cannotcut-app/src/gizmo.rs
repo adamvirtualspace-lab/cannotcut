@@ -30,7 +30,7 @@ const SHADOW: Color = Color::from_rgba(0.0, 0.0, 0.0, 0.55);
 /// Turning with Shift held goes in steps this big, in degrees.
 const ROTATE_STEP: f32 = 15.0;
 /// The most a picture is scaled up to by its handles, as by its sliders.
-pub const MOST_SCALE: f32 = 4.0;
+pub const MOST_SCALE: f32 = 10.0;
 
 /// The selected clip's picture as it is on screen: in a frame of `frame` pixels' shape, a
 /// picture of `picture` pixels' shape placed by `transform`.

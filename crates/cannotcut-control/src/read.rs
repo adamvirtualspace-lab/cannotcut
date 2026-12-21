@@ -59,6 +59,7 @@ pub fn project(host: &dyn Host) -> Value {
         "duration_frames": timeline.duration(),
         "duration_seconds": seconds(timeline, timeline.duration()),
         "light_angle": timeline.light(),
+        "canvas": timeline.canvas().map_or_else(|| json!("from the first clip"), |(width, height)| json!([width, height])),
         "tracks": tracks,
         "notes": "Times are in frames of the project. Track 0 is the bottom (main) track; higher tracks cover lower ones. Clips are named by their number.",
     })
@@ -118,7 +119,7 @@ fn clip_brief(clip: &Clip, start: i64, track: TrackKind) -> Value {
     if clip.speed != 1.0 {
         has.push("speed");
     }
-    if clip.volume != 1.0 {
+    if clip.volume != 1.0 || !clip.volume_keys.is_empty() {
         has.push("volume");
     }
     if !has.is_empty() {
@@ -157,6 +158,10 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     keys_of(&clip.style_keys, "style", clip, start, &mut keys);
     keys_of(&clip.grade_keys, "colour", clip, start, &mut keys);
     keys_of(&clip.animation_keys, "text", clip, start, &mut keys);
+    if let Some(volume) = clip.volume_keys.value().get("volume").and_then(Value::as_array) {
+        let at_frames = volume.iter().filter_map(|key| Some(json!([start + clip.offset_of(key.get(0)?.as_i64()?), key.get(1)?])));
+        keys.insert("volume".to_string(), Value::Array(at_frames.collect()));
+    }
     value["keyframes"] = Value::Object(keys);
     value["notes"] = json!(
         "Keyframes are [frame, value] pairs at frames of the project. A keyed number goes by its keyframes, not by the value set on the clip."
@@ -288,6 +293,7 @@ pub fn options(topic: &str) -> Result<Value, String> {
                     "missing_characters": "a character the face lacks (an arrow, a tick, another script) is drawn from an installed face that has it",
                     "size": format!("height of a line as a share of the frame's height, {} to {}", Title::SIZES.start(), Title::SIZES.end()),
                     "color": "\"#rrggbb\" or \"#rrggbbaa\"",
+                    "wrap": format!("the width lines are kept within, as a share of the frame's width, {} to {} ({} for new text); longer lines go on in the next, evenly. 0 leaves them as they are written", Title::WRAPS.start(), Title::WRAPS.end(), Title::DEFAULT_WRAP),
                 },
                 "animation": {
                     "slots": "in (coming in: each unit starts as the animator says and ends at rest), out (going out: from rest to as it says), loop (swinging while shown)",
@@ -299,7 +305,7 @@ pub fn options(topic: &str) -> Result<Value, String> {
                     "presets": presets,
                 },
                 "keyable_numbers": keyable,
-                "set_with": "add_text, set_clip (words, font, size, colour), set_text_animation; keyframes as \"text.<slot>_<number>\"",
+                "set_with": "add_text, set_clip (words, font, size, colour, wrap), set_text_animation; keyframes as \"text.<slot>_<number>\"",
             }),
         );
     }

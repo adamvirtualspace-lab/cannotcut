@@ -164,6 +164,11 @@ impl FilmPicture {
         Self::new(self.frame.format(), self.frame.width(), self.frame.height())
     }
 
+    /// A black picture of this one's form, `width` by `height` (each made even).
+    pub fn blank_sized(&self, width: u32, height: u32) -> Self {
+        Self::new(self.frame.format(), (width & !1).max(2), (height & !1).max(2))
+    }
+
     /// Its width and height in pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.frame.width(), self.frame.height())
@@ -506,8 +511,8 @@ impl FilmPicture {
     /// to -1 to 1 across the frame, y up; see `Transform::corners`), and seen as much as
     /// `opacity` says, 0 to 1; with `mask`, as much as it gives at each point of the frame (-1
     /// to 1 across it, y up), 0 to 1; with `wash` (red, green and blue, 0 to 1, and how much),
-    /// its colours gone that far towards that one. Both pictures are the film's size and
-    /// format.
+    /// its colours gone that far towards that one. The layer can be of another size than this
+    /// picture, which is the film's; their formats are the same.
     pub fn lay_over(
         &mut self,
         layer: &FilmPicture,
@@ -942,6 +947,11 @@ impl ClipReader {
         })
     }
 
+    /// The size its pictures are recorded at.
+    pub fn size(&self) -> (u32, u32) {
+        (self.decoder.width(), self.decoder.height())
+    }
+
     /// Whether its pictures have see-through parts.
     pub fn has_alpha(&self) -> bool {
         self.alpha
@@ -1249,7 +1259,7 @@ impl Drop for ClipReader {
 }
 
 /// The largest even size with the source's shape that fits inside the film's.
-fn fit(width: u32, height: u32, out_width: u32, out_height: u32) -> (u32, u32) {
+pub fn fit(width: u32, height: u32, out_width: u32, out_height: u32) -> (u32, u32) {
     let (width, height) = (u64::from(width.max(1)), u64::from(height.max(1)));
     let (out_width, out_height) = (u64::from(out_width), u64::from(out_height));
     let (fit_width, fit_height) = if width * out_height > height * out_width {

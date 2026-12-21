@@ -121,12 +121,14 @@ impl Mixer {
                 }
             };
             let offset = (first - from) as usize * CHANNELS;
-            let gain = sound.gain;
+            // How loud each of these samples is: the same for all unless keyframes change it.
+            let (gain, swelling) = (sound.gain, !sound.swells.is_empty());
+            let loud = |sample: usize| if swelling { sound.gain_at(first + sample as i64) } else { gain };
             if sound.speed != 1.0 {
                 let heard = (last - first) as usize;
                 let playing = &mut self.voices[voice];
                 if let Err(problem) = resampled(playing, sound.speed, heard, |at, value| {
-                    out[offset + at] += value * gain;
+                    out[offset + at] += value * loud(at / CHANNELS);
                 }) {
                     self.problem = Some(format!("{}: {problem}", sound.name));
                     self.silent.push(sound.key.clone());
@@ -142,8 +144,12 @@ impl Mixer {
                 self.voices.remove(voice);
                 continue;
             }
-            for (mixed, sample) in out[offset..offset + samples].iter_mut().zip(&self.scratch) {
-                *mixed += sample * gain;
+            let mixed = out[offset..offset + samples].chunks_exact_mut(CHANNELS);
+            for (at, (mixed, heard)) in mixed.zip(self.scratch.chunks_exact(CHANNELS)).enumerate() {
+                let gain = loud(at);
+                for (mixed, value) in mixed.iter_mut().zip(heard) {
+                    *mixed += value * gain;
+                }
             }
         }
         self.voices.retain(|voice| voice.end > to);
@@ -203,7 +209,59 @@ fn resampled(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cannotcut_timeline::Rate;
+    use cannotcut_timeline::{Edit, Keyframes, Media, NewClip, Placement, Rate, VolumeProperty};
+    use std::sync::Arc;
+
+    /// A second of stereo sound at 48 kHz, every sample a quarter of the loudest.
+    fn steady_wav(path: &std::path::Path) {
+        let samples: Vec<u8> = [8192i16; 2 * 48_000].iter().flat_map(|value| value.to_le_bytes()).collect();
+        let mut file = Vec::new();
+        file.extend(b"RIFF");
+        file.extend((36 + samples.len() as u32).to_le_bytes());
+        file.extend(b"WAVEfmt ");
+        file.extend(16u32.to_le_bytes());
+        file.extend([1u16, 2].iter().flat_map(|value| value.to_le_bytes()));
+        file.extend([48_000u32, 192_000].iter().flat_map(|value| value.to_le_bytes()));
+        file.extend([4u16, 16].iter().flat_map(|value| value.to_le_bytes()));
+        file.extend(b"data");
+        file.extend((samples.len() as u32).to_le_bytes());
+        file.extend(samples);
+        std::fs::write(path, file).unwrap();
+    }
+
+    #[test]
+    fn a_keyed_volume_is_heard_as_it_changes() {
+        let path = std::env::temp_dir().join(format!("cannotcut-swell-{}.wav", std::process::id()));
+        steady_wav(&path);
+        let rate = Rate::new(25, 1);
+        for speed in [1.0, 0.5] {
+            let mut timeline = Timeline::new("test", rate);
+            let media = Arc::new(Media::from_path(&path, rate, 25));
+            let clip = NewClip { name: "a".to_string(), media, source_start: 0, duration: 25 };
+            let place = Edit::Place { track: 0, at: 0, clip, mode: Placement::Insert };
+            let clip = timeline.apply(&place).unwrap().unwrap();
+            timeline.apply(&Edit::SetSpeed { clip, speed }).unwrap();
+            // From silent at the start of the media to four times as loud on its frame 20.
+            let mut keyframes = Keyframes::default();
+            keyframes.put(VolumeProperty, 0, 0.0);
+            keyframes.put(VolumeProperty, 20, 4.0);
+            timeline.apply(&Edit::SetVolumeKeys { clip, keyframes }).unwrap();
+            let mut mixer = Mixer::new(timeline, 0, 48_000, None);
+            // In pieces of an odd size, as they are asked for.
+            let mut heard = Vec::new();
+            let mut piece = [0.0; 2 * 1021];
+            while !mixer.finished() {
+                let count = mixer.mix(&mut piece);
+                heard.extend(piece[..count * 2].chunks_exact(2).map(|pair| pair[0]));
+            }
+            assert_eq!(mixer.problem, None);
+            let whole = (20.0 * 1920.0 / speed) as usize;
+            for (at, wanted) in [(whole / 4, 0.25), (whole / 2, 0.5), (whole, 1.0), (whole + 2000, 1.0)] {
+                assert!((heard[at] - wanted).abs() < 0.003, "{speed}: {} at {at}, not {wanted}", heard[at]);
+            }
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn frames_start_on_the_sample_they_are_heard_on() {

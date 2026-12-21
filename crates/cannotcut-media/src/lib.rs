@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 pub use audio::{AudioReader, CHANNELS, Waveform};
 pub use export::{
-    AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, picture_size,
+    AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, fit, picture_size,
     probe,
 };
 pub use spread::spread;

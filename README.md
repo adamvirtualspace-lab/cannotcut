@@ -41,13 +41,15 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Animate any of those with keyframes, each on its own
 - Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
-- Add text titles, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
+- Add text titles that wrap by themselves, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
 - Set text in any font installed on your PC; arrows, ticks and other symbols a font lacks come from one that has them
 - Speed clips up or slow them down (0.1× to 10×)
+- Set how loud each clip is, up to 400%, and key it to fade or to dip music under talk
 - Grade colour: exposure, shadows to highlights, hue and vibrance, HSL per colour, lift/gamma/gain wheels and curves, plus blur, sharpen and vignette; every slider keyable
 - Start from a ready-made look: black & white, warm, cool, vivid, faded, film or dream
 
 **Finish**
+- Pick the canvas (16:9, 9:16, 4:5, 1:1 or any size) and scale landscape clips to fill a portrait film; they stay sharp
 - Export to MP4, up to 4K
 - Save projects as `.otio` files, which other editors can open too
 

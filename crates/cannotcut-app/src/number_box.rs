@@ -24,6 +24,10 @@ pub enum NumberKey {
     Style(StyleProperty),
     Text(TextProperty),
     TitleSize,
+    TitleWrap,
+    Volume,
+    CanvasWidth,
+    CanvasHeight,
     Speed,
     TransitionLength,
     Softness,
@@ -48,9 +52,9 @@ impl NumberKey {
                 Field::Duration | Field::Rotation => 1.0,
                 _ => 100.0,
             },
-            Self::TitleSize | Self::Softness | Self::Flash => 100.0,
+            Self::TitleSize | Self::TitleWrap | Self::Volume | Self::Softness | Self::Flash => 100.0,
             Self::TransitionBlur => 100.0 / MOST_BLUR,
-            Self::Speed | Self::TransitionLength | Self::Light => 1.0,
+            Self::Speed | Self::TransitionLength | Self::Light | Self::CanvasWidth | Self::CanvasHeight => 1.0,
         }
     }
 }

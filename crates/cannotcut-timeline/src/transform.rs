@@ -197,6 +197,11 @@ impl Framing {
         })
     }
 
+    /// How many times as large as fitted the picture is shown, across or up, whichever is more.
+    pub fn enlarged(&self) -> f32 {
+        self.0.iter().map(|transform| transform.scale_x.max(transform.scale_y)).product()
+    }
+
     /// How much of the picture is seen: what all its clips let through.
     pub fn opacity(&self) -> f32 {
         self.0.iter().map(|transform| transform.opacity).product()

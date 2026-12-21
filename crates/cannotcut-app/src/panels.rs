@@ -1123,7 +1123,7 @@ impl App {
                         .is_some_and(|track| track.kind == TrackKind::Video);
                     self.clip_details(clip, start, video)
                 }
-                DetailsTab::Audio => self.clip_sound(track),
+                DetailsTab::Audio => self.clip_sound(clip, track),
                 DetailsTab::Speed => self.speed_controls(clip),
                 DetailsTab::Colour => self.grade_controls(clip),
                 DetailsTab::Style => self.style_controls(clip),
@@ -1616,6 +1616,32 @@ impl App {
         let slider = iced::widget::slider(Title::SIZES, size, Message::TitleSizeChanged)
             .step(0.005_f32)
             .on_release(Message::TitleSizeReleased);
+        // As its slider is dragged, like the size.
+        let wrap = self
+            .title_drag
+            .as_ref()
+            .and_then(|_| self.preview.as_ref())
+            .and_then(|preview| preview.timeline.clip(self.selected_clip()?))
+            .and_then(|(_, clip, _)| clip.media.title.as_ref().map(|title| title.wrap))
+            .unwrap_or(title.wrap);
+        let switch = hint(
+            button(ui_text(if wrap.is_some() { "On" } else { "Off" }).size(theme::text_size(DETAIL_TEXT_SIZE)))
+                .padding([4, 8])
+                .style(if wrap.is_some() { theme::on } else { theme::normal })
+                .on_press(Message::TitleWrapSet(wrap.is_none())),
+            "Whether long lines go on in the next, kept within this much of the frame's width",
+        );
+        let mut wrap_row = row![label("Wrap"), switch].spacing(8).align_y(Center);
+        if let Some(width) = wrap {
+            wrap_row = wrap_row
+                .push(
+                    iced::widget::slider(Title::WRAPS, width, Message::TitleWrapChanged)
+                        .step(0.01_f32)
+                        .on_release(Message::TitleSizeReleased),
+                )
+                .push(number_box(NumberKey::TitleWrap, format!("{:.0}%", width * 100.0), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH));
+        }
+        let wrap = wrap_row;
         let swatches = TITLE_COLORS.map(|color| {
             let [red, green, blue, _] = color;
             let face = Color::from_rgb8(red, green, blue);
@@ -1647,6 +1673,7 @@ impl App {
             ]
             .spacing(8)
             .align_y(Center),
+            wrap,
             row![label("Colour"), Row::with_children(swatches).spacing(6)]
                 .spacing(8)
                 .align_y(Center),
@@ -1923,6 +1950,10 @@ impl App {
         let reset = button(theme::display("Reset"))
             .style(theme::normal)
             .on_press_maybe((!untouched).then_some(Message::TransformReset));
+        let fill = hint(
+            button(theme::display("Fill")).style(theme::normal).on_press(Message::FillFrame),
+            "Make it just large enough to fill the frame; move it with X and Y",
+        );
         // The way to the keyframes either side, of whichever property.
         let step = |which: Icon, forward: bool, words: &'static str| {
             hint(
@@ -1950,6 +1981,7 @@ impl App {
             space().width(Fill),
             step(Icon::Previous, false, "Previous keyframe"),
             step(Icon::Next, true, "Next keyframe"),
+            fill,
             reset,
         ]
         .spacing(4)
@@ -2302,7 +2334,7 @@ impl App {
     }
 
     /// The selected clip's sound: its volume, and its track's.
-    fn clip_sound(&self, track: usize) -> Element<'_, Message> {
+    fn clip_sound(&self, clip: &Clip, track: usize) -> Element<'_, Message> {
         let muted = self
             .history
             .timeline()
@@ -2319,9 +2351,26 @@ impl App {
             .style(if muted { theme::danger } else { theme::normal })
             .on_press(Message::ToggleMute(track));
         let mut rows = column![section("Volume".to_string())].spacing(PANEL_PADDING);
-        if let Some(volume) = self.volume_row(Fill) {
-            rows = rows.push(volume);
-        }
+        let offset = self.clip_at_playhead().map_or(0, |(_, _, offset)| offset);
+        let keying = Keying {
+            keyed: clip.volume_keys.is_keyed(VolumeProperty),
+            here: clip.volume_keys.key_at(VolumeProperty, clip.source_at(offset)).is_some(),
+            before: self.next_volume_key(false).is_some(),
+            after: self.next_volume_key(true).is_some(),
+        };
+        let volume = self.volume_drag.unwrap_or_else(|| clip.volume_at(offset));
+        rows = rows.push(volume_row(volume, keying, self.number_draft.as_ref()));
+        let about = if keying.keyed {
+            "Changing the volume here keys it at the playhead: it goes from one keyframe to the next."
+        } else {
+            "Click the diamond to key the volume here; key it again elsewhere to fade or dip it."
+        };
+        rows = rows.push(
+            ui_text(about)
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM),
+        );
         rows = rows.push(rule()).push(section("Track".to_string())).push(mute);
         container(rows).padding(PANEL_PADDING).into()
     }
@@ -2345,6 +2394,7 @@ impl App {
             detail("Frame rate", format!("{fps} fps")),
             detail("Length", timecode(timeline.duration(), rate)),
             detail("Tracks", timeline.tracks().len().to_string()),
+            self.canvas_control(),
             self.light_control(),
             ui_text("Select a clip to see its details.")
                 .size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font())
@@ -2353,6 +2403,37 @@ impl App {
         .spacing(8)
         .padding(PANEL_PADDING)
         .into()
+    }
+
+    /// The film's width and height: a common shape to pick, or typed; or the first clip's.
+    fn canvas_control(&self) -> Element<'_, Message> {
+        let canvas = self.history.timeline().canvas();
+        let label = |words: &'static str| {
+            ui_text(words)
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .width(DETAIL_LABEL_WIDTH)
+        };
+        let list = iced::widget::pick_list(CANVASES, Some(CanvasChoice(canvas)), |CanvasChoice(size)| {
+            Message::CanvasChosen(size)
+        })
+        .font(theme::body_font())
+        .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+        .width(Fill);
+        let mut rows = column![row![label("Canvas"), list].spacing(8).align_y(Center)].spacing(8);
+        if let Some((width, height)) = canvas {
+            let side = |key: NumberKey, side: u32| {
+                number_box(key, side.to_string(), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH)
+            };
+            let times = ui_text("x").size(theme::text_size(DETAIL_TEXT_SIZE)).color(theme::TEXT_DIM);
+            rows = rows.push(
+                row![label(""), side(NumberKey::CanvasWidth, width), times, side(NumberKey::CanvasHeight, height)]
+                    .spacing(8)
+                    .align_y(Center),
+            );
+        }
+        rows.into()
     }
 
     /// The way the project's light falls: the shadows that follow it fall that way.
@@ -2868,6 +2949,75 @@ fn style_row<'a>(
     .spacing(4)
     .align_y(Center)
     .into()
+}
+
+/// The volume of a clip at the playhead: its keyframe diamond, the slider, its value, and while
+/// it has keyframes the way to those either side.
+fn volume_row<'a>(volume: f32, keying: Keying, draft: Option<&(NumberKey, String)>) -> Element<'a, Message> {
+    let slider = iced::widget::slider(0.0..=MAX_VOLUME, volume.min(MAX_VOLUME), Message::VolumeChanged)
+        .step(0.01_f32)
+        .on_release(Message::VolumeReleased);
+    let (diamond, ink, words) = match (keying.here, keying.keyed) {
+        (true, _) => (Icon::Keyed, theme::accent(), "Remove the keyframe here"),
+        (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
+        (false, false) => (Icon::Key, theme::TEXT_DIM, "Key the volume here, to change it over time"),
+    };
+    let diamond = hint(key_button(diamond, ink).on_press(Message::VolumeKeyToggled), words);
+    let steps: Element<'a, Message> = if keying.keyed {
+        let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
+            hint(
+                key_button(which, crate::icons::ink(can))
+                    .on_press_maybe(can.then_some(Message::VolumeKeyStepped(forward))),
+                words,
+            )
+        };
+        row![
+            step(Icon::Previous, false, keying.before, "Its previous keyframe"),
+            step(Icon::Next, true, keying.after, "Its next keyframe"),
+        ]
+        .into()
+    } else {
+        space().width(2.0 * KEY_BUTTON_WIDTH).into()
+    };
+    row![
+        diamond,
+        slider,
+        number_box(NumberKey::Volume, format!("{:.0}%", volume * 100.0), draft, TRANSFORM_VALUE_WIDTH),
+        steps,
+    ]
+    .spacing(4)
+    .align_y(Center)
+    .into()
+}
+
+/// A shape for the film to pick, in Details while no clip is selected.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct CanvasChoice(Option<(u32, u32)>);
+
+const CANVASES: &[CanvasChoice] = &[
+    CanvasChoice(None),
+    CanvasChoice(Some((1920, 1080))),
+    CanvasChoice(Some((3840, 2160))),
+    CanvasChoice(Some((1080, 1920))),
+    CanvasChoice(Some((2160, 3840))),
+    CanvasChoice(Some((1080, 1350))),
+    CanvasChoice(Some((1080, 1080))),
+];
+
+impl std::fmt::Display for CanvasChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Some((width, height)) = self.0 else {
+            return f.write_str("As the first clip");
+        };
+        let shape = match (width * 9 == height * 16, width * 16 == height * 9, width * 5 == height * 4, width == height) {
+            (true, ..) => " (16:9)",
+            (_, true, ..) => " (9:16)",
+            (_, _, true, _) => " (4:5)",
+            (_, _, _, true) => " (1:1)",
+            _ => "",
+        };
+        write!(f, "{width} x {height}{shape}")
+    }
 }
 
 /// A small button with nothing on it but an icon in `ink`, for keyframes.

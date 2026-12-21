@@ -985,7 +985,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         let mut x = visible.x;
                         while x < visible.x + visible.width - 1.0 {
                             let peak = waveform.peak(seconds(x), seconds(x + WAVEFORM_STEP));
-                            let height = loudness(peak * clip.volume) * WAVEFORM_HEIGHT;
+                            let volume = clip.volume_at((view.frame(x - bounds.x) - start as f32) as i64);
+                            let height = loudness(peak * volume) * WAVEFORM_HEIGHT;
                             if height >= 0.5 {
                                 renderer.fill_quad(
                                     renderer::Quad {
@@ -1040,7 +1041,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                             .title
                             .as_ref()
                             .map_or_else(|| clip.name.clone(), |title| title.label());
-                        if clip.volume != 1.0 {
+                        if clip.volume != 1.0 && clip.volume_keys.is_empty() {
                             name.push_str(&format!("  {:.0}%", clip.volume * 100.0));
                         }
                         if clip.speed != 1.0 {
@@ -1073,6 +1074,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         let mut times = clip.keyframes.times();
                         times.extend(clip.style_keys.times());
                         times.extend(clip.grade_keys.times());
+                        times.extend(clip.volume_keys.times());
                         times.extend(clip.animation_keys.times());
                         times.sort_unstable();
                         times.dedup();

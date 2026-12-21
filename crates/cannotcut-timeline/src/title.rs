@@ -60,6 +60,9 @@ pub struct Title {
     pub size: f32,
     /// Red, green, blue, and how opaque, 0 to 255.
     pub color: [u8; 4],
+    /// The width its lines are kept within, as a share of the frame's: longer ones go on in the
+    /// next line. None leaves each line as long as it is written.
+    pub wrap: Option<f32>,
 }
 
 impl Title {
@@ -67,14 +70,19 @@ impl Title {
     pub const DEFAULT_SIZE: f32 = 0.12;
     /// The smallest and largest sizes it takes.
     pub const SIZES: std::ops::RangeInclusive<f32> = 0.02..=0.5;
+    /// The width a new title's lines are kept within.
+    pub const DEFAULT_WRAP: f32 = 0.85;
+    /// The narrowest and widest that can be.
+    pub const WRAPS: std::ops::RangeInclusive<f32> = 0.1..=1.0;
 
-    /// White words of the default size and face.
+    /// White words of the default size and face, wrapping by themselves.
     pub fn new(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             font: TitleFont::default(),
             size: Self::DEFAULT_SIZE,
             color: [255, 255, 255, 255],
+            wrap: Some(Self::DEFAULT_WRAP),
         }
     }
 
@@ -87,12 +95,16 @@ impl Title {
     /// As a generator's parameters in a project file.
     pub fn value(&self) -> Value {
         let [red, green, blue, alpha] = self.color;
-        json!({
+        let mut value = json!({
             "text": self.text,
             "font": self.font.key(),
             "size": self.size,
             "color": format!("#{red:02x}{green:02x}{blue:02x}{alpha:02x}"),
-        })
+        });
+        if let Some(wrap) = self.wrap {
+            value["wrap"] = json!(wrap);
+        }
+        value
     }
 
     /// From a generator's parameters; whatever is missing or unusable takes its default.
@@ -111,6 +123,13 @@ impl Title {
         if let Some(color) = value.get("color").and_then(Value::as_str).and_then(parse_color) {
             title.color = color;
         }
+        // Files from before titles wrapped keep their lines as they are written.
+        title.wrap = value
+            .get("wrap")
+            .and_then(Value::as_f64)
+            .map(|wrap| wrap as f32)
+            .filter(|wrap| wrap.is_finite())
+            .map(|wrap| wrap.clamp(*Self::WRAPS.start(), *Self::WRAPS.end()));
         title
     }
 }
@@ -137,8 +156,13 @@ mod tests {
             font: TitleFont::AntonSc,
             size: 0.2,
             color: [255, 128, 0, 200],
+            wrap: Some(0.6),
         };
         assert_eq!(Title::from_value(&title.value()), title);
+        // One that does not wrap says nothing of it, as files did before titles could.
+        let unwrapped = Title { wrap: None, ..title };
+        assert!(unwrapped.value().get("wrap").is_none());
+        assert_eq!(Title::from_value(&unwrapped.value()), unwrapped);
     }
 
     #[test]

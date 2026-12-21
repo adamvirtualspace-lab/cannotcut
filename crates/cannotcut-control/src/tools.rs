@@ -127,13 +127,14 @@ fn build() -> Value {
             "add_text",
             "Adds a text clip, above the main track on the first video track with room (a new track if none) unless told which. Gives the new clip's number.",
             json!({
-                "text": text("The words; new lines make more lines"),
+                "text": text("The words; long lines wrap by themselves, and new lines make more lines"),
                 "at": int("The frame it starts at; the playhead's (or 0) when left out"),
                 "duration": int("Its length in frames; 3 seconds when left out"),
                 "track": int("The track to put it on"),
                 "font": text("oswald, antonio or anton_sc (shipped), or the name of a face installed on this computer, as list_options with topic \"fonts\" gives it"),
                 "size": number("A line's height as a share of the frame's height, 0.02 to 0.5; 0.12 when left out"),
                 "color": text("\"#rrggbb\" or \"#rrggbbaa\"; white when left out"),
+                "wrap": number("The width its lines are kept within, as a share of the frame's width, 0.1 to 1; 0.85 when left out, 0 for lines as they are written"),
             }),
             &["text"],
         ),
@@ -203,16 +204,17 @@ fn build() -> Value {
         ),
         tool(
             "set_clip",
-            "Changes a clip's volume or speed, whether a video with an alpha channel (a MOV with alpha, say) is see-through there, or a text clip's words, font, size and colour.",
+            "Changes a clip's volume or speed, whether a video with an alpha channel (a MOV with alpha, say) is see-through there, or a text clip's words, font, size, colour and wrapping.",
             json!({
                 "clip": clip(),
-                "volume": number("0 silent, 1 as recorded, 2 twice as loud"),
+                "volume": number("0 silent, 1 as recorded, 2 twice as loud, up to 4. To change it over the clip (fades, music under talk) use set_keyframe with property \"volume\""),
                 "speed": number("0.1 to 10: 2 twice as fast. The clip gets shorter or longer to match"),
                 "transparency": flag("For a video with an alpha channel: true lets what it leaves see-through show what is under it (as it starts), false shows all of its picture"),
                 "text": text("A text clip's words"),
                 "font": text("oswald, antonio or anton_sc (shipped), or the name of a face installed on this computer, as list_options with topic \"fonts\" gives it"),
                 "size": number("0.02 to 0.5"),
                 "color": text("\"#rrggbb\" or \"#rrggbbaa\""),
+                "wrap": number("A text clip's width to wrap within, 0.1 to 1 of the frame's; 0 for lines as they are written"),
             }),
             &["clip"],
         ),
@@ -285,7 +287,7 @@ fn build() -> Value {
         ),
         tool(
             "set_keyframe",
-            "Puts a keyframe on a clip's number at a frame; between keyframes the number moves smoothly. Names: transform.<x|y|scale_x|scale_y|rotation|skew_x|skew_y|opacity>, style.<shadow_opacity|shadow_distance|...>, colour.<slider key>, text.<in|out|loop>_<number>. Once a number has keyframes it goes by them.",
+            "Puts a keyframe on a clip's number at a frame; between keyframes the number moves smoothly. Names: transform.<x|y|scale_x|scale_y|rotation|skew_x|skew_y|opacity>, style.<shadow_opacity|shadow_distance|...>, colour.<slider key>, text.<in|out|loop>_<number>, volume (0 to 4). Once a number has keyframes it goes by them.",
             json!({
                 "clip": clip(),
                 "property": text("Such as transform.x or colour.exposure"),
@@ -304,6 +306,16 @@ fn build() -> Value {
                 "all": flag("Take all of this number's keyframes away"),
             }),
             &["clip", "property"],
+        ),
+        tool(
+            "set_canvas",
+            "Sets the film's width and height, such as 1080 by 1920 for a portrait film, whatever shape its clips are. Clips are fitted inside; scale one up with set_transform to fill it (a 16:9 clip fills a 9:16 canvas at scale 3.16) and move it with x and y to choose what is seen. Scaled-up clips are read at the size they are seen, so they stay sharp.",
+            json!({
+                "width": int("Pixels, 16 to 8192"),
+                "height": int("Pixels, 16 to 8192"),
+                "from_first_clip": flag("true goes back to taking the size from the first clip"),
+            }),
+            &[],
         ),
         tool(
             "set_light",

@@ -16,8 +16,8 @@ use serde_json::{Map, Value, json};
 use crate::Grade;
 use crate::Error;
 use crate::model::{
-    Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
-    new_id,
+    CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track,
+    TrackKind, new_id,
 };
 use crate::animate::{TextAnimation, TextProperty};
 use crate::style::{Aim, Style, StyleProperty};
@@ -49,9 +49,13 @@ impl Timeline {
 
     pub fn to_otio(&self) -> String {
         let mut metadata = self.metadata.clone();
+        let mut own = json!({ "rate": rate_json(self.rate), "light": self.light });
+        if let Some((width, height)) = self.canvas {
+            own["canvas"] = json!([width, height]);
+        }
         metadata.insert(
             OWN_METADATA.to_string(),
-            json!({ "rate": rate_json(self.rate), "light": self.light }),
+            own,
         );
         // Clips are given new ids each time a project is read, so a shadow that follows
         // another clip names that clip by its place among the clips, in order.
@@ -123,6 +127,7 @@ impl Timeline {
             stack: extras(stack),
             next_id: 0,
             light: LIGHT,
+            canvas: own.as_ref().and_then(read_canvas),
         };
         for (index, child) in children(stack).enumerate() {
             let child = object(child, "a track")?;
@@ -232,6 +237,9 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if clip.volume != 1.0 {
         own.insert("volume".to_string(), json!(clip.volume));
     }
+    if !clip.volume_keys.is_empty() {
+        own.insert("volume_keys".to_string(), clip.volume_keys.value());
+    }
     if !clip.transparency {
         own.insert("transparency".to_string(), json!(false));
     }
@@ -316,8 +324,14 @@ fn read_transition(transition: &Object, rate: Rate) -> Result<Transition, Error>
 /// metadata.
 fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     let mut own = json!({ "rate": rate_json(inner.rate), "light": inner.light });
+    if let Some((width, height)) = inner.canvas {
+        own["canvas"] = json!([width, height]);
+    }
     if clip.volume != 1.0 {
         own["volume"] = json!(clip.volume);
+    }
+    if !clip.volume_keys.is_empty() {
+        own["volume_keys"] = clip.volume_keys.value();
     }
     if !clip.transform.is_identity() {
         own["transform"] = clip.transform.value();
@@ -496,6 +510,11 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         .and_then(|own| own.get("grade_keys"))
         .map(Keyframes::from_value)
         .unwrap_or_default();
+    let volume_keys = own
+        .as_ref()
+        .and_then(|own| own.get("volume_keys"))
+        .map(Keyframes::from_value)
+        .unwrap_or_default();
     let volume = own
         .as_ref()
         .and_then(|own| own.get("volume")?.as_f64())
@@ -519,6 +538,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         media: Arc::new(media),
         enabled: flag(clip, "enabled"),
         volume,
+        volume_keys,
         transform,
         keyframes,
         transition_in: None,
@@ -615,6 +635,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
             .map(|light| light as f32)
             .filter(|light| light.is_finite())
             .unwrap_or(LIGHT),
+        canvas: read_canvas(&own),
         tracks: Vec::new(),
         stack: Extras::default(),
         next_id: 0,
@@ -641,6 +662,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
     if duration <= 0 {
         return Err(Error(format!("compound clip \"{name}\" has no length")));
     }
+    let volume_keys = own.get("volume_keys").map(Keyframes::from_value).unwrap_or_default();
     let volume = own
         .get("volume")
         .and_then(Value::as_f64)
@@ -658,6 +680,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         duration,
         enabled: flag(stack, "enabled"),
         volume,
+        volume_keys,
         transform,
         keyframes,
         transition_in: None,
@@ -685,6 +708,17 @@ fn read_own_rate(own: &Value) -> Option<Rate> {
             .filter(|part| *part > 0)
     };
     Some(Rate::new(part("num")?, part("den")?))
+}
+
+/// The canvas kept in a project's own part; one no film can have is ignored.
+fn read_canvas(own: &Value) -> Option<(u32, u32)> {
+    let side = |at: usize| {
+        u32::try_from(own.get("canvas")?.get(at)?.as_u64()?)
+            .ok()
+            .filter(|side| CANVAS_SIDES.contains(side))
+            .map(|side| side & !1)
+    };
+    Some((side(0)?, side(1)?))
 }
 
 fn time(value: i64, rate: Rate) -> Value {
@@ -1058,6 +1092,31 @@ mod tests {
         assert_eq!(Timeline::from_otio(&text).unwrap(), timeline);
         // Other tools read whole numbers at the timeline's rate.
         assert!(text.contains("\"rate\": 29.97002997002997"), "{text}");
+    }
+
+    #[test]
+    fn a_keyed_volume_and_the_canvas_survive_a_project_file() {
+        let mut timeline = Timeline::new("film", Rate::new(25, 1));
+        assert!(!timeline.to_otio().contains("canvas"));
+        let media = Arc::new(Media::from_path(Path::new("/clips/a.mp4"), Rate::new(25, 1), 100));
+        let clip = NewClip { name: "a".to_string(), media, source_start: 0, duration: 100 };
+        let place = Edit::Place { track: 0, at: 0, clip, mode: Placement::Insert };
+        let clip = timeline.apply(&place).unwrap().unwrap();
+        let mut keyframes = Keyframes::default();
+        keyframes.put(crate::VolumeProperty, 10, 0.25);
+        keyframes.put(crate::VolumeProperty, 50, 4.0);
+        timeline.apply(&Edit::SetVolumeKeys { clip, keyframes }).unwrap();
+        timeline.apply(&Edit::SetCanvas { size: Some((1081, 1920)) }).unwrap();
+        assert_eq!(timeline.canvas(), Some((1080, 1920)));
+        let back = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        assert_eq!(back, timeline);
+        let (_, clip, _) = back.clip(clip).unwrap();
+        assert_eq!([0, 30, 99].map(|offset| clip.volume_at(offset)), [0.25, 2.125, 4.0]);
+        for size in [(0, 1080), (1920, 100_000)] {
+            assert!(timeline.apply(&Edit::SetCanvas { size: Some(size) }).is_err());
+        }
+        timeline.apply(&Edit::SetCanvas { size: None }).unwrap();
+        assert_eq!(timeline.canvas(), None);
     }
 
     #[test]

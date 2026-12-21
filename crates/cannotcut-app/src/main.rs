@@ -41,7 +41,7 @@ use cannotcut_timeline::{
     Affine, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
     Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
-    Transition,
+    CANVAS_SIDES, MOST_VOLUME, Transition, VolumeProperty,
 };
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
@@ -180,7 +180,7 @@ const PLAY_MARGIN: f32 = 4.0;
 /// Peaks a second in a waveform: enough to see words and beats.
 const WAVEFORM_RATE: u32 = 100;
 /// The loudest a clip can be turned up to: twice as strong as recorded.
-const MAX_VOLUME: f32 = 2.0;
+const MAX_VOLUME: f32 = MOST_VOLUME;
 /// Wide enough for "200%", so the slider beside it stays put.
 const VOLUME_LABEL_WIDTH: f32 = 44.0;
 const VOLUME_SPACING: f32 = 8.0;
@@ -441,6 +441,14 @@ enum Message {
     VolumeChanged(f32),
     /// The volume slider was let go: the volume it shows is set.
     VolumeReleased,
+    /// A keyframe of the selected clip's volume at the playhead, added or taken away.
+    VolumeKeyToggled,
+    /// The playhead to its next volume keyframe, or with false the one before.
+    VolumeKeyStepped(bool),
+    /// The film's width and height, chosen; None takes the first clip's.
+    CanvasChosen(Option<(u32, u32)>),
+    /// The selected clip made just large enough to fill the frame, in the middle of it.
+    FillFrame,
     /// The selected clip's picture placed anew, while a slider or a handle on the picture is
     /// dragged.
     TransformChanged(Transform),
@@ -508,6 +516,10 @@ enum Message {
     /// The selected text clip's size, while its slider is dragged.
     TitleSizeChanged(f32),
     TitleSizeReleased,
+    /// The width the selected text clip's lines wrap within, while its slider is dragged.
+    TitleWrapChanged(f32),
+    /// Whether they wrap at all.
+    TitleWrapSet(bool),
     TitleColorChosen([u8; 4]),
     /// The selected clip's shadows and lines, while one of their sliders is dragged: shown,
     /// not yet an edit.
@@ -737,6 +749,20 @@ struct Form {
     output: Output,
     /// The viewer's area in physical pixels; pictures are scaled down to fit inside.
     max_size: (u32, u32),
+}
+
+impl Form {
+    /// For a picture that `framing` shows larger than it fits: as sharp as it is seen there. It
+    /// goes in steps, as pictures kept at another size are dropped.
+    fn showing(self, framing: &Framing) -> Self {
+        let larger = (framing.enlarged() * 2.0).ceil().clamp(2.0, 8.0) / 2.0;
+        let side = |side: u32| (side as f32 * larger) as u32;
+        let (width, height) = self.max_size;
+        Self {
+            max_size: (side(width).min(width.max(1920)), side(height).min(height.max(1080))),
+            ..self
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1996,7 +2022,7 @@ impl App {
             tasks.push(task);
             let source = &mut self.sources[index];
             let generation = source.generation;
-            let request = source.request(wanted.media_frame, form, playing);
+            let request = source.request(wanted.media_frame, form.showing(&wanted.framing), playing);
             used.push(generation);
             self.warming.retain(|warming| *warming != generation);
             if let Some(playback) = &mut self.playback {
@@ -2080,10 +2106,12 @@ impl App {
         };
         let after = pictures(cut);
         let before = pictures(cut - 1);
+        // As they will be asked for once shown: another size would drop what is got ready here.
+        let forms: Vec<Form> = timeline.shots_at(cut).iter().map(|shot| form.showing(&shot.framing)).collect();
         let playing = self.playback.is_some();
         let mut at_work = self.layers_at_work();
         let mut tasks = Vec::new();
-        for (key, frame, location) in after {
+        for ((key, frame, location), form) in after.into_iter().zip(forms) {
             let Some((target, path)) = location else {
                 continue;
             };
@@ -3037,9 +3065,9 @@ impl App {
             }
             Message::VolumeChanged(volume) => {
                 // Shown on the clip while dragging; heard once let go.
-                if let Some(clip) = self.selected_clip() {
+                if self.selected_clip().is_some() {
                     let mut timeline = self.history.timeline().clone();
-                    if timeline.apply(&Edit::SetVolume { clip, volume }).is_ok() {
+                    if self.volume_edit(volume).is_some_and(|edit| timeline.apply(&edit).is_ok()) {
                         self.volume_drag = Some(volume);
                         self.preview = Some(Preview {
                             timeline,
@@ -3050,9 +3078,34 @@ impl App {
             }
             Message::VolumeReleased => {
                 self.preview = None;
-                let dragged = (self.selected_clip(), self.volume_drag.take());
-                if let (Some(clip), Some(volume)) = dragged {
-                    return self.sound_edit(&Edit::SetVolume { clip, volume });
+                if let Some(edit) = self.volume_drag.take().and_then(|volume| self.volume_edit(volume)) {
+                    return self.sound_edit(&edit);
+                }
+            }
+            Message::VolumeKeyToggled => {
+                if let Some(edit) = self.volume_key_toggle() {
+                    return self.sound_edit(&edit);
+                }
+            }
+            Message::VolumeKeyStepped(forward) => {
+                if let Some(frame) = self.next_volume_key(forward) {
+                    return self.move_playhead(frame);
+                }
+            }
+            Message::CanvasChosen(size) => return self.edit(&Edit::SetCanvas { size }),
+            Message::FillFrame => {
+                let filled = self.clip_at_playhead().and_then(|(clip, _, offset)| {
+                    let layer = self.layers.iter().find(|layer| layer.key.first() == Some(&clip.id))?;
+                    let picture = if layer.key.len() == 1 { layer.shown.as_ref()?.size } else { self.frame_shape() };
+                    let fitted = Transform::IDENTITY.corners(self.frame_shape(), picture).0;
+                    let scale = (1.0 / fitted[0].min(fitted[3]).max(0.01)).min(gizmo::MOST_SCALE);
+                    let now = clip.transform_at(offset);
+                    Some(Transform { x: 0.0, y: 0.0, scale_x: scale, scale_y: scale, ..now })
+                });
+                if let Some(edit) = filled.and_then(|transform| self.transform_edit(transform)) {
+                    let task = self.edit(&edit);
+                    self.place_again();
+                    return task;
                 }
             }
             Message::TransformChanged(transform) => {
@@ -3418,6 +3471,25 @@ impl App {
             }
             Message::TitleSizeChanged(size) => {
                 if let Some(edit) = self.title_edit(|title| title.size = size) {
+                    let mut timeline = self.history.timeline().clone();
+                    if timeline.apply(&edit).is_ok() {
+                        self.title_drag = Some(edit);
+                        self.preview = Some(Preview {
+                            timeline,
+                            look_at: None,
+                        });
+                        return self.show_frame(self.playhead);
+                    }
+                }
+            }
+            Message::TitleWrapSet(on) => {
+                let edit = self.title_edit(|title| title.wrap = on.then_some(Title::DEFAULT_WRAP));
+                if let Some(edit) = edit {
+                    return self.edit(&edit);
+                }
+            }
+            Message::TitleWrapChanged(wrap) => {
+                if let Some(edit) = self.title_edit(|title| title.wrap = Some(wrap)) {
                     let mut timeline = self.history.timeline().clone();
                     if timeline.apply(&edit).is_ok() {
                         self.title_drag = Some(edit);
@@ -4146,6 +4218,55 @@ impl App {
         }
     }
 
+    /// The edit that makes the selected clip as loud as `volume` at the playhead: in a keyframe
+    /// there when its volume has keyframes, else throughout.
+    fn volume_edit(&self, volume: f32) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        if !clip.volume_keys.is_keyed(VolumeProperty) {
+            return Some(Edit::SetVolume { clip: clip.id, volume });
+        }
+        let mut keyframes = clip.volume_keys.clone();
+        keyframes.put(VolumeProperty, clip.source_at(offset), volume);
+        Some(Edit::SetVolumeKeys { clip: clip.id, keyframes })
+    }
+
+    /// The edit that puts a keyframe of the selected clip's volume at the playhead, holding it as
+    /// it is there, or takes away the one there; the last one gone, the clip keeps that volume.
+    fn volume_key_toggle(&self) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let at = clip.source_at(offset);
+        let (mut volume, mut keyframes) = (clip.volume, clip.volume_keys.clone());
+        match keyframes.take(VolumeProperty, at) {
+            Some(value) if keyframes.is_empty() => volume = value,
+            Some(_) => {}
+            None => keyframes.put(VolumeProperty, at, clip.volume_at(offset)),
+        }
+        Some(Edit::Many {
+            label: "Volume keyframes",
+            edits: vec![
+                Edit::SetVolume { clip: clip.id, volume },
+                Edit::SetVolumeKeys { clip: clip.id, keyframes },
+            ],
+        })
+    }
+
+    /// The timeline frame of the selected clip's next volume keyframe after the playhead, or
+    /// with `forward` false the one before it.
+    fn next_volume_key(&self, forward: bool) -> Option<i64> {
+        let (clip, start, _) = self.clip_at_playhead()?;
+        let frames = clip
+            .volume_keys
+            .of(VolumeProperty)
+            .iter()
+            .map(|key| start + clip.offset_of(key.at))
+            .filter(|frame| (start..start + clip.duration).contains(frame));
+        if forward {
+            frames.filter(|frame| *frame > self.playhead).min()
+        } else {
+            frames.filter(|frame| *frame < self.playhead).max()
+        }
+    }
+
     /// The edit that puts a keyframe of `property` at the playhead on the selected clip,
     /// holding its value there, or takes away the one there; the last one gone, the clip keeps
     /// the value it had there.
@@ -4230,6 +4351,12 @@ impl App {
             let two = app.update(second);
             Task::batch([one, two])
         };
+        if let NumberKey::CanvasWidth | NumberKey::CanvasHeight = key {
+            let side = value.round().clamp(*CANVAS_SIDES.start() as f32, *CANVAS_SIDES.end() as f32) as u32;
+            let (width, height) = self.frame_shape();
+            let size = if key == NumberKey::CanvasWidth { (side, height) } else { (width, side) };
+            return self.update(Message::CanvasChosen(Some(size)));
+        }
         let Some((clip, _, offset)) = self.clip_at_playhead() else {
             return match key {
                 NumberKey::Light => then(self, Message::LightChanged(wrap_degrees(value)), Message::LightReleased),
@@ -4290,6 +4417,15 @@ impl App {
                 Message::TitleSizeChanged(value.clamp(*Title::SIZES.start(), *Title::SIZES.end())),
                 Message::TitleSizeReleased,
             ),
+            NumberKey::TitleWrap => then(
+                self,
+                Message::TitleWrapChanged(value.clamp(*Title::WRAPS.start(), *Title::WRAPS.end())),
+                Message::TitleSizeReleased,
+            ),
+            NumberKey::Volume => {
+                then(self, Message::VolumeChanged(value.clamp(0.0, MAX_VOLUME)), Message::VolumeReleased)
+            }
+            NumberKey::CanvasWidth | NumberKey::CanvasHeight => Task::none(),
             NumberKey::Speed => {
                 let speed = f64::from(value).clamp(*cannotcut_timeline::SPEEDS.start(), *cannotcut_timeline::SPEEDS.end());
                 self.update(Message::SpeedChosen(speed))
@@ -4403,9 +4539,12 @@ impl App {
         })
     }
 
-    /// The shape of the frame the pictures are placed in: that of the film, which takes it
-    /// from the first clip's picture, as far as known.
+    /// The shape of the frame the pictures are placed in: that of the film, which is the canvas
+    /// chosen, or else the first clip's picture's, as far as known.
     fn frame_shape(&self) -> (u32, u32) {
+        if let Some(canvas) = self.history.timeline().canvas() {
+            return canvas;
+        }
         self.film_source()
             .and_then(|(target, _)| self.picture_sizes.get(&target).copied())
             .or_else(|| self.top_shown().map(|shown| shown.size))
@@ -5728,10 +5867,10 @@ impl App {
         let options = self.settings.export;
         let timeline = self.history.timeline();
         let rate = timeline.rate();
-        let source = self
-            .film_source()
-            .and_then(|(target, _)| self.picture_sizes.get(&target))
-            .copied();
+        let source = timeline.canvas().or_else(|| {
+            let (target, _) = self.film_source()?;
+            self.picture_sizes.get(&target).copied()
+        });
         let about = match source {
             Some(source) => {
                 let (width, height) = options.resolution.film_size(source);
@@ -5907,19 +6046,6 @@ impl App {
         iced::widget::mouse_area(headers)
             .on_scroll(move |delta| Message::TracksWheel(delta, first, most))
             .into()
-    }
-
-    /// The volume slider of the selected clip, `slider_width` long, and the volume it is at;
-    /// none while no single clip is selected.
-    fn volume_row(&self, slider_width: impl Into<iced::Length>) -> Option<Element<'_, Message>> {
-        let (_, clip, _) = self.history.timeline().clip(self.selected_clip()?)?;
-        let volume = self.volume_drag.unwrap_or(clip.volume).clamp(0.0, MAX_VOLUME);
-        let slider = slider(0.0..=MAX_VOLUME, volume, Message::VolumeChanged)
-            .step(0.01_f32)
-            .on_release(Message::VolumeReleased)
-            .width(slider_width);
-        let label = ui_text(format!("{:.0}%", volume * 100.0)).width(VOLUME_LABEL_WIDTH);
-        Some(row![slider, label].spacing(VOLUME_SPACING).align_y(Center).into())
     }
 
     /// What the viewer's title says: what went wrong, or what the playhead is on.

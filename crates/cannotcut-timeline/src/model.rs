@@ -9,7 +9,7 @@ use crate::title::Title;
 use crate::animate::{Pose, TEXT_PROPERTIES, TextAnimation, TextProperty, pose};
 use crate::grade::{GRADE_PROPERTIES, GradeProperty};
 use crate::style::{Style, StyleProperty};
-use crate::transform::{Keyframes, Transform, transform_at};
+use crate::transform::{Keyed, Keyframes, Transform, transform_at};
 use crate::transition::{Phase, Transition, progress};
 
 /// No timeline is longer than this many frames; keeps frame arithmetic far from overflowing.
@@ -272,8 +272,10 @@ pub struct Clip {
     /// Length on the timeline, in timeline frames.
     pub duration: i64,
     pub enabled: bool,
-    /// How loud its sound plays: 1 as recorded, 0 silent, 2 twice as strong.
+    /// How loud its sound plays: 1 as recorded, 0 silent, 2 twice as strong. With keyframes it
+    /// goes by those.
     pub volume: f32,
+    pub volume_keys: Keyframes<VolumeProperty>,
     /// Where its picture sits in the frame, over the tracks below; each number that has
     /// keyframes goes by those instead.
     pub transform: Transform,
@@ -300,6 +302,29 @@ pub struct Clip {
     /// either way.
     pub transparency: bool,
     pub extras: Extras,
+}
+
+/// The loudest the volume slider and the agent's tools go: 4 is 400%. A file may say more.
+pub const MOST_VOLUME: f32 = 4.0;
+
+/// A clip's volume, as a number that can have keyframes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeProperty;
+
+impl Keyed for VolumeProperty {
+    const EVERY: &'static [Self] = &[Self];
+
+    fn place(self) -> usize {
+        0
+    }
+
+    fn key_name(self) -> &'static str {
+        "volume"
+    }
+
+    fn takes(self, value: f32) -> bool {
+        value.is_finite() && value >= 0.0
+    }
 }
 
 /// The slowest and fastest a clip plays.
@@ -373,6 +398,13 @@ impl Clip {
             seconds(offset),
             seconds(self.duration),
         ))
+    }
+
+    /// How loud its sound plays `offset` timeline frames into the clip.
+    pub fn volume_at(&self, offset: i64) -> f32 {
+        self.volume_keys
+            .value_at(VolumeProperty, self.source_at(offset))
+            .unwrap_or(self.volume)
     }
 
     /// Its shadows and lines `offset` timeline frames into the clip.
@@ -677,7 +709,12 @@ pub struct Timeline {
     /// The way the shadows that follow the project's light fall, in degrees clockwise from
     /// straight right on screen.
     pub(crate) light: f32,
+    /// The film's width and height, when chosen; None takes the first clip's.
+    pub(crate) canvas: Option<(u32, u32)>,
 }
+
+/// The smallest and largest a side of the canvas can be.
+pub const CANVAS_SIDES: std::ops::RangeInclusive<u32> = 16..=8192;
 
 impl Timeline {
     /// An empty timeline with one video track, as a new project starts out.
@@ -694,7 +731,14 @@ impl Timeline {
             stack: Extras::default(),
             next_id: 0,
             light: LIGHT,
+            canvas: None,
         }
+    }
+
+    /// The film's width and height, when chosen for the project: clips of any shape are fitted
+    /// inside it, and placed from there by their transforms. None takes them from the first clip.
+    pub fn canvas(&self) -> Option<(u32, u32)> {
+        self.canvas
     }
 
     /// The way the shadows that follow the project's light fall (see [`crate::Aim::Light`]).
@@ -715,6 +759,8 @@ impl Timeline {
             && self.rate == other.rate
             && self.start == other.start
             && self.stack == other.stack
+            && self.light == other.light
+            && self.canvas == other.canvas
             && self.tracks.len() == other.tracks.len()
             && self
                 .tracks

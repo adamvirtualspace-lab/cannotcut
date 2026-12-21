@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use crate::Grade;
 use crate::model::{
-    Clip, ClipId, Extras, Item, MAX_FRAMES, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
-    new_id,
+    CANVAS_SIDES, Clip, ClipId, Extras, Item, MAX_FRAMES, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
+    VolumeProperty, new_id,
 };
 use crate::nest::Projects;
 use crate::animate::{TextAnimation, TextProperty};
@@ -122,6 +122,15 @@ pub enum Edit {
         style: Style,
         keyframes: Keyframes<StyleProperty>,
     },
+    /// Gives a clip these keyframes for its volume, in place of those it had.
+    SetVolumeKeys {
+        clip: ClipId,
+        keyframes: Keyframes<VolumeProperty>,
+    },
+    /// Gives the film this width and height; with None it takes the first clip's.
+    SetCanvas {
+        size: Option<(u32, u32)>,
+    },
     /// Gives a clip these keyframes for its colour's sliders, in place of those it had.
     SetGradeKeys {
         clip: ClipId,
@@ -191,6 +200,8 @@ impl Edit {
             Self::SetLight { .. } => "Light",
             Self::SetAnimation { .. } => "Text animation",
             Self::SetGradeKeys { .. } => "Colour keyframes",
+            Self::SetVolumeKeys { .. } => "Volume keyframes",
+            Self::SetCanvas { .. } => "Canvas",
             Self::SetTransition { .. } => "Transition",
             Self::SetSpeed { .. } => "Speed",
             Self::SetGrade { .. } => "Colour",
@@ -334,6 +345,7 @@ impl Timeline {
                     duration: clip.duration,
                     enabled: true,
                     volume: 1.0,
+                    volume_keys: Keyframes::default(),
                     transform: Transform::IDENTITY,
                     keyframes: Keyframes::default(),
                     transition_in: None,
@@ -558,6 +570,25 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::SetVolumeKeys { clip, keyframes } => {
+                if !keyframes.is_valid() {
+                    return Err(EditError::OutOfBounds);
+                }
+                let (track, index) = self.locate(*clip)?;
+                if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                    clip.volume_keys = keyframes.clone();
+                }
+                Ok(None)
+            }
+            Edit::SetCanvas { size } => {
+                // Even, as films' sides are.
+                let size = size.map(|(width, height)| (width & !1, height & !1));
+                if size.is_some_and(|(width, height)| !CANVAS_SIDES.contains(&width) || !CANVAS_SIDES.contains(&height)) {
+                    return Err(EditError::OutOfBounds);
+                }
+                self.canvas = size;
+                Ok(None)
+            }
             Edit::SetLight { angle } => {
                 if !angle.is_finite() {
                     return Err(EditError::OutOfBounds);
@@ -604,6 +635,7 @@ impl Timeline {
                     duration,
                     enabled: true,
                     volume: 1.0,
+                    volume_keys: Keyframes::default(),
                     transform: Transform::IDENTITY,
                     keyframes: Keyframes::default(),
                     transition_in: None,

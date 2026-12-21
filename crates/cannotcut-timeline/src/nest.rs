@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use crate::Error;
-use crate::model::{Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind};
+use crate::model::{
+    Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind, VolumeProperty,
+};
 use crate::transform::{Framing, Transform};
 use crate::animate::Pose;
 use crate::style::{Aim, Drawn, Shadow};
@@ -481,7 +483,8 @@ impl Timeline {
                     begins,
                     ends,
                     media_sample: from,
-                    gain: clip.volume,
+                    gain: if clip.volume_keys.is_empty() { clip.volume } else { 1.0 },
+                    swells: swell(clip, start, self.rate, sample_rate).into_iter().collect(),
                     speed,
                 }),
                 Some(nested) => {
@@ -497,6 +500,13 @@ impl Timeline {
                         let mut key = vec![clip.id];
                         key.extend(inner.key);
                         let skipped = ((first - inner.begins) as f64 * inner.speed).round() as i64;
+                        // The inner clips' swells, at this timeline's samples, then this clip's.
+                        let mut swells = inner.swells;
+                        for (at, _) in swells.iter_mut().flat_map(|swell| &mut swell.0) {
+                            *at = begins as f64 + (*at - from as f64) / speed;
+                        }
+                        swells.extend(swell(clip, start, self.rate, sample_rate));
+                        let own = if clip.volume_keys.is_empty() { clip.volume } else { 1.0 };
                         sounds.push(Sound {
                             key,
                             name: inner.name,
@@ -505,7 +515,8 @@ impl Timeline {
                             begins: outer(first),
                             ends: outer(last),
                             media_sample: inner.media_sample + skipped,
-                            gain: inner.gain * clip.volume,
+                            gain: inner.gain * own,
+                            swells,
                             speed: inner.speed * speed,
                         });
                     }
@@ -514,6 +525,15 @@ impl Timeline {
         }
         sounds
     }
+}
+
+/// How loud `clip`, starting on frame `start` of a timeline at `rate`, is by its keyframes; None
+/// when its volume has none.
+fn swell(clip: &Clip, start: i64, rate: Rate, sample_rate: u32) -> Option<Swell> {
+    let keys = clip.volume_keys.of(VolumeProperty);
+    let frame = f64::from(rate.den) * f64::from(sample_rate) / f64::from(rate.num.max(1));
+    let sample = |at: i64| (start as f64 + (at - clip.source_start) as f64 / clip.speed) * frame;
+    (!keys.is_empty()).then(|| Swell(keys.iter().map(|key| (sample(key.at), key.value)).collect()))
 }
 
 /// The clip a picture comes from at `offset` frames into `clip`, on a timeline running at
@@ -647,14 +667,40 @@ pub struct Sound {
     pub ends: i64,
     /// The sample of the media heard at `begins`, counted from the media's first frame.
     pub media_sample: i64,
-    /// How loud: the volumes of the clips it is heard through, multiplied.
+    /// How loud: the volumes of the clips it is heard through that stay the same, multiplied.
     pub gain: f32,
+    /// Those that change by keyframes, each multiplying it too.
+    pub swells: Vec<Swell>,
     /// Media samples heard for each timeline sample: the speeds of the clips it is heard
     /// through, multiplied.
     pub speed: f64,
 }
 
+/// A volume that changes: how loud at chosen samples of the timeline, in order, and on the line
+/// between them in between.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Swell(pub Vec<(f64, f32)>);
+
+impl Swell {
+    /// How loud it is at `sample`.
+    pub fn at(&self, sample: f64) -> f32 {
+        let after = self.0.partition_point(|(at, _)| *at <= sample);
+        match (after.checked_sub(1).map(|index| self.0[index]), self.0.get(after)) {
+            (None, None) => 1.0,
+            (Some((_, value)), None) | (None, Some(&(_, value))) => value,
+            (Some((from, before)), Some(&(to, next))) => {
+                before + (next - before) * ((sample - from) / (to - from).max(1.0)) as f32
+            }
+        }
+    }
+}
+
 impl Sound {
+    /// How loud it is at `sample` of the timeline.
+    pub fn gain_at(&self, sample: i64) -> f32 {
+        self.swells.iter().fold(self.gain, |gain, swell| gain * swell.at(sample as f64))
+    }
+
     /// The media file to read, with the timeline's relative paths starting at
     /// `project_folder`. None when the media is missing.
     pub fn file(&self, project_folder: Option<&Path>) -> Option<PathBuf> {
@@ -745,6 +791,28 @@ mod tests {
         };
         outer.apply(&volume).unwrap();
         (outer, nest)
+    }
+
+    #[test]
+    fn a_keyed_volume_swells_through_nested_projects() {
+        let folder = Folder::new("swell");
+        // Inside, at 60 fps, `a` goes from silent on its frame 60 to full on 120.
+        let (a, _) = save_inner(&folder);
+        let path = folder.0.join("parts/inner.otio");
+        let mut inner = Timeline::load(&path).unwrap();
+        let a = inner.tracks().next().unwrap().clips().next().map(|(_, clip)| clip.id).unwrap_or(a);
+        let mut keyframes = Keyframes::default();
+        keyframes.put(VolumeProperty, 60, 0.0);
+        keyframes.put(VolumeProperty, 120, 1.0);
+        inner.apply(&Edit::SetVolumeKeys { clip: a, keyframes }).unwrap();
+        inner.save(&path).unwrap();
+        // Outside, at half volume, it is heard from frame 30, a second in.
+        let (outer, nest) = outer(&folder);
+        let sounds = outer.sounds(SAMPLE_RATE);
+        let heard = sounds.iter().find(|sound| sound.key == [nest, a]).unwrap();
+        assert_eq!((heard.begins, heard.ends), (48_000, 96_000));
+        let loud = |sample: i64| (heard.gain_at(sample) * 1000.0).round() / 1000.0;
+        assert_eq!([48_000, 72_000, 96_000].map(loud), [0.0, 0.25, 0.5]);
     }
 
     #[test]

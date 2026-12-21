@@ -3,10 +3,10 @@
 use std::sync::Arc;
 
 use cannotcut_timeline::{
-    Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, Media,
+    CANVAS_SIDES, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME, Media,
     NewClip, Placement, Property, Rate, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
     TextAnimation, TextProperty, Timeline, Title, TitleFont, ToneCurve, Track, TrackKind,
-    Transform, Transition, Unit, Order, Curve, Field, presets, text_presets,
+    Transform, Transition, VolumeProperty, Unit, Order, Curve, Field, presets, text_presets,
 };
 use serde_json::{Map, Value, json};
 
@@ -40,10 +40,23 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String
         "set_transition" => set_transition(timeline, args)?,
         "set_keyframe" => key_edit(timeline, args, true)?,
         "remove_keyframe" => key_edit(timeline, args, false)?,
+        "set_canvas" => set_canvas(args)?,
         "set_light" => Edit::SetLight { angle: args.need_number("angle")? as f32 },
         _ => return Err(format!("there is no tool \"{tool}\"")),
     };
     finish(host, &edit)
+}
+
+fn set_canvas(args: &Args) -> Result<Edit, String> {
+    if args.flag("from_first_clip")?.unwrap_or(false) {
+        return Ok(Edit::SetCanvas { size: None });
+    }
+    let side = |name: &str| -> Result<u32, String> {
+        let side = args.need_int(name)?;
+        let fits = u32::try_from(side).ok().filter(|side| CANVAS_SIDES.contains(side));
+        fits.ok_or_else(|| format!("{name} must be from {} to {} pixels", CANVAS_SIDES.start(), CANVAS_SIDES.end()))
+    };
+    Ok(Edit::SetCanvas { size: Some((side("width")?, side("height")?)) })
 }
 
 /// Makes `edit` and says what came of it.
@@ -204,6 +217,14 @@ fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
         title.size = size;
         changed = true;
     }
+    if let Some(wrap) = args.number("wrap")? {
+        let wrap = wrap as f32;
+        if wrap != 0.0 && !Title::WRAPS.contains(&wrap) {
+            return Err(format!("wrap must be from {} to {}, or 0 for lines as they are written", Title::WRAPS.start(), Title::WRAPS.end()));
+        }
+        title.wrap = (wrap != 0.0).then_some(wrap);
+        changed = true;
+    }
     if let Some(color) = args.text("color")? {
         let hex = color.strip_prefix('#').unwrap_or(color);
         let parsed: Option<Vec<u8>> = (hex.len() == 6 || hex.len() == 8)
@@ -360,8 +381,11 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     let (_, clip, _) = find(timeline, args.clip_id()?)?;
     let mut edits = Vec::new();
     if let Some(volume) = args.number("volume")? {
-        if !(0.0..=2.0).contains(&volume) {
-            return Err("volume must be from 0 (silent) to 2 (twice as loud)".to_string());
+        if !(0.0..=f64::from(MOST_VOLUME)).contains(&volume) {
+            return Err(format!("volume must be from 0 (silent) to {MOST_VOLUME} ({MOST_VOLUME} times as loud)"));
+        }
+        if clip.volume_keys.is_keyed(VolumeProperty) {
+            refuse_keyed(vec!["volume".to_string()])?;
         }
         edits.push(Edit::SetVolume { clip: clip.id, volume: volume as f32 });
     }
@@ -374,15 +398,15 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     if let Some(on) = args.flag("transparency")? {
         edits.push(Edit::SetTransparency { clip: clip.id, on });
     }
-    let words = ["text", "font", "size", "color"].iter().any(|name| args.has(name));
+    let words = ["text", "font", "size", "color", "wrap"].iter().any(|name| args.has(name));
     if words {
         let Some(title) = clip.media.title.clone() else {
-            return Err("text, font, size and color are for text clips".to_string());
+            return Err("text, font, size, color and wrap are for text clips".to_string());
         };
         let (title, _) = titled(title, args)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }
-    one_or_many("Clip", edits, "give at least one of volume, speed, transparency, text, font, size, color")
+    one_or_many("Clip", edits, "give at least one of volume, speed, transparency, text, font, size, color, wrap")
 }
 
 /// Refuses changing numbers that go by their keyframes: their own value would not be seen.
@@ -688,11 +712,15 @@ enum Keyable {
     Style(StyleProperty),
     Colour(GradeProperty),
     Text(TextProperty),
+    Volume,
 }
 
 fn keyable(name: &str) -> Result<Keyable, String> {
     fn find_in<P: Keyed>(name: &str) -> Option<P> {
         P::EVERY.iter().copied().find(|property| property.key_name() == name)
+    }
+    if name == "volume" {
+        return Ok(Keyable::Volume);
     }
     let (family, rest) = name.split_once('.').unwrap_or(("", name));
     let found = match family {
@@ -704,7 +732,7 @@ fn keyable(name: &str) -> Result<Keyable, String> {
     };
     found.ok_or_else(|| {
         format!(
-            "\"{name}\" is not a number that can have keyframes: name it as transform.<name>, style.<name>, colour.<key> or text.<slot>_<number> (list_options lists them)"
+            "\"{name}\" is not a number that can have keyframes: name it as transform.<name>, style.<name>, colour.<key>, text.<slot>_<number> or volume (list_options lists them)"
         )
     })
 }
@@ -803,6 +831,17 @@ fn key_edit(timeline: &Timeline, args: &Args, put: bool) -> Result<Edit, String>
             if let Some(value) = kept {
                 let setting = property.setting();
                 edits.insert(0, Edit::SetGrade { clip: id, grade: setting.set(&clip.grade, value) });
+            }
+            Edit::Many { label, edits }
+        }
+        Keyable::Volume => {
+            if put && args.need_number("value")? > f64::from(MOST_VOLUME) {
+                return Err(format!("volume must be from 0 (silent) to {MOST_VOLUME} ({MOST_VOLUME} times as loud)"));
+            }
+            let (keyframes, kept) = change_keys(&clip.volume_keys, VolumeProperty, put, args, clip, start)?;
+            let mut edits = vec![Edit::SetVolumeKeys { clip: id, keyframes }];
+            if let Some(volume) = kept {
+                edits.insert(0, Edit::SetVolume { clip: id, volume });
             }
             Edit::Many { label, edits }
         }
