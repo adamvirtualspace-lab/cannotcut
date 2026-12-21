@@ -109,9 +109,13 @@ impl Curve {
 
     /// What `value` (0 to 1) becomes.
     pub fn apply(&self, value: f32) -> f32 {
+        self.apply_with(&self.slopes(), value)
+    }
+
+    /// [`Self::apply`], given the curve's own [`Self::slopes`]: for many values in a row.
+    pub fn apply_with(&self, slopes: &[f32; MOST_POINTS], value: f32) -> f32 {
         let x = value.clamp(0.0, 1.0);
         let points = self.points();
-        let slopes = self.slopes();
         let at = points
             .windows(2)
             .position(|pair| x <= pair[1][0])
@@ -449,17 +453,30 @@ impl Grade {
     /// A pixel's luma and chroma (`y`, `cb`, `cr`, 0 to 1, BT.709 limited range as films keep
     /// them) with the colour settings applied: the basics, then the rest on its RGB.
     pub fn color(&self, y: f32, cb: f32, cr: f32) -> (f32, f32, f32) {
-        let (y, cb, cr) = self.basics(y, cb, cr);
-        if !self.works_on_rgb() {
-            return (y, cb, cr);
+        self.coloring()(y, cb, cr)
+    }
+
+    /// [`Self::color`] for many pixels: what is the same for all of them is worked out once.
+    pub fn coloring(&self) -> impl Fn(f32, f32, f32) -> (f32, f32, f32) + Sync + '_ {
+        let on_rgb = self.works_on_rgb();
+        let slopes = self.curves.each_ref().map(Curve::slopes);
+        move |y, cb, cr| {
+            let (y, cb, cr) = self.basics(y, cb, cr);
+            if !on_rgb {
+                return (y, cb, cr);
+            }
+            let [y, cb, cr] = yuv_of(self.finish_with(&slopes, rgb_of([y, cb, cr])));
+            (y, cb, cr)
         }
-        let [y, cb, cr] = yuv_of(self.finish(rgb_of([y, cb, cr])));
-        (y, cb, cr)
     }
 
     /// A gamma-encoded RGB colour (0 to 1) with the settings that work on RGB applied, in
     /// their order. The viewer's shader does the same.
     pub fn finish(&self, rgb: [f32; 3]) -> [f32; 3] {
+        self.finish_with(&self.curves.each_ref().map(Curve::slopes), rgb)
+    }
+
+    fn finish_with(&self, slopes: &[[f32; MOST_POINTS]; 4], rgb: [f32; 3]) -> [f32; 3] {
         let mut color = rgb.map(|channel| channel.clamp(0.0, 1.0));
         if self.exposure != 0.0 {
             let gain = self.exposure.exp2();
@@ -512,7 +529,8 @@ impl Grade {
         let [master, red, green, blue] = &self.curves;
         if self.curves != [Curve::STRAIGHT; 4] {
             for (channel, curve) in [red, green, blue].into_iter().enumerate() {
-                color[channel] = curve.apply(master.apply(color[channel]));
+                let value = master.apply_with(&slopes[0], color[channel]);
+                color[channel] = curve.apply_with(&slopes[channel + 1], value);
             }
         }
         color.map(|channel| channel.clamp(0.0, 1.0))

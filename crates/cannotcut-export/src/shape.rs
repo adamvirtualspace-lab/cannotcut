@@ -5,6 +5,7 @@
 //! Distances are shares of the frame's height, negative inside the shape. The viewer's shader
 //! works them the same way.
 
+use cannotcut_media::spread;
 use cannotcut_timeline::Affine;
 
 /// How far each pixel of a picture is from the edge of what it shows, in pixels: negative
@@ -28,25 +29,30 @@ pub fn signed_distances(alpha: &[u8], width: usize, height: usize) -> Vec<f32> {
         return field;
     }
     let mut envelope = Envelope::default();
+    let mut out = vec![0.0; width.max(height)];
 
     // Outside: to the nearest pixel of the shape, all of which are in these columns and rows.
+    // `columns` keeps each column's distances together.
     let across = right - left + 1;
     let mut columns = vec![FAR; across * height];
-    let mut out = vec![0.0; width.max(height)];
-    for column in 0..across {
-        let shape = (top..=bottom).filter(|y| inside(left + column, *y));
-        envelope.measure(shape.map(|y| (y, 0.0)), &mut out[..height]);
-        for (y, distance) in out[..height].iter().enumerate() {
-            columns[y * across + column] = *distance;
+    spread(&mut columns, height, |first, part| {
+        let mut envelope = Envelope::default();
+        for (column, out) in part.chunks_exact_mut(height).enumerate() {
+            let shape = (top..=bottom).filter(|y| inside(left + first + column, *y));
+            envelope.measure(shape.map(|y| (y, 0.0)), out);
         }
-    }
-    for (row, distances) in field.chunks_exact_mut(width).zip(columns.chunks_exact(across)) {
-        let reached = distances.iter().enumerate().filter(|(_, distance)| **distance < FAR);
-        envelope.measure(reached.map(|(column, distance)| (left + column, *distance)), row);
-        for distance in row {
-            *distance = (distance.sqrt() - 0.5).max(0.0);
+    });
+    spread(&mut field, width, |first, part| {
+        let mut envelope = Envelope::default();
+        for (y, row) in part.chunks_exact_mut(width).enumerate() {
+            let distances = (0..across).map(|column| columns[column * height + first + y]);
+            let reached = distances.enumerate().filter(|(_, distance)| *distance < FAR);
+            envelope.measure(reached.map(|(column, distance)| (left + column, distance)), row);
+            for distance in row {
+                *distance = (distance.sqrt() - 0.5).max(0.0);
+            }
         }
-    }
+    });
 
     // Inside: to the nearest pixel not of the shape. However far in, none is nearer beyond the
     // pixels right round it than there.

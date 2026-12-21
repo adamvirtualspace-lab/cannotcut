@@ -167,10 +167,12 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
 
     let [red, green, blue, opacity] = title.color;
     let (y, cb, cr) = to_yuv([red, green, blue]);
-    let alpha = cover
-        .iter()
-        .map(|coverage| (coverage.clamp(0.0, 1.0) * f32::from(opacity)).round() as u8)
-        .collect();
+    let mut alpha = vec![0u8; cover.len()];
+    cannotcut_media::spread(&mut alpha, width as usize, |first, rows| {
+        for (out, coverage) in rows.iter_mut().zip(&cover[first * width as usize..]) {
+            *out = (coverage.clamp(0.0, 1.0) * f32::from(opacity)).round() as u8;
+        }
+    });
     let pixels = width as usize * height as usize;
     TitlePicture {
         width,

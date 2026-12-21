@@ -11,6 +11,7 @@ mod audio;
 mod export;
 mod gate;
 mod session;
+mod spread;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,7 @@ pub use export::{
     AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, picture_size,
     probe,
 };
+pub use spread::spread;
 use gate::Gate;
 use session::{Converted, Session};
 

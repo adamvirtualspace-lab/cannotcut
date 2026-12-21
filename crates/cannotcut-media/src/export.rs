@@ -1,6 +1,7 @@
 //! Writing a film: full-size pictures read from clips, and an MP4 file they and the sound are
 //! encoded into.
 
+use crate::spread::spread;
 use std::path::Path;
 use std::ptr;
 
@@ -276,8 +277,8 @@ impl FilmPicture {
         area: [u32; 4],
         blur: f32,
         sharpen: Option<&dyn Fn(f32, f32) -> f32>,
-        color: &dyn Fn(f32, f32, f32) -> (f32, f32, f32),
-        vignette: &dyn Fn(f32, f32) -> f32,
+        color: &(dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync),
+        vignette: &(dyn Fn(f32, f32) -> f32 + Sync),
     ) {
         let [left, top, width, height] = area.map(|side| side as usize & !1);
         if width == 0 || height == 0 {
@@ -292,12 +293,14 @@ impl FilmPicture {
         {
             let stride = self.frame.stride(0);
             let data = self.frame.data(0);
-            for row in 0..height {
-                let line = &data[(top + row) * stride + left..][..width];
-                for (out, value) in luma[row * width..][..width].iter_mut().zip(line) {
-                    *out = f32::from(*value) / 255.0;
+            spread(&mut luma, width, |first, rows| {
+                for (row, out) in rows.chunks_exact_mut(width).enumerate() {
+                    let line = &data[(top + first + row) * stride + left..][..width];
+                    for (out, value) in out.iter_mut().zip(line) {
+                        *out = f32::from(*value) / 255.0;
+                    }
                 }
-            }
+            });
             for row in 0..chroma_height {
                 for column in 0..chroma_width {
                     let (x, y) = (left / 2 + column, top / 2 + row);
@@ -337,41 +340,56 @@ impl FilmPicture {
         // Across the area, -1 to 1 each way, at the middle of a pixel.
         let across = |x: f32, y: f32| (x / width as f32 * 2.0 - 1.0, y / height as f32 * 2.0 - 1.0);
         let (source_blue, source_red) = (blue.clone(), red.clone());
-        let block_luma: Vec<f32> = (0..chroma_height)
-            .flat_map(|y| (0..chroma_width).map(move |x| (x, y)))
-            .map(|(x, y)| {
-                let at = |dx: usize, dy: usize| luma[(2 * y + dy) * width + 2 * x + dx];
-                (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0
-            })
-            .collect();
-        for y in 0..height {
-            for x in 0..width {
-                let block = (y / 2) * chroma_width + x / 2;
-                let (graded, _, _) = color(luma[y * width + x], source_blue[block], source_red[block]);
-                let (u, v) = across(x as f32 + 0.5, y as f32 + 0.5);
-                luma[y * width + x] = graded * vignette(u, v);
+        let mut block_luma = vec![0.0f32; chroma_width * chroma_height];
+        spread(&mut block_luma, chroma_width, |first, rows| {
+            for (row, out) in rows.chunks_exact_mut(chroma_width).enumerate() {
+                let y = first + row;
+                for (x, out) in out.iter_mut().enumerate() {
+                    let at = |dx: usize, dy: usize| luma[(2 * y + dy) * width + 2 * x + dx];
+                    *out = (at(0, 0) + at(1, 0) + at(0, 1) + at(1, 1)) / 4.0;
+                }
             }
-        }
-        for y in 0..chroma_height {
-            for x in 0..chroma_width {
-                let at = y * chroma_width + x;
-                let (_, cb, cr) = color(block_luma[at], source_blue[at], source_red[at]);
-                let (u, v) = across(2.0 * x as f32 + 1.0, 2.0 * y as f32 + 1.0);
-                let kept = vignette(u, v);
-                blue[at] = (cb - 0.5) * kept + 0.5;
-                red[at] = (cr - 0.5) * kept + 0.5;
+        });
+        spread(&mut luma, width, |first, rows| {
+            for (row, out) in rows.chunks_exact_mut(width).enumerate() {
+                let y = first + row;
+                for (x, out) in out.iter_mut().enumerate() {
+                    let block = (y / 2) * chroma_width + x / 2;
+                    let (graded, _, _) = color(*out, source_blue[block], source_red[block]);
+                    let (u, v) = across(x as f32 + 0.5, y as f32 + 0.5);
+                    *out = graded * vignette(u, v);
+                }
             }
+        });
+        let mut pairs = vec![(0.0f32, 0.0f32); chroma_width * chroma_height];
+        spread(&mut pairs, chroma_width, |first, rows| {
+            for (row, out) in rows.chunks_exact_mut(chroma_width).enumerate() {
+                let y = first + row;
+                for (x, out) in out.iter_mut().enumerate() {
+                    let at = y * chroma_width + x;
+                    let (_, cb, cr) = color(block_luma[at], source_blue[at], source_red[at]);
+                    let (u, v) = across(2.0 * x as f32 + 1.0, 2.0 * y as f32 + 1.0);
+                    let kept = vignette(u, v);
+                    *out = ((cb - 0.5) * kept + 0.5, (cr - 0.5) * kept + 0.5);
+                }
+            }
+        });
+        for ((blue, red), (cb, cr)) in blue.iter_mut().zip(&mut red).zip(&pairs) {
+            (*blue, *red) = (*cb, *cr);
         }
         // Back into the frame.
         let byte = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
         let stride = self.frame.stride(0);
         let data = self.frame.data_mut(0);
-        for row in 0..height {
-            let line = &mut data[(top + row) * stride + left..][..width];
-            for (out, value) in line.iter_mut().zip(&luma[row * width..][..width]) {
-                *out = byte(*value);
+        let below = (data.len() - top * stride).min(height * stride);
+        spread(&mut data[top * stride..][..below], stride, |first, rows| {
+            for (row, line) in rows.chunks_mut(stride).enumerate() {
+                let from = &luma[(first + row) * width..][..width];
+                for (out, value) in line[left..][..width].iter_mut().zip(from) {
+                    *out = byte(*value);
+                }
             }
-        }
+        });
         for row in 0..chroma_height {
             for column in 0..chroma_width {
                 let (x, y) = (left / 2 + column, top / 2 + row);
@@ -394,6 +412,94 @@ impl FilmPicture {
         }
     }
 
+    /// What [`Self::adjust`] makes of each luma sample through `color`, by its value and its
+    /// block's chroma: for [`Self::recolor`].
+    pub fn luma_table(color: &(dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync)) -> Vec<u8> {
+        let mut table = vec![0u8; 1 << 24];
+        spread(&mut table, 1 << 8, |first, rows| {
+            for (row, out) in rows.chunks_exact_mut(1 << 8).enumerate() {
+                let share = |value: usize| (value & 255) as f32 / 255.0;
+                let (luma, blue) = (share((first + row) >> 8), share(first + row));
+                for (red, out) in out.iter_mut().enumerate() {
+                    *out = (color(luma, blue, share(red)).0.clamp(0.0, 1.0) * 255.0).round() as u8;
+                }
+            }
+        });
+        table
+    }
+
+    /// [`Self::adjust`] by `color` alone, with nothing blurred, sharpened or darkened, sample
+    /// for sample the same: `table` is the colour's [`Self::luma_table`]. False, with nothing
+    /// done, for a picture that is not NV12.
+    pub fn recolor(
+        &mut self,
+        area: [u32; 4],
+        table: &[u8],
+        color: &(dyn Fn(f32, f32, f32) -> (f32, f32, f32) + Sync),
+    ) -> bool {
+        let [left, top, width, height] = area.map(|side| side as usize & !1);
+        if self.frame.format() != Pixel::NV12 || table.len() != 1 << 24 {
+            return false;
+        }
+        if width == 0 || height == 0 {
+            return true;
+        }
+        // Chroma first, from luma as it was; luma then needs the chroma that was.
+        let chroma_stride = self.frame.stride(1);
+        let mut was = vec![0u8; width * (height / 2)];
+        for (row, out) in was.chunks_exact_mut(width).enumerate() {
+            out.copy_from_slice(&self.frame.data(1)[(top / 2 + row) * chroma_stride + left..][..width]);
+        }
+        let mut made = vec![0u8; was.len()];
+        {
+            let stride = self.frame.stride(0);
+            let luma = self.frame.data(0);
+            let was = &was;
+            spread(&mut made, width, |first, rows| {
+                // Blocks alike come again and again: what they became is kept by what they were.
+                let mut known = vec![(u64::MAX, [0u8; 2]); 1 << 14];
+                for (row, out) in rows.chunks_exact_mut(width).enumerate() {
+                    let y = first + row;
+                    let upper = &luma[(top + 2 * y) * stride + left..][..width];
+                    let lower = &luma[(top + 2 * y + 1) * stride + left..][..width];
+                    let chroma = &was[y * width..][..width];
+                    for x in (0..width).step_by(2) {
+                        let share = |value: u8| f32::from(value) / 255.0;
+                        let mean = (share(upper[x]) + share(upper[x + 1]) + share(lower[x]) + share(lower[x + 1])) / 4.0;
+                        let key = u64::from(mean.to_bits()) << 16 | u64::from(chroma[x]) << 8 | u64::from(chroma[x + 1]);
+                        let place = &mut known[(key.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 50) as usize];
+                        if place.0 != key {
+                            let (_, cb, cr) = color(mean, share(chroma[x]), share(chroma[x + 1]));
+                            // As the vignette leaves it where there is none.
+                            let byte = |value: f32| (((value - 0.5) + 0.5).clamp(0.0, 1.0) * 255.0).round() as u8;
+                            *place = (key, [byte(cb), byte(cr)]);
+                        }
+                        out[x..x + 2].copy_from_slice(&place.1);
+                    }
+                }
+            });
+        }
+        let stride = self.frame.stride(0);
+        let data = self.frame.data_mut(0);
+        let below = (data.len() - top * stride).min(height * stride);
+        spread(&mut data[top * stride..][..below], stride, |first, rows| {
+            for (row, line) in rows.chunks_mut(stride).enumerate() {
+                let chroma = &was[(first + row) / 2 * width..][..width];
+                for (pair, chroma) in line[left..][..width].chunks_exact_mut(2).zip(chroma.chunks_exact(2)) {
+                    let block = usize::from(chroma[0]) << 8 | usize::from(chroma[1]);
+                    for value in pair {
+                        *value = table[usize::from(*value) << 16 | block];
+                    }
+                }
+            }
+        });
+        let data = self.frame.data_mut(1);
+        for (row, from) in made.chunks_exact(width).enumerate() {
+            data[(top / 2 + row) * chroma_stride + left..][..width].copy_from_slice(from);
+        }
+        true
+    }
+
     /// Lays a layer over this picture: the part `area` of `layer` (left, top, width, height in
     /// pixels: where a [`ClipReader`] drew its picture, fitted inside the frame), placed by
     /// `corners` (a 2x2 matrix column by column and an offset, from -1 to 1 across the picture
@@ -408,12 +514,40 @@ impl FilmPicture {
         area: [u32; 4],
         corners: [f32; 6],
         opacity: f32,
-        mask: Option<&dyn Fn(f32, f32) -> f32>,
+        mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
         wash: Option<([f32; 3], f32)>,
     ) {
         let [column_x0, column_x1, column_y0, column_y1, offset_x, offset_y] = corners;
         let determinant = column_x0 * column_y1 - column_y0 * column_x1;
         if determinant.abs() < 1e-9 || opacity <= 0.0 || area[2] == 0 || area[3] == 0 {
+            return;
+        }
+        // A picture that fills the frame and is all seen: each sample lands on its own place (to
+        // within a two-thousandth of one, far too little to round to another value).
+        let unmoved = corners.iter().zip([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).all(|(is, rest)| *is == rest);
+        if unmoved
+            && opacity >= 1.0
+            && layer.alpha.is_none()
+            && mask.is_none()
+            && wash.is_none_or(|(_, amount)| amount <= 0.0)
+            && area == [0, 0, self.frame.width(), self.frame.height()]
+            && layer.frame.format() == self.frame.format()
+        {
+            let planes: &[(usize, usize)] = if self.frame.format() == Pixel::NV12 {
+                &[(1, 1), (1, 2)]
+            } else {
+                &[(1, 1), (2, 2), (2, 2)]
+            };
+            let (width, height) = (self.frame.width() as usize, self.frame.height() as usize);
+            for (plane, (across, down)) in planes.iter().enumerate() {
+                let (stride, from_stride) = (self.frame.stride(plane), layer.frame.stride(plane));
+                let (columns, rows) = (width / across, height / down);
+                let from = layer.frame.data(plane);
+                let to = self.frame.data_mut(plane);
+                for row in 0..rows {
+                    to[row * stride..][..columns].copy_from_slice(&from[row * from_stride..][..columns]);
+                }
+            }
             return;
         }
         // From a point of the frame back to the picture: the matrix's inverse, row by row.
@@ -426,11 +560,32 @@ impl FilmPicture {
         let (width, height) = (self.frame.width() as f32, self.frame.height() as f32);
         let opacity = opacity.min(1.0);
         // How much of the layer is seen at a point of it, in luma pixels.
+        let row_length = layer.frame.width() as usize;
+        let alpha = layer.alpha.as_deref();
+        // Where in the layer anything is seen, from -1 to 1 across its area, y up: there is
+        // nothing to lay outside it. A few pixels more, for what is read between pixels.
+        let mut reach = [-1.0f32, -1.0, 1.0, 1.0];
+        if let Some(alpha) = alpha {
+            let (mut first_x, mut last_x, mut first_y, mut last_y) = (usize::MAX, 0, usize::MAX, 0);
+            for (y, row) in alpha.chunks_exact(row_length.max(1)).enumerate() {
+                if let Some(first) = row.iter().position(|value| *value > 0) {
+                    let last = row.iter().rposition(|value| *value > 0).unwrap_or(first);
+                    (first_x, last_x) = (first_x.min(first), last_x.max(last));
+                    (first_y, last_y) = (first_y.min(y), y);
+                }
+            }
+            if first_x > last_x {
+                return;
+            }
+            let [left, top, across, down] = area.map(|side| side as f32);
+            let x = |at: f32| ((at - left) / across * 2.0 - 1.0).clamp(-1.0, 1.0);
+            let y = |at: f32| (1.0 - (at - top) / down * 2.0).clamp(-1.0, 1.0);
+            reach = [x(first_x as f32 - 4.0), y(last_y as f32 + 5.0), x(last_x as f32 + 5.0), y(first_y as f32 - 4.0)];
+        }
         let seen = |x: f32, y: f32| -> f32 {
-            let Some(alpha) = &layer.alpha else {
+            let Some(alpha) = alpha else {
                 return opacity;
             };
-            let row_length = layer.frame.width() as usize;
             let [left, top] = [area[0] as f32, area[1] as f32];
             let [right, bottom] = [left + area[2] as f32 - 1.0, top + area[3] as f32 - 1.0];
             let read = |x: f32, y: f32| {
@@ -461,7 +616,8 @@ impl FilmPicture {
             // Only where the placed picture can be: the box round its four corners.
             let mut low = [f32::MAX; 2];
             let mut high = [f32::MIN; 2];
-            for corner in [[-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0f32]] {
+            let [low_x, low_y, high_x, high_y] = reach;
+            for corner in [[low_x, low_y], [high_x, low_y], [low_x, high_y], [high_x, high_y]] {
                 let x = column_x0 * corner[0] + column_y0 * corner[1] + offset_x;
                 let y = column_x1 * corner[0] + column_y1 * corner[1] + offset_y;
                 let pixel = [(x + 1.0) / 2.0 * width / scale, (1.0 - y) / 2.0 * height / scale];
@@ -476,7 +632,13 @@ impl FilmPicture {
             let last_row = (high[1].ceil().max(0.0) as usize).min(rows);
             let data = target.data_mut(plane);
             let values = if interleaved { 2 } else { 1 };
-            for row in first_row..last_row {
+            if first_row >= last_row {
+                return;
+            }
+            let end = (last_row * stride).min(data.len());
+            spread(&mut data[first_row * stride..end], stride, |first, band| {
+            for (row_in_band, data) in band.chunks_mut(stride).enumerate() {
+                let row = first_row + first + row_in_band;
                 let frame_y = 1.0 - (row as f32 + 0.5) * scale / height * 2.0;
                 let y = frame_y - offset_y;
                 for column in first_column..last_column {
@@ -510,13 +672,14 @@ impl FilmPicture {
                         };
                         let mut sampled = bilinear(read, source_x, source_y);
                         sampled += (towards - sampled) * wash_amount;
-                        let at = row * stride + column * values + value;
+                        let at = column * values + value;
                         let under = f32::from(data[at]);
                         let laid = under + (sampled - under) * seen;
                         data[at] = laid.round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }
+            });
         };
         let nv12 = self.frame.format() == Pixel::NV12;
         let [y, cb, cr] = washed;
@@ -532,7 +695,7 @@ impl FilmPicture {
     /// Paints `color` (red, green and blue, 0 to 1) over this picture, as much at each point
     /// of the frame (-1 to 1 across it, y up) as `amount` gives there, 0 to 1. Only within
     /// `bounds`, in the frame's units: left, bottom, right and top.
-    pub fn paint(&mut self, color: [f32; 3], bounds: [f32; 4], amount: &dyn Fn(f32, f32) -> f32) {
+    pub fn paint(&mut self, color: [f32; 3], bounds: [f32; 4], amount: &(dyn Fn(f32, f32) -> f32 + Sync)) {
         let (width, height) = (self.frame.width() as f32, self.frame.height() as f32);
         let [y_value, cb, cr] = yuv_of(color);
         let [left, bottom, right, top] = bounds;
@@ -545,7 +708,13 @@ impl FilmPicture {
             let (first_column, last_column) = (column_of(left), (column_of(right) + 1).min(columns));
             let (first_row, last_row) = (row_of(top), (row_of(bottom) + 1).min(rows));
             let data = target.data_mut(plane);
-            for row in first_row..last_row {
+            if first_row >= last_row {
+                return;
+            }
+            let end = (last_row * stride).min(data.len());
+            spread(&mut data[first_row * stride..end], stride, |first, band| {
+            for (row_in_band, data) in band.chunks_mut(stride).enumerate() {
+                let row = first_row + first + row_in_band;
                 let frame_y = 1.0 - (row as f32 + 0.5) * scale / height * 2.0;
                 for column in first_column..last_column {
                     let frame_x = (column as f32 + 0.5) * scale / width * 2.0 - 1.0;
@@ -554,12 +723,13 @@ impl FilmPicture {
                         continue;
                     }
                     for (value, towards) in values.iter().enumerate() {
-                        let at = row * stride + column * values.len() + value;
+                        let at = column * values.len() + value;
                         let under = f32::from(data[at]);
                         data[at] = (under + (towards - under) * share).round().clamp(0.0, 255.0) as u8;
                     }
                 }
             }
+            });
         };
         paint_plane(&mut self.frame, 0, 1.0, &[y_value]);
         if self.frame.format() == Pixel::NV12 {
@@ -1407,7 +1577,56 @@ fn yuv_of([red, green, blue]: [f32; 3]) -> [f32; 3] {
 
 #[cfg(test)]
 mod tests {
-    use super::fit;
+    use super::{FilmPicture, Pixel, fit};
+
+    /// An NV12 picture of noise, with every value of luma and chroma in it somewhere.
+    fn noise(width: u32, height: u32, mut seed: u32) -> FilmPicture {
+        let mut picture = FilmPicture::new(Pixel::NV12, width, height);
+        for plane in 0..2 {
+            for value in picture.frame.data_mut(plane) {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                *value = (seed >> 24) as u8;
+            }
+        }
+        picture
+    }
+
+    /// Its samples row by row, without what pads the rows.
+    fn samples(picture: &FilmPicture) -> Vec<u8> {
+        let (width, height) = (picture.frame.width() as usize, picture.frame.height() as usize);
+        [(0, height), (1, height / 2)]
+            .into_iter()
+            .flat_map(|(plane, rows)| (0..rows).map(move |row| (plane, row)))
+            .flat_map(|(plane, row)| picture.frame.data(plane)[row * picture.frame.stride(plane)..][..width].to_vec())
+            .collect()
+    }
+
+    #[test]
+    fn colour_looked_up_is_the_colour_worked_out() {
+        let color = |y: f32, cb: f32, cr: f32| (y * y * 1.1 - 0.03 * cr, cb * 0.9 + 0.04 * y, 0.5 + (cr - 0.5) * (1.4 - y));
+        let table = FilmPicture::luma_table(&color);
+        // The whole picture, and a part of it with bars round it.
+        for area in [[0, 0, 640, 360], [80, 20, 480, 320]] {
+            let mut worked_out = noise(640, 360, 7);
+            let mut looked_up = noise(640, 360, 7);
+            worked_out.adjust(area, 0.0, None, &color, &|_, _| 1.0);
+            assert!(looked_up.recolor(area, &table, &color));
+            assert!(samples(&worked_out) == samples(&looked_up), "{area:?}");
+        }
+        assert!(!FilmPicture::blank(64, 64).recolor([0, 0, 64, 64], &table, &color));
+    }
+
+    #[test]
+    fn an_unmoved_picture_copied_is_the_picture_laid_over() {
+        let (area, corners) = ([0, 0, 640, 360], [1.0, 0.0, 0.0, 1.0, 0.0, 0.0]);
+        let layer = noise(640, 360, 3);
+        let (mut copied, mut laid) = (noise(640, 360, 9), noise(640, 360, 9));
+        copied.lay_over(&layer, area, corners, 1.0, None, None);
+        // A mask that hides nothing takes the long way round.
+        laid.lay_over(&layer, area, corners, 1.0, Some(&|_, _| 1.0), None);
+        assert!(samples(&copied) == samples(&layer));
+        assert!(samples(&laid) == samples(&layer));
+    }
 
     #[test]
     fn clips_fit_the_film_whole_and_centred_sizes_stay_even() {

@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use cannotcut_audio::{Mixer, frame_to_sample};
 use cannotcut_media::{CHANNELS, ClipReader, FilmFormat, FilmPicture, FilmWriter, picture_size};
-use cannotcut_timeline::{Affine, ClipId, Drawn, Shot, Timeline, Title, shadow_offset};
+use cannotcut_timeline::{Affine, ClipId, Drawn, Grade, Shot, Timeline, Title, shadow_offset};
 
 const SAMPLE_RATE: u32 = 48_000;
 /// Sound is mixed this many samples at a time.
@@ -32,6 +32,32 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 const OPEN_READERS: usize = 3;
 /// Titles kept drawn, for timelines that go back and forth between them.
 const DRAWN_TITLES: usize = 8;
+/// How many grades' tables are kept, 16 MB each.
+const GRADE_TABLES: usize = 4;
+
+/// What the grades met last make of each luma sample ([`FilmPicture::luma_table`]), the one
+/// met last at the front.
+#[derive(Default)]
+struct GradeTables(Vec<(Grade, Option<Vec<u8>>)>);
+
+impl GradeTables {
+    /// The table of `grade`, made when it is met a second time: one that changes with every
+    /// frame, by its keyframes, is quicker worked out as it is than looked up.
+    fn of(&mut self, grade: Grade) -> Option<&[u8]> {
+        match self.0.iter().position(|(met, _)| *met == grade) {
+            Some(at) => {
+                self.0[..=at].rotate_right(1);
+                let table = &mut self.0[0].1;
+                Some(table.get_or_insert_with(|| FilmPicture::luma_table(&grade.coloring())))
+            }
+            None => {
+                self.0.truncate(GRADE_TABLES - 1);
+                self.0.insert(0, (grade, None));
+                None
+            }
+        }
+    }
+}
 
 /// What an export reports while it runs.
 #[derive(Clone, Debug)]
@@ -251,6 +277,7 @@ struct Composer<'a> {
     /// Text clips' words, drawn once each, with how much of each pixel they cover and, once
     /// asked for, how far each is from the edge of the letters; the one used last at the end.
     titles: Vec<DrawnTitle>,
+    tables: GradeTables,
     film_size: (u32, u32),
     /// Shapes that reveal a picture are drawn in a frame this many times as wide as high.
     aspect: f32,
@@ -274,6 +301,7 @@ impl<'a> Composer<'a> {
             readers: Vec::new(),
             spare: like.blank_like(),
             titles: Vec::new(),
+            tables: GradeTables::default(),
             film_size,
             aspect: film_size.0 as f32 / film_size.1.max(1) as f32,
             pixel: 1.0 / film_size.1.max(1) as f32,
@@ -337,7 +365,7 @@ impl<'a> Composer<'a> {
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
                 let (mask, wash) = (shot.reveal.mask, shot.reveal.wash);
                 let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
-                let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
+                let shown = mask.is_some().then_some(&shown as &(dyn Fn(f32, f32) -> f32 + Sync));
                 let wash = wash.map(|wash| (wash.color, wash.amount));
                 let (width, height) = (film_size.0 as usize, film_size.1 as usize);
                 let styled = shot.framing.2.is_on();
@@ -393,13 +421,16 @@ impl<'a> Composer<'a> {
             if !plain && let Some(area) = reader.drawn_area() {
                 // Its colour and filters, worked out here as the viewer works them on the GPU.
                 let grade = shot.framing.1;
-                if !grade.is_neutral() {
+                let only_colors = grade.blur_radius(area[3]) < 0.5 && grade.sharpen <= 0.0 && grade.vignette <= 0.0;
+                let table = if grade.is_neutral() || !only_colors { None } else { self.tables.of(grade) };
+                let recolored = table.is_some_and(|table| spare.recolor(area, table, &grade.coloring()));
+                if !grade.is_neutral() && !recolored {
                     let sharpen = |y: f32, around: f32| grade.sharpened(y, around);
                     spare.adjust(
                         area,
                         grade.blur_radius(area[3]),
                         (grade.sharpen > 0.0).then_some(&sharpen as &dyn Fn(f32, f32) -> f32),
-                        &|y, cb, cr| grade.color(y, cb, cr),
+                        &grade.coloring(),
                         &|x, y| grade.vignette_at(x, y),
                     );
                 }
@@ -407,7 +438,7 @@ impl<'a> Composer<'a> {
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
                 let (mask, wash) = (shot.reveal.mask, shot.reveal.wash);
                 let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
-                let shown = mask.is_some().then_some(&shown as &dyn Fn(f32, f32) -> f32);
+                let shown = mask.is_some().then_some(&shown as &(dyn Fn(f32, f32) -> f32 + Sync));
                 let wash = wash.map(|wash| (wash.color, wash.amount));
                 let styled = shot.framing.2.is_on();
                 let shape = Shape {
@@ -443,7 +474,7 @@ fn paint_style(
     drawn: &Drawn,
     shape: &Shape,
     seen: f32,
-    shown: Option<&dyn Fn(f32, f32) -> f32>,
+    shown: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
     pixel: f32,
     under: bool,
 ) {
@@ -509,3 +540,24 @@ fn paint_style(
     }
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_grade_gets_its_table_the_second_time_it_is_met() {
+        let mut tables = GradeTables::default();
+        let steady = Grade { saturation: 1.2, ..Grade::NEUTRAL };
+        assert!(tables.of(steady).is_none());
+        assert_eq!(tables.of(steady).unwrap().len(), 1 << 24);
+        // Another clip whose colour changes with every frame never gets one, and leaves the
+        // steady clip's alone.
+        for frame in 0..10 {
+            let changing = Grade { exposure: 0.1 * (frame + 1) as f32, ..Grade::NEUTRAL };
+            assert!(tables.of(changing).is_none());
+            assert!(tables.of(steady).is_some());
+        }
+        assert_eq!(tables.0.len(), GRADE_TABLES);
+        assert_eq!(tables.0.iter().filter(|(_, table)| table.is_some()).count(), 1);
+    }
+}
