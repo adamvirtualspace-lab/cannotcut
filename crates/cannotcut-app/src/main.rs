@@ -146,7 +146,15 @@ const MEMORY_REFRESH: Duration = Duration::from_secs(1);
 /// edge is being dragged the picture on screen is stretched instead, which costs nothing.
 const RESIZE_SETTLE: Duration = Duration::from_millis(150);
 const RESIZE_POLL: Duration = Duration::from_millis(50);
-const VIDEO_EXTENSIONS: &[&str] = &["mp4", "mov", "mkv", "webm", "m4v", "avi", "ts"];
+/// What the import dialog shows at first; "All files" there lets anything else FFmpeg reads in.
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mov", "mkv", "webm", "m4v", "avi", "ts", "mts", "m2ts", "mpg", "mpeg", "vob", "wmv",
+    "asf", "flv", "f4v", "3gp", "3g2", "ogv", "mxf", "dv",
+];
+const SOUND_EXTENSIONS: &[&str] = &[
+    "mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "wma", "aif", "aiff", "aifc", "mp2",
+    "m4b", "mka", "ac3", "eac3", "dts", "amr", "ape", "wv", "tta", "caf", "au", "w64",
+];
 const BYTES_PER_MB: usize = 1024 * 1024;
 /// Media files kept open at once, so going back and forth across a cut stays quick without every
 /// file of the project staying in memory. Those off screen rest after a moment, keeping only a
@@ -556,6 +564,9 @@ enum Message {
     WaveformRead(String, Option<Arc<Waveform>>),
     /// A project chosen to go on the timeline as a clip has been loaded, or could not be.
     NestedLoaded(PathBuf, Result<Arc<Nested>, String>),
+    /// A file being added that does not open as video: how many seconds of sound it has, or why
+    /// it cannot be added.
+    SoundProbed(PathBuf, Result<f64, String>),
     /// Open the project a clip plays, to edit it in place of the one it sits in.
     StepInside(ClipId),
     /// Go back to the project at this place on the path, outermost first.
@@ -963,6 +974,8 @@ struct App {
     opening: Option<u64>,
     /// A project for the first file in `adding` is being loaded.
     opening_project: bool,
+    /// The first file in `adding` did not open as video, and is being looked into for sound.
+    probing_sound: bool,
     /// The projects stepped out of to edit one they use, outermost first.
     parents: Vec<Parent>,
     /// How the project shown was when opened, stepped into or last saved: whether it has
@@ -1291,6 +1304,7 @@ impl App {
             adding: VecDeque::new(),
             opening: None,
             opening_project: false,
+            probing_sound: false,
             parents: Vec::new(),
             unchanged: Timeline::new("Untitled", EMPTY_PROJECT_RATE),
             nest_step: 0,
@@ -1467,6 +1481,7 @@ impl App {
         self.adding.clear();
         self.opening = None;
         self.opening_project = false;
+        self.probing_sound = false;
         self.layers.clear();
         self.pending = None;
         self.notice = None;
@@ -1669,7 +1684,7 @@ impl App {
     /// which takes opening it; files go on one at a time so they keep the order they were
     /// chosen in.
     fn add_next(&mut self) -> Task<Message> {
-        if self.opening.is_some() || self.opening_project {
+        if self.opening.is_some() || self.opening_project || self.probing_sound {
             return Task::none();
         }
         while let Some(path) = self.adding.front().cloned() {
@@ -1823,6 +1838,56 @@ impl App {
         );
         let media = TimelineMedia::from_path(path, media_rate, info.frame_count as i64);
         self.place_media_at_end(path, media);
+    }
+
+    /// Finds out, off the UI thread, whether the first file in `adding` has sound alone, after it
+    /// did not open as video for the reason in `failure`.
+    fn look_for_sound(&mut self, failure: String) -> Task<Message> {
+        let Some(path) = self.adding.front().cloned() else {
+            return Task::none();
+        };
+        self.probing_sound = true;
+        let (sender, read) = oneshot::channel();
+        let probed = path.clone();
+        // Were the thread not to start, the sender is dropped with it and `failure` is told.
+        let _ = std::thread::Builder::new()
+            .name("cannotcut-probe".to_string())
+            .spawn(move || {
+                let _ = sender.send(cannotcut_media::probe(&probed));
+            });
+        let found = async move {
+            match read.await {
+                Ok(Ok(facts)) if !facts.has_pictures => Ok(facts.seconds),
+                Ok(Err(error)) => Err(error.to_string()),
+                _ => Err(failure),
+            }
+        };
+        Task::perform(found, move |found| Message::SoundProbed(path.clone(), found))
+    }
+
+    /// Puts all of a file with sound alone on the lowest audio track, after what is there, or on
+    /// a new one.
+    fn place_sound(&mut self, path: &Path, seconds: f64) {
+        let timeline = self.history.timeline();
+        let Some(clip) = NewClip::sound(path, seconds, timeline.rate()) else {
+            self.notice = Some(format!("{} has no sound to play", file_name(path)));
+            return;
+        };
+        let (track, add) = timeline.sound_track();
+        let place = Edit::Place {
+            track,
+            at: timeline.track(track).map_or(0, |track| track.duration()),
+            clip,
+            mode: Placement::Overwrite,
+        };
+        let edit = Edit::Many {
+            label: "Add sound",
+            edits: add.into_iter().chain([place]).collect(),
+        };
+        match self.history.apply(&edit) {
+            Ok(_) => self.notice = None,
+            Err(error) => self.notice = Some(error.to_string()),
+        }
     }
 
     /// Puts all of another project on the main track, after what is there, unless that project
@@ -2393,7 +2458,11 @@ impl App {
         match message {
             Message::AddRequested => return ask(self.main_window, pick_clips, Message::FilesChosen),
             Message::FilesChosen(paths) => {
-                self.adding.extend(paths);
+                // Pictures first: the first of them sets the frame rate of an empty project.
+                let (sounds, others): (Vec<_>, Vec<_>) =
+                    paths.into_iter().partition(|path| has_extension(path, SOUND_EXTENSIONS));
+                self.adding.extend(others);
+                self.adding.extend(sounds);
                 return self.add_next();
             }
             Message::RendererProbed(on_gpu) => {
@@ -3644,6 +3713,19 @@ impl App {
                 }
                 return self.add_next();
             }
+            Message::SoundProbed(path, probed) => {
+                // Another project may have been opened since.
+                if !self.probing_sound || self.adding.front() != Some(&path) {
+                    return Task::none();
+                }
+                self.probing_sound = false;
+                self.adding.pop_front();
+                match probed {
+                    Ok(seconds) => self.place_sound(&path, seconds),
+                    Err(error) => self.notice = Some(format!("{}: {error}", file_name(&path))),
+                }
+                return self.add_next();
+            }
             Message::WaveformRead(target, waveform) => {
                 self.reading_waveform = false;
                 if let Some(waveform) = waveform {
@@ -3778,7 +3860,8 @@ impl App {
                 let ready = self.history.timeline().duration() > 0
                     && self.adding.is_empty()
                     && self.opening.is_none()
-                    && !self.opening_project;
+                    && !self.opening_project
+                    && !self.probing_sound;
                 if self.play_on_open && ready && self.playback.is_none() {
                     self.play_on_open = false;
                     return self.update(Message::PlayToggled);
@@ -3843,14 +3926,13 @@ impl App {
                 }
             }
             Media::Failed(error) => {
-                self.notice = Some(format!("{}: {error}", source.name));
-                // A file that does not open is left off the timeline; the rest still go on.
+                // A file being added that has no pictures to show may still have sound.
                 if self.opening == Some(generation) {
                     self.opening = None;
-                    self.adding.pop_front();
                     self.sources.retain(|source| source.generation != generation);
-                    return self.add_next();
+                    return self.look_for_sound(error);
                 }
+                self.notice = Some(format!("{}: {error}", source.name));
             }
         }
         Task::none()
@@ -6355,16 +6437,14 @@ async fn load_project(path: PathBuf) -> Result<(PathBuf, Timeline), String> {
 }
 
 async fn pick_clips(dialog: rfd::AsyncFileDialog) -> Vec<PathBuf> {
-    let both: Vec<&str> = VIDEO_EXTENSIONS
-        .iter()
-        .copied()
-        .chain([PROJECT_EXTENSION])
-        .collect();
+    let every = [VIDEO_EXTENSIONS, SOUND_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
     dialog
-        .set_title("Add video clips or projects")
-        .add_filter("Video or project", &both)
+        .set_title("Add video, sound or projects")
+        .add_filter("Video, sound or project", &every)
         .add_filter("Video", VIDEO_EXTENSIONS)
+        .add_filter("Sound", SOUND_EXTENSIONS)
         .add_filter("Project", &[PROJECT_EXTENSION])
+        .add_filter("All files", &["*"])
         .pick_files()
         .await
         .unwrap_or_default()
@@ -6389,8 +6469,12 @@ fn file_name(path: &Path) -> String {
 }
 
 fn is_project(path: &Path) -> bool {
+    has_extension(path, &[PROJECT_EXTENSION])
+}
+
+fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     path.extension()
-        .is_some_and(|extension| extension.eq_ignore_ascii_case(PROJECT_EXTENSION))
+        .is_some_and(|own| extensions.iter().any(|extension| own.eq_ignore_ascii_case(extension)))
 }
 
 /// What open media files, their picture sizes and decoders are known by: the full path. Two

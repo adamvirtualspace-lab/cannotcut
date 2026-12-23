@@ -127,12 +127,7 @@ fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
 /// one, else a new one on top; at its end unless asked otherwise.
 fn add_sound(host: &mut dyn Host, args: &Args, path: &std::path::Path, seconds: f64) -> Result<Value, String> {
     let timeline = host.timeline();
-    let rate = timeline.rate();
-    // Kept at the project's frame rate: sound has no frames of its own.
-    let frames = (seconds * rate.as_f64()).ceil() as i64;
-    let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-    let media = Media::from_path(path, rate, frames);
-    let clip = NewClip::whole(name, Arc::new(media), rate).ok_or("the sound is shorter than one frame of the project")?;
+    let clip = NewClip::sound(path, seconds, timeline.rate()).ok_or("the sound is shorter than one frame of the project")?;
     let mut edits = Vec::new();
     let track = match args.index("track")? {
         Some(index) => {
@@ -142,14 +137,11 @@ fn add_sound(host: &mut dyn Host, args: &Args, path: &std::path::Path, seconds: 
             }
             index
         }
-        None => match timeline.tracks().position(|track| track.kind == TrackKind::Audio) {
-            Some(index) => index,
-            None => {
-                let index = timeline.tracks().len();
-                edits.push(Edit::AddTrack { index, kind: TrackKind::Audio, name: format!("Audio {}", index + 1) });
-                index
-            }
-        },
+        None => {
+            let (index, add) = timeline.sound_track();
+            edits.extend(add);
+            index
+        }
     };
     let at = match (args.int("at")?, timeline.track(track)) {
         (Some(at), _) => at,

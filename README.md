@@ -30,6 +30,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 
 **Edit**
 - Put clips on a timeline with as many tracks as you like
+- Import most video and sound files (MP4, MOV, MKV, WebM, AVI, MP3, WAV, M4A, FLAC, OGG and many more); anything else FFmpeg can read is under *All files*
 - Move, trim, split and delete clips
 - Click a picture in the viewer to select its clip
 - Type exact values into any number in *Details*, sums too: `120*2` gives 240

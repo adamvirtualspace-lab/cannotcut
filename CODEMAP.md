@@ -1,0 +1,175 @@
+# Code map
+
+A short guide to the code: what each file holds, its main types and functions,
+and how an edit, a frame or a file travels through them. Read this first; open
+only the files a change needs.
+
+- **What the app does, building it, shortcuts:** [README.md](README.md).
+- **Keep this file current:** when a file, a main type or a flow changes,
+  update its line here in the same commit.
+
+Line counts are approximate (December 2026).
+
+## Packages
+
+| Package | Uses | What |
+|---|---|---|
+| `cannotcut-timeline` | none of ours | Clips, tracks, edits, undo, nesting, keyframes, looks and the `.otio` format. No FFmpeg, no UI. |
+| `cannotcut-media` | none of ours | FFmpeg: scrubbing, decoding, reading sound, writing MP4. |
+| `cannotcut-audio` | timeline, media | Mixes a timeline's sound and plays it; keeps time for playback. |
+| `cannotcut-export` | timeline, media, audio | Draws whole frames on the CPU and makes the film. Also draws titles for the viewer. |
+| `cannotcut-control` | timeline, media, export | The tools an AI agent can call, and the link to a running editor. |
+| `cannotcut-mcp` | timeline, media, export, control | `cannotcut-mcp.exe`: the MCP server over stdin/stdout. |
+| `cannotcut-app` | all but mcp | `cannotcut.exe`: the iced 0.14 window. |
+
+The engine packages never depend on the UI. Test with `cargo test --workspace`;
+run with `cargo run --release -p cannotcut-app`. `package.ps1` and
+`installer/cannotcut.iss` make the portable zip and the installer;
+`.github/workflows/windows.yml` does the same on every push.
+
+## Ideas used everywhere
+
+- **Time is whole frames** at the timeline's `Rate` (an exact fraction). That
+  includes `Clip::source_start`. `Clip::media_frame` turns an offset in a clip
+  into a frame of its media's own rate. Sound has no frames, so a sound file's
+  media is given the project's rate.
+- **Every change is one `Edit`** applied through `History`. That makes it
+  undoable, whether it came from a drag, a key or an agent.
+- **`Media` is one of four things:** a file (`target`), another project
+  (`project`, linked by path or kept inside), words (`title`), or missing.
+- **Track 0 is the main track** and starts magnetic (clips keep together).
+  Video tracks are stacked bottom first; clips on `TrackKind::Audio` tracks are
+  only heard.
+- **Sizes and places are shares of the frame**, so preview and export agree at
+  any resolution.
+- **Looks are drawn twice:** on the GPU in `viewer.wgsl` and on the CPU in
+  `cannotcut-export` / `cannotcut-media/src/export.rs`. Change both together.
+
+## cannotcut-timeline/src
+
+| File | Lines | Holds |
+|---|---|---|
+| `lib.rs` | 64 | Modules and what is exported. |
+| `model.rs` | 880 | `Rate` (`rescale`), `Media`, `ClipId`, `Clip` (`transform_at`, `grade_at`, `style_at`, `volume_at`, `pose_at`, `source_at`, `media_frame`), `Item`, `TrackKind`, `Track` (`clips`, `free_start`, `clip_at`), `Timeline` (`tracks`, `clip`, `canvas`, `light`, `same_as`, `next_picture_change`). |
+| `edit.rs` | 1500 | `Edit` (every kind of change), `Timeline::apply`, `NewClip` (`whole`, `sound`, `title`), `Timeline::sound_track` (where a sound file goes), `Placement`, `Edge`, `EditError`, `trim_range`, `compound`; `History` (`apply`, `apply_onto_last` for typing, `undo`, `redo`). |
+| `nest.rs` | 1546 | Projects inside projects: `Nested`, `Projects`, `Timeline::load`. What plays: `shots_at` → `Shot` (every picture at a frame), `first_shot` (gives the film its shape), `sounds` → `Sound` (every stretch heard, in samples), `Swell` (keyed volume), `frame_to_sample`. |
+| `otio.rs` | 1278 | `.otio` JSON: `save`, `to_otio`, `from_otio`. Our own data sits under `metadata.cannotcut`; what other editors wrote is passed through. |
+| `transform.rs` | 709 | `Transform`, `Affine`, `Framing` (transforms through nests); the keyframes everything uses: `Keyed`, `Keyframes`, `Property`. |
+| `transition.rs` | 966 | `Transition`, `Recipe` (motion, shape, ease, dip…), `presets`, and what a frame of one looks like: `Phase`, `Reveal`, `Mask`, `Wash`. |
+| `grade.rs` | 988 | `Grade` (sliders, `Curve`, `Wheel`, colour bands, filters), `SETTINGS`, `LOOKS`, `GradeProperty`. The colour maths of the CPU side. |
+| `style.rs` | 441 | `Style`: `Shadow` and `Line`, outside and inside; `StyleProperty`. |
+| `title.rs` | 191 | `Title` (words, `TitleFont`, size, colour, wrap). |
+| `animate.rs` | 801 | Text animation: `Animator` in three `Slot`s (`TextAnimation`), `Pose` (each letter's place at a frame), `text_presets`. |
+
+## cannotcut-media/src
+
+| File | Lines | Holds |
+|---|---|---|
+| `lib.rs` | 633 | `Scrubber` (`open`, `request`, `set_output`, `set_max_preview`, `set_playing`, `rest`): a decode thread per open file; the latest request wins. `Event`, `ClipInfo`, `Picture`, `Pixels`. |
+| `session.rs` | 888 | `Session`: one open video. Seeking, stepping, hardware decoding (`Device`, `DecoderSource`), `PictureCache`. `video_stream` picks the pictures to show and passes over cover art. |
+| `gate.rs` | 117 | `Gate`: how many files may be opening or closing at once. |
+| `spread.rs` | 58 | `spread`: rows of a picture shared between threads. |
+| `audio.rs` | 411 | `AudioReader` (stereo f32 at any rate, from any sample), `Waveform` (peaks for drawing). |
+| `export.rs` | 1670 | `probe` → `MediaFacts` (what a file holds; works for sound alone), `picture_size`, `ClipReader` (full-size sequential decode), `FilmPicture` (`lay_over`, `adjust`, `recolor`, `paint`), `FilmWriter` (H.264 + AAC in MP4). |
+
+Examples: `scrub_bench` (latency; run `--sweep` and `--verify` after touching
+seeking), `frame_dump`, `memory_probe`, `waveform_time`.
+
+## cannotcut-audio/src
+
+| File | Lines | Holds |
+|---|---|---|
+| `lib.rs` | 771 | `Player` (`play`, `replace`, `stop`, `position`, `choose`): a thread feeding the sound card through a ring; `position` is the playback clock. `output_devices`, `Status`. |
+| `mixer.rs` | 273 | `Mixer`: `Timeline::sounds` mixed into blocks of samples, for playing and for export. |
+| `sync.rs` | 192 | `Tone` and `Listener`: measuring how late an output is heard. |
+
+## cannotcut-export/src
+
+| File | Lines | Holds |
+|---|---|---|
+| `lib.rs` | 650 | `Export::start` → `Event`s, `still` (one frame, for agents), `Composer` (draws a frame from its shots). |
+| `choices.rs` | 195 | `Options`, `Resolution`, `Quality`. |
+| `title.rs` | 579 | `draw_title`, `draw_posed_title`, wrapping. |
+| `fonts.rs` | 289 | Shipped and installed fonts, and fallbacks for missing characters. |
+| `shape.rs` | 382 | `Shape`: distance fields that shadows and lines follow. |
+| `awake.rs` | 50 | Keeps the computer awake during an export. |
+
+## cannotcut-control/src and cannotcut-mcp/src
+
+| File | Lines | Holds |
+|---|---|---|
+| `control/lib.rs` | 337 | `run(host, tool, args)` and `Host`, implemented by the editor and by `FileHost`. |
+| `control/tools.rs` | 386 | Each tool's name, description and arguments. |
+| `control/change.rs` | 850 | Tools that edit: `add_media`, `add_text`, `set_clip`, `set_grade`… |
+| `control/read.rs` | 398 | Tools that look: `get_project`, `get_clip`, `list_options`, `media_info`. |
+| `control/args.rs` | 110 | `Args`: arguments with clear errors. |
+| `control/link.rs` | 132 | `Contact` (port and token of a running editor), `settings_folder`. |
+| `mcp/main.rs` | 192 | The MCP server; picks live or file. |
+| `mcp/live.rs` | 87 | `Live`: talks to the open editor. |
+| `mcp/files.rs` | 221 | `FileHost`: edits a project file, saving after each change. |
+
+A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`.
+
+## cannotcut-app/src
+
+| File | Lines | Holds |
+|---|---|---|
+| `main.rs` | 6500 | `App` (all state), `Message`, `update` → `handle` (one big match), `media_event`, `subscription` (keys, ticks, windows), `view`. Also projects (`adopt_project`, `save_project`, `step_inside`, `step_out`), sources, playback, file dialogs, and the leave, export and compound dialogs. Command-line flags are constants at the top. |
+| `panels.rs` | 3230 | What the panels show: `layout` (`docked` / `stacked`), `media_panel` (Media, Text, Transitions, Effects), `details_panel` (`clip_details`, `transform_controls`, `grade_controls`, `style_controls`, `animation_controls`…), `tools`, `transport`. |
+| `timeline_panel.rs` | 1557 | `TimelinePanel`: draws ruler, lanes, clips and waveforms; turns the pointer into `Action`s (`Gesture`, `Hit`, `snap`, `trim`, `relocate`). `View` is the zoom. |
+| `lane_bar.rs` | 346 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. |
+| `viewer.rs` / `viewer.wgsl` | 755 / 445 | The GPU viewer: `YuvPicture`, `Composite` (all layers), `Pipeline`; `renderer_probe` tells if the GPU path works. |
+| `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. |
+| `number_box.rs` | 297 | Typed values with sums; `NumberKey` names each value (set in `App::number_set`). |
+| `grade_widgets.rs` | 349 | Curve editor and colour wheels. |
+| `copies.rs` | 253 | Copy, cut and paste of clips. |
+| `control.rs` | 327 | Serves agents: a local listener, and `Live`, the editor as a `Host`. |
+| `dock.rs` | 432 | Docked panels: `Part`, take out, put back, save. |
+| `placement.rs` | 222 | Where panel windows were on screen. |
+| `title_bar.rs` | 542 | Windows title bar, icon and snap layouts. |
+| `fit.rs` | 258 | Rows that shrink: full, compact, then into a menu. |
+| `motion.rs` | 951 | `Tween`, `Glide`, the app's `Button` with its splash, `Wipe`. |
+| `theme.rs` | 612 | Colours, fonts, button styles, UI scale. |
+| `appearance.rs`, `about.rs`, `sound_output.rs` | 203, 158, 312 | Those dialogs. |
+| `settings.rs` | 269 | `settings.json`. |
+| `icons.rs` | 108 | `Icon`: Tabler SVGs in `icons/`. |
+| `frame_meter.rs` | 180 | How smoothly the window draws (`CANNOTCUT_FRAME_LOG`). |
+| `web_search.rs` | 142 | Opens a web search, for missing fonts. |
+
+## Flows
+
+**Importing files.** Import button → `pick_clips` → `FilesChosen` → `adding` →
+`add_next`, one file at a time. A project loads with `Nested::load` →
+`NestedLoaded`. Anything else is opened as video by `App::source` →
+`Media::Opened` → `place_at_end`: end of the main track, and the first clip sets
+the project's frame rate. If that fails, `look_for_sound` probes the file →
+`SoundProbed` → `place_sound`: end of the lowest audio track, or a new one.
+Agents' `add_media` uses the same `NewClip::sound` and `Timeline::sound_track`.
+
+**An edit.** `Message` → an `Edit` → `App::edit` → `History::apply` →
+`timeline_changed` (stops playing, tidies the selection, `show_playhead`).
+Edits to sound alone go through `sound_edit`, which keeps playing with
+`Player::replace`. While dragging, `Preview` or a `…_drag` field shows the
+result; the `Edit` is made on release.
+
+**Showing a frame.** `show_frame(at)` → `Timeline::shots_at` → a `Layer` per
+shot. Titles are drawn by `title_shown`; files get a `Source` (a `Scrubber`,
+at most `MAX_OPEN_SOURCES` idle ones kept) and a request → `media_event` →
+`show` → `composite` → the shader.
+
+**Playing.** Each display frame → `play_tick`: the frame comes from
+`Player::position` (or the system clock without sound), due pictures go up in
+`place_layers`, frames `LEAD_SECONDS` ahead are asked for, and `warm_up` opens
+what comes after the next cut.
+
+**Exporting.** `Export::start` → `make`: a thread draws frames with `Composer`
+while this one encodes them and mixes the sound. The film is written as
+`<name>.exporting` and renamed when whole.
+
+**Stepping into a nested project.** `step_inside` puts the outer project on
+`App.parents`; `step_out` saves a linked project's file, or folds an inside one
+back in as one edit.
+
+**An agent's request.** MCP client → `cannotcut-mcp` → `Live` (editor open) →
+`app/control.rs` → `cannotcut_control::run` → `Host::apply`. With the editor
+closed, `FileHost` does the same on the file.

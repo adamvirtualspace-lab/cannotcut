@@ -10,7 +10,7 @@ use ffmpeg::software::scaling;
 use ffmpeg::{Dictionary, Packet, codec, decoder, encoder, ffi, format, frame, media};
 use ffmpeg_next as ffmpeg;
 
-use crate::session::{DecoderSource, Device, HARDWARE, has_alpha, init, parameters_format, raw_rational, timing};
+use crate::session::{DecoderSource, Device, HARDWARE, has_alpha, init, parameters_format, raw_rational, timing, video_stream};
 use crate::{CHANNELS, Colors, Error, Matrix};
 
 /// Video encoders tried in turn: the graphics card's own first, then the system's, then one
@@ -34,9 +34,7 @@ const BLACK_CHROMA: u8 = 128;
 pub fn picture_size(path: &Path) -> Result<(u32, u32), Error> {
     init();
     let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
-    let stream = input
-        .streams()
-        .best(media::Type::Video)
+    let stream = video_stream(&input)
         .ok_or_else(|| Error("clip has no video stream".to_string()))?;
     let parameters = stream.parameters();
     let (width, height) = unsafe {
@@ -71,7 +69,7 @@ pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
     init();
     let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
     let has_sound = input.streams().best(media::Type::Audio).is_some();
-    let Some(stream) = input.streams().best(media::Type::Video) else {
+    let Some(stream) = video_stream(&input) else {
         let stream = input
             .streams()
             .best(media::Type::Audio)
@@ -885,9 +883,7 @@ impl ClipReader {
     pub fn open(path: &Path, hardware: bool) -> Result<Self, Error> {
         init();
         let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
-        let stream = input
-            .streams()
-            .best(media::Type::Video)
+        let stream = video_stream(&input)
             .ok_or_else(|| Error("clip has no video stream".to_string()))?;
         let index = stream.index();
         let time_base = raw_rational(stream.time_base());

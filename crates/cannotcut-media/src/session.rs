@@ -165,9 +165,7 @@ impl Session {
     pub(crate) fn open(path: &Path, options: Options) -> Result<Self, Error> {
         init();
         let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
-        let stream = input
-            .streams()
-            .best(media::Type::Video)
+        let stream = video_stream(&input)
             .ok_or_else(|| Error("clip has no video stream".to_string()))?;
         let stream_index = stream.index();
         let time_base = raw_rational(stream.time_base());
@@ -816,6 +814,20 @@ pub(crate) fn timing(input: &format::context::Input, stream: &ffmpeg::Stream) ->
             as u64,
     };
     (frame_rate, frame_count)
+}
+
+/// The stream of a file's pictures. The cover in a sound file (an MP3's album art) is kept as a
+/// video stream too, of one picture; it is passed over, so such a file has sound alone.
+pub(crate) fn video_stream(input: &format::context::Input) -> Option<ffmpeg::Stream<'_>> {
+    let is_cover = |stream: &ffmpeg::Stream| {
+        stream.disposition().contains(format::stream::Disposition::ATTACHED_PIC)
+    };
+    match input.streams().best(media::Type::Video) {
+        Some(stream) if is_cover(&stream) => input.streams().find(|stream| {
+            stream.parameters().medium() == media::Type::Video && !is_cover(stream)
+        }),
+        best => best,
+    }
 }
 
 pub(crate) fn init() {

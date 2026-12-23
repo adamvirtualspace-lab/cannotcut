@@ -8,7 +8,7 @@ use ffmpeg::{Packet, codec, decoder, ffi, format, frame, media};
 use ffmpeg_next as ffmpeg;
 
 use crate::Error;
-use crate::session::{init, raw_rational};
+use crate::session::{init, raw_rational, video_stream};
 
 /// Samples are interleaved: left, right, left, right.
 pub const CHANNELS: usize = 2;
@@ -25,6 +25,8 @@ pub struct AudioReader {
     /// Where the media's time starts, in the sound's time base: the timestamp of the first video
     /// frame, so that sound and pictures agree on what "frame 0" is.
     origin: i64,
+    /// The timestamp the sound itself starts at.
+    start: i64,
     rate: i32,
     resampler: Option<Resampler>,
     decoded: frame::Audio,
@@ -56,12 +58,13 @@ impl AudioReader {
             ffi::AV_NOPTS_VALUE => 0,
             start => start,
         };
-        let origin = match input.streams().best(media::Type::Video) {
+        let origin = match video_stream(&input) {
             Some(video) => unsafe {
                 ffi::av_rescale_q(start(&video), raw_rational(video.time_base()), time_base)
             },
             None => start(&stream),
         };
+        let sound_start = start(&stream);
         let mut context = codec::Context::from_parameters(stream.parameters())
             .map_err(|error| Error::new("read audio parameters", error))?;
         // Lets the decoder keep timestamps right when it drops the codec's start-up samples.
@@ -87,6 +90,7 @@ impl AudioReader {
             stream: stream_index,
             time_base,
             origin,
+            start: sound_start,
             rate: rate as i32,
             resampler: None,
             decoded: frame::Audio::empty(),
@@ -109,14 +113,16 @@ impl AudioReader {
         };
         let target = self.origin + unsafe { ffi::av_rescale_q(sample, output, self.time_base) };
         let preroll = unsafe { ffi::av_rescale_q(1, PREROLL, self.time_base) };
-        let result = unsafe {
-            ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.stream as i32,
-                target - preroll,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
+        let stream = self.stream as i32;
+        let mut seek_to = |timestamp| unsafe {
+            ffi::av_seek_frame(self.input.as_mut_ptr(), stream, timestamp, ffi::AVSEEK_FLAG_BACKWARD)
         };
+        let mut result = seek_to(target - preroll);
+        // Some formats (TTA) cannot seek to before their first packet, and trying loses what was
+        // read of it on opening.
+        if result < 0 && target - preroll < self.start {
+            result = seek_to(self.start);
+        }
         // Seeking to before the first packet fails in some formats; reading from where the
         // file was opened is then right anyway.
         if result < 0 && sample > 0 {

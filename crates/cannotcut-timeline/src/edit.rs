@@ -238,6 +238,16 @@ impl NewClip {
         })
     }
 
+    /// All of a file with sound alone, `seconds` long, on a timeline running at
+    /// `timeline_rate`. Sound has no frames of its own, so its media is kept at that rate. None
+    /// when it is shorter than one frame.
+    pub fn sound(path: &Path, seconds: f64, timeline_rate: Rate) -> Option<Self> {
+        let frames = (seconds * timeline_rate.as_f64()).ceil() as i64;
+        let name = path.file_stem().unwrap_or_default().to_string_lossy();
+        let media = Media::from_path(path, timeline_rate, frames);
+        Self::whole(name, Arc::new(media), timeline_rate)
+    }
+
     /// A text clip `duration` timeline frames long, on a timeline running at `timeline_rate`.
     pub fn title(title: Title, duration: i64, timeline_rate: Rate) -> Self {
         Self {
@@ -730,6 +740,19 @@ impl Timeline {
             inner.tracks.push(Arc::new(copy));
         }
         Ok(inner)
+    }
+
+    /// The track a file with sound alone goes on unless told otherwise: the lowest audio track,
+    /// or a new one on top, with the edit that adds it.
+    pub fn sound_track(&self) -> (usize, Option<Edit>) {
+        match self.tracks().position(|track| track.kind == TrackKind::Audio) {
+            Some(index) => (index, None),
+            None => {
+                let index = self.tracks().len();
+                let name = format!("Audio {}", index + 1);
+                (index, Some(Edit::AddTrack { index, kind: TrackKind::Audio, name }))
+            }
+        }
     }
 
     /// How far [`Edit::Trim`] can move an edge of a clip, in frames (negative is earlier). The
@@ -1465,5 +1488,17 @@ mod tests {
             muted: true,
         });
         assert_eq!(missing, Err(EditError::NoSuchTrack(3)));
+    }
+
+    #[test]
+    fn sound_goes_on_the_lowest_audio_track_or_a_new_one() {
+        let mut timeline = Timeline::new("Film", Rate::new(30, 1));
+        let clip = NewClip::sound(Path::new("C:/music/song.mp3"), 2.01, timeline.rate()).unwrap();
+        assert_eq!((clip.name.as_str(), clip.duration), ("song", 61));
+        let (index, add) = timeline.sound_track();
+        assert_eq!(index, timeline.tracks().len());
+        timeline.apply(&add.unwrap()).unwrap();
+        assert_eq!(timeline.sound_track(), (index, None));
+        assert!(NewClip::sound(Path::new("empty.wav"), 0.0, timeline.rate()).is_none());
     }
 }
