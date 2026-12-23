@@ -16,7 +16,7 @@ use serde_json::{Map, Value, json};
 use crate::Grade;
 use crate::Error;
 use crate::model::{
-    CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track,
+    Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track,
     TrackKind, new_id,
 };
 use crate::animate::{TextAnimation, TextProperty};
@@ -52,6 +52,9 @@ impl Timeline {
         let mut own = json!({ "rate": rate_json(self.rate), "light": self.light });
         if let Some((width, height)) = self.canvas {
             own["canvas"] = json!([width, height]);
+        }
+        if !self.assets.is_empty() {
+            own["assets"] = write_assets(&self.assets);
         }
         metadata.insert(
             OWN_METADATA.to_string(),
@@ -128,6 +131,7 @@ impl Timeline {
             next_id: 0,
             light: LIGHT,
             canvas: own.as_ref().and_then(read_canvas),
+            assets: own.as_ref().map(read_assets).unwrap_or_default(),
         };
         for (index, child) in children(stack).enumerate() {
             let child = object(child, "a track")?;
@@ -206,8 +210,34 @@ fn write_track(track: &Track, index: usize, rate: Rate) -> Value {
     })
 }
 
-fn write_clip(clip: &Clip, rate: Rate) -> Value {
-    let media = &*clip.media;
+/// The media at hand, for the project's own metadata, each as a clip's media is written. The
+/// format has no place for media no clip plays, so other tools pass it by.
+fn write_assets(assets: &[Asset]) -> Value {
+    assets
+        .iter()
+        .map(|asset| json!({ "media": write_media(&asset.media), "sound": asset.sound }))
+        .collect()
+}
+
+/// The media at hand from a project's own metadata; what cannot be made out is left out.
+fn read_assets(own: &Value) -> Vec<Asset> {
+    let assets = own.get("assets").and_then(Value::as_array);
+    assets
+        .into_iter()
+        .flatten()
+        .filter_map(|asset| {
+            let media = read_media(asset.get("media")?.as_object()?, None, "").ok()?;
+            media.target.as_ref()?;
+            Some(Asset {
+                media: Arc::new(media),
+                sound: asset.get("sound").and_then(Value::as_bool).unwrap_or(false),
+            })
+        })
+        .collect()
+}
+
+/// A media reference, as a clip has one.
+fn write_media(media: &Media) -> Value {
     let mut metadata = media.metadata.clone();
     if media.available.is_none() {
         // Without an available range nothing else in the file says how fast the media runs.
@@ -230,6 +260,12 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
         reference["generator_kind"] = json!(TITLE_GENERATOR);
         reference["parameters"] = title.value();
     }
+    reference
+}
+
+fn write_clip(clip: &Clip, rate: Rate) -> Value {
+    let media = &*clip.media;
+    let reference = write_media(media);
     // The range is written at the timeline's rate, where its numbers are whole.
     let source_start = media_start(media, rate) + clip.source_start;
     let mut clip_metadata = clip.extras.metadata.clone();
@@ -326,6 +362,9 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     let mut own = json!({ "rate": rate_json(inner.rate), "light": inner.light });
     if let Some((width, height)) = inner.canvas {
         own["canvas"] = json!([width, height]);
+    }
+    if !inner.assets.is_empty() {
+        own["assets"] = write_assets(&inner.assets);
     }
     if clip.volume != 1.0 {
         own["volume"] = json!(clip.volume);
@@ -462,45 +501,12 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         Some(reference) => object(reference, "a media reference")?,
         None => return Err(Error(format!("clip \"{name}\" has no media"))),
     };
-    let mut title = None;
-    let target = match schema_name(reference) {
-        "ExternalReference" => Some(text_of(reference, "target_url")),
-        "MissingReference" => None,
-        "GeneratorReference" if text_of(reference, "generator_kind") == TITLE_GENERATOR => {
-            title = Some(Title::from_value(
-                reference.get("parameters").unwrap_or(&Value::Null),
-            ));
-            None
-        }
-        _ => return Err(unsupported(schema(reference), "as a clip's media")),
-    };
+    let source = read_range(clip.get("source_range"))?;
     let available = read_range(reference.get("available_range"))?;
-    let source = read_range(clip.get("source_range"))?.or(available);
-    let Some((source_start, source_duration)) = source else {
+    let Some((source_start, source_duration)) = source.or(available) else {
         return Err(Error(format!("clip \"{name}\" has no length")));
     };
-
-    let mut media_metadata = child_object(reference, "metadata");
-    let own = media_metadata.remove(OWN_METADATA);
-    let media_rate = own
-        .as_ref()
-        .and_then(read_own_rate)
-        .or_else(|| available.and_then(|(_, duration)| Rate::from_f64(duration.1)))
-        .or_else(|| Rate::from_f64(source_duration.1))
-        .ok_or_else(|| Error(format!("clip \"{name}\" has no usable frame rate")))?;
-    let media = Media {
-        target,
-        rate: media_rate,
-        available: available.map(|(start, duration)| FrameRange {
-            start: frames(start.0, start.1, media_rate),
-            duration: frames(duration.0, duration.1, media_rate),
-        }),
-        name: text_of(reference, "name"),
-        metadata: media_metadata,
-        // Loaded by `Timeline::load`, which knows where the file is.
-        project: None,
-        title,
-    };
+    let media = read_media(reference, Some(source_duration.1), &name)?;
     let mut extras = extras(clip);
     let speed = take_speed(&mut extras.effects);
     let grade = take_grade(&mut extras.effects);
@@ -551,6 +557,45 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         animation_keys,
         transparency,
         extras,
+    })
+}
+
+/// The media a media reference is; of the clip `name`, for what is said when it cannot be read.
+/// Without a rate of its own it runs at `rate`.
+fn read_media(reference: &Object, rate: Option<f64>, name: &str) -> Result<Media, Error> {
+    let mut title = None;
+    let target = match schema_name(reference) {
+        "ExternalReference" => Some(text_of(reference, "target_url")),
+        "MissingReference" => None,
+        "GeneratorReference" if text_of(reference, "generator_kind") == TITLE_GENERATOR => {
+            title = Some(Title::from_value(
+                reference.get("parameters").unwrap_or(&Value::Null),
+            ));
+            None
+        }
+        _ => return Err(unsupported(schema(reference), "as a clip's media")),
+    };
+    let available = read_range(reference.get("available_range"))?;
+    let mut media_metadata = child_object(reference, "metadata");
+    let own = media_metadata.remove(OWN_METADATA);
+    let media_rate = own
+        .as_ref()
+        .and_then(read_own_rate)
+        .or_else(|| available.and_then(|(_, duration)| Rate::from_f64(duration.1)))
+        .or_else(|| Rate::from_f64(rate?))
+        .ok_or_else(|| Error(format!("clip \"{name}\" has no usable frame rate")))?;
+    Ok(Media {
+        target,
+        rate: media_rate,
+        available: available.map(|(start, duration)| FrameRange {
+            start: frames(start.0, start.1, media_rate),
+            duration: frames(duration.0, duration.1, media_rate),
+        }),
+        name: text_of(reference, "name"),
+        metadata: media_metadata,
+        // Loaded by `Timeline::load`, which knows where the file is.
+        project: None,
+        title,
     })
 }
 
@@ -636,6 +681,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
             .filter(|light| light.is_finite())
             .unwrap_or(LIGHT),
         canvas: read_canvas(&own),
+        assets: read_assets(&own),
         tracks: Vec::new(),
         stack: Extras::default(),
         next_id: 0,
@@ -1274,5 +1320,31 @@ mod tests {
         timeline.save(&path).unwrap();
         assert_eq!(Timeline::load(&path).unwrap(), timeline);
         fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn media_at_hand_is_kept_in_the_file_whether_or_not_a_clip_plays_it() {
+        let mut timeline = Timeline::new("Film", Rate::new(30, 1));
+        let asset = |path: &str, sound| Asset {
+            media: Arc::new(Media::from_path(Path::new(path), Rate::new(60, 1), 90)),
+            sound,
+        };
+        let assets = vec![asset("C:/clips/a b.mp4", false), asset("music/song.mp3", true)];
+        timeline.apply(&crate::Edit::AddAssets { assets: assets.clone() }).unwrap();
+        let read = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        assert_eq!(read.assets(), assets);
+        assert!(read.same_as(&timeline));
+        assert!(!read.same_as(&Timeline::new("Film", Rate::new(30, 1))));
+        // Inside a compound clip too.
+        let mut outer = Timeline::new("Outer", Rate::new(30, 1));
+        let song = &assets[1];
+        timeline.apply(&timeline.append_asset(song).unwrap()).unwrap();
+        let compound = Asset { media: Arc::new(Media::inside(timeline)), sound: false };
+        let clip = crate::NewClip::from_asset(&compound, outer.rate()).unwrap();
+        let place = crate::Edit::Place { track: 0, at: 0, clip, mode: crate::Placement::Insert };
+        outer.apply(&place).unwrap();
+        let read = Timeline::from_otio(&outer.to_otio()).unwrap();
+        let (_, clip) = read.track(0).unwrap().clips().next().unwrap();
+        assert_eq!(clip.media.project.as_ref().unwrap().timeline.assets(), assets);
     }
 }

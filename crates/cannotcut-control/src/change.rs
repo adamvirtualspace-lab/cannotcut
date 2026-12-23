@@ -3,15 +3,15 @@
 use std::sync::Arc;
 
 use cannotcut_timeline::{
-    CANVAS_SIDES, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME, Media,
-    NewClip, Placement, Property, Rate, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
+    CANVAS_SIDES, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME,
+    NewClip, Placement, Property, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
     TextAnimation, TextProperty, Timeline, Title, TitleFont, ToneCurve, Track, TrackKind,
     Transform, Transition, VolumeProperty, Unit, Order, Curve, Field, presets, text_presets,
 };
 use serde_json::{Map, Value, json};
 
 use crate::args::{Args, find};
-use crate::{Host, read, resolve};
+use crate::{Host, import, read, resolve};
 
 /// How long a text clip lasts unless asked otherwise, as in the editor.
 const TEXT_SECONDS: f64 = 3.0;
@@ -102,58 +102,20 @@ fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("otio")) {
         return Err("a project goes in as a compound clip from the editor's own media panel; add_media takes video and sound files".to_string());
     }
-    let facts = cannotcut_media::probe(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    if !facts.has_pictures {
-        return add_sound(host, args, &path, facts.seconds);
-    }
-    let media_rate = Rate::new(facts.frame_rate.num.max(1) as u32, facts.frame_rate.den.max(1) as u32);
-    // The first clip decides the project's frame rate, as in the editor.
-    let empty = host.timeline().tracks().all(|track| track.items().is_empty());
-    if empty && host.timeline().rate() != media_rate {
-        host.restart_at(media_rate);
-    }
     let timeline = host.timeline();
-    let name = path.file_stem().map(|stem| stem.to_string_lossy().into_owned()).unwrap_or_default();
-    let media = Media::from_path(&path, media_rate, facts.frame_count as i64);
-    let clip = NewClip::whole(name, Arc::new(media), timeline.rate())
-        .ok_or("the file is shorter than one frame of the project")?;
-    let (track, found) = track_at(timeline, args.index("track")?.unwrap_or(0))?;
-    let at = args.int("at")?.unwrap_or_else(|| found.duration());
-    let edit = Edit::Place { track, at, clip, mode: placement(args, found)? };
-    finish(host, &edit)
-}
-
-/// Puts all of a file with sound alone on an audio track: the one asked for, else the lowest
-/// one, else a new one on top; at its end unless asked otherwise.
-fn add_sound(host: &mut dyn Host, args: &Args, path: &std::path::Path, seconds: f64) -> Result<Value, String> {
-    let timeline = host.timeline();
-    let clip = NewClip::sound(path, seconds, timeline.rate()).ok_or("the sound is shorter than one frame of the project")?;
-    let mut edits = Vec::new();
-    let track = match args.index("track")? {
-        Some(index) => {
-            let (index, found) = track_at(timeline, index)?;
-            if found.kind != TrackKind::Audio {
-                return Err(format!("track {index} is a video track: a file with sound alone goes on an audio track"));
-            }
-            index
-        }
-        None => {
-            let (index, add) = timeline.sound_track();
-            edits.extend(add);
-            index
-        }
+    let asset = import(&path, timeline.rate())?;
+    let short = "the file is shorter than one frame of the project";
+    let track = args.index("track")?;
+    let found = match track {
+        Some(index) => Some(track_at(timeline, index)?.1),
+        None => timeline.track(timeline.track_for(&asset).0),
     };
-    let at = match (args.int("at")?, timeline.track(track)) {
-        (Some(at), _) => at,
-        (None, Some(found)) => found.duration(),
-        (None, None) => 0,
-    };
-    let mode = match timeline.track(track) {
-        Some(found) => placement(args, found)?,
-        None => Placement::Overwrite,
-    };
-    edits.push(Edit::Place { track, at, clip, mode });
-    let edit = if edits.len() == 1 { edits.remove(0) } else { Edit::Many { label: "Add sound", edits } };
+    if asset.sound && found.is_some_and(|found| found.kind != TrackKind::Audio) {
+        return Err("that is a video track: a file with sound alone goes on an audio track".to_string());
+    }
+    let at = args.int("at")?.unwrap_or_else(|| found.map_or(0, Track::duration));
+    let mode = found.map_or(Ok(Placement::Overwrite), |found| placement(args, found))?;
+    let edit = timeline.place_asset(&asset, track, at, mode).ok_or(short)?;
     finish(host, &edit)
 }
 

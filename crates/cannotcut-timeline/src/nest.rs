@@ -196,6 +196,16 @@ impl Loader {
     /// too. One that cannot be read stays unloaded and plays as missing media, as a missing
     /// video file does; a loop is refused.
     fn resolve(&mut self, timeline: &mut Timeline, folder: &Path) -> Result<(), Error> {
+        for asset in &mut timeline.assets {
+            if let Some(path) = asset.media.path().filter(|_| asset.media.is_project()) {
+                // Only at hand, it is no part of the film: even one that uses this project does
+                // no harm there, and is just not loaded.
+                match self.load(&folder.join(path)) {
+                    Ok(nested) => Arc::make_mut(&mut asset.media).adopt(nested),
+                    Err(_) => Arc::make_mut(&mut asset.media).project = None,
+                }
+            }
+        }
         for track in &mut timeline.tracks {
             if !track.clips().any(|(_, clip)| clip.media.is_project()) {
                 continue;
@@ -257,6 +267,9 @@ impl Timeline {
         canonical: &mut HashMap<PathBuf, Option<PathBuf>>,
     ) -> bool {
         let mut changed = false;
+        for asset in &mut self.assets {
+            changed |= adopt_fresh(&mut asset.media, projects, folder, canonical);
+        }
         for track in &mut self.tracks {
             if !track.clips().any(|(_, clip)| clip.media.is_project()) {
                 continue;
@@ -285,6 +298,12 @@ impl Timeline {
         let relative = |clip: &Clip| {
             clip.media.is_inside() || clip.media.path().is_some_and(|path| path.is_relative())
         };
+        for asset in &mut self.assets {
+            if let Some(path) = asset.media.path().filter(|path| path.is_relative()) {
+                let target = Media::target_for(&folder.join(path));
+                Arc::make_mut(&mut asset.media).target = Some(target);
+            }
+        }
         for track in &mut self.tracks {
             if !track.clips().any(|(_, clip)| relative(clip)) {
                 continue;
@@ -325,27 +344,38 @@ impl Clip {
             Arc::make_mut(&mut self.media).adopt(Arc::new(Nested::inside(inner)));
             return true;
         }
-        let Some(path) = self.media.path().filter(|_| self.media.is_project()) else {
-            return false;
-        };
-        let path = folder.join(path);
-        let path = canonical
-            .entry(path.clone())
-            .or_insert_with(|| fs::canonicalize(&path).ok());
-        let fresh = path.as_ref().and_then(|path| projects.0.get(path));
-        let current = self.media.project.as_ref();
-        match fresh {
-            // Already the fresh copy: nothing to change, nothing to copy.
-            Some(fresh) if current.is_some_and(|old| Arc::ptr_eq(old, fresh)) => false,
-            Some(fresh) => {
-                Arc::make_mut(&mut self.media).adopt(fresh.clone());
-                true
-            }
-            None if current.is_none() => false,
-            None => {
-                Arc::make_mut(&mut self.media).project = None;
-                true
-            }
+        adopt_fresh(&mut self.media, projects, folder, canonical)
+    }
+}
+
+/// Puts the fresh copy in place of the linked project `media` is, if it is one. Whether
+/// anything changed.
+fn adopt_fresh(
+    media: &mut Arc<Media>,
+    projects: &Projects,
+    folder: &Path,
+    canonical: &mut HashMap<PathBuf, Option<PathBuf>>,
+) -> bool {
+    let Some(path) = media.path().filter(|_| media.is_project()) else {
+        return false;
+    };
+    let path = folder.join(path);
+    let path = canonical
+        .entry(path.clone())
+        .or_insert_with(|| fs::canonicalize(&path).ok());
+    let fresh = path.as_ref().and_then(|path| projects.0.get(path));
+    let current = media.project.as_ref();
+    match fresh {
+        // Already the fresh copy: nothing to change, nothing to copy.
+        Some(fresh) if current.is_some_and(|old| Arc::ptr_eq(old, fresh)) => false,
+        Some(fresh) => {
+            Arc::make_mut(media).adopt(fresh.clone());
+            true
+        }
+        None if current.is_none() => false,
+        None => {
+            Arc::make_mut(media).project = None;
+            true
         }
     }
 }

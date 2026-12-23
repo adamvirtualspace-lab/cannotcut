@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use cannotcut_media::Waveform;
 use cannotcut_timeline::{
-    ClipId, Edge, Edit, Item, Placement, Rate, Timeline, Track, TrackKind,
+    Asset, ClipId, Edge, Edit, Item, NewClip, Placement, Rate, Timeline, Track, TrackKind,
 };
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, text};
@@ -165,12 +165,26 @@ pub enum Action {
     Commit(Edit),
     /// The drag came back to where nothing changes, or was given up.
     Cancel,
+    /// Media is dragged over the tracks towards this edit; none while it is over no track.
+    Bring(Option<Edit>),
+    /// The media dragged was let go: make this edit, if it was over the tracks.
+    Drop(Option<Edit>),
     /// Double-clicked a clip that plays another project: open that project to edit it.
     Open(ClipId),
 }
 
 /// The waveforms of the media files that have been read, by the files' names in the project.
 pub type Waveforms = HashMap<String, Arc<Waveform>>;
+
+/// Media being dragged from the media panel.
+#[derive(Clone, Copy)]
+pub struct Bringing<'a> {
+    pub asset: &'a Asset,
+    /// Where the pointer is, in this window.
+    pub at: Point,
+    /// The button was let go there.
+    pub dropped: bool,
+}
 
 pub struct TimelinePanel<'a, Message> {
     /// The timeline as it is. Drags are worked out against it.
@@ -187,6 +201,7 @@ pub struct TimelinePanel<'a, Message> {
     /// How far down the lanes are scrolled, in logical pixels.
     scrolled: f32,
     waveforms: &'a Waveforms,
+    bringing: Option<Bringing<'a>>,
     on_action: Box<dyn Fn(Action) -> Message + 'a>,
 }
 
@@ -211,14 +226,21 @@ pub fn timeline_panel<'a, Message>(
         height: PANEL_HEIGHT,
         scrolled: 0.0,
         waveforms,
+        bringing: None,
         on_action: Box::new(on_action),
     }
 }
 
-impl<Message> TimelinePanel<'_, Message> {
+impl<'a, Message> TimelinePanel<'a, Message> {
     /// Presses on clips pick several, for touch, where there is no Ctrl to hold.
     pub fn selecting(mut self, selecting: bool) -> Self {
         self.selecting = selecting;
+        self
+    }
+
+    /// With media being dragged, over the panel or elsewhere.
+    pub fn bringing(mut self, bringing: Option<Bringing<'a>>) -> Self {
+        self.bringing = bringing;
         self
     }
 
@@ -238,6 +260,8 @@ impl<Message> TimelinePanel<'_, Message> {
 #[derive(Default)]
 struct State {
     gesture: Gesture,
+    /// The edit media dragged over the panel stands for, as last told.
+    brought: Option<Edit>,
     /// The edit the drag stands at; made when the pointer lets go.
     pending: Option<Edit>,
     /// The frame the dragged edge has jumped to, shown as a line.
@@ -532,6 +556,45 @@ impl<Message> TimelinePanel<'_, Message> {
         (changes.then_some(edit), snapped.filter(|_| changes))
     }
 
+    /// The edit that puts `asset` where it is dragged to, and the frame it snapped to. Its start
+    /// goes to the pointer, on the track there if that takes its kind, else on the one it goes on
+    /// by itself.
+    fn bring(&self, view: View, asset: &Asset, point: Point) -> (Option<Edit>, Option<i64>) {
+        let takes = |track: &usize| {
+            self.timeline.track(*track).is_some_and(|track| track.kind == asset.track_kind())
+        };
+        let over = self.track_at(point.y).filter(takes);
+        let track = over.or_else(|| {
+            let (track, add) = self.timeline.track_for(asset);
+            add.is_none().then_some(track)
+        });
+        // Bringing in the first video can change the rate frames are counted at.
+        let rate = self.timeline.rate_with(asset);
+        let Some(clip) = NewClip::from_asset(asset, rate) else {
+            return (None, None);
+        };
+        let wanted = (view.frame(point.x).round() as i64).max(0);
+        let found = track.and_then(|index| self.timeline.track(index));
+        let (at, mode, snapped) = match found {
+            Some(found) if found.magnetic => {
+                let nearest = found.borders().min_by_key(|border| (border - wanted).abs());
+                (nearest.unwrap_or(0), Placement::Insert, None)
+            }
+            _ => {
+                let snap = |frame| self.snap(view, self.timeline, frame, |_, _| false);
+                let (at, snapped) = match (snap(wanted), snap(wanted + clip.duration)) {
+                    (Some(to), _) => (to, Some(to)),
+                    (None, Some(to)) if to >= clip.duration => (to - clip.duration, Some(to)),
+                    _ => (wanted, None),
+                };
+                let free = found.map_or(at, |found| found.free_start(at, clip.duration));
+                (free, Placement::Overwrite, snapped.filter(|_| free == at))
+            }
+        };
+        let at = self.timeline.rate().rescale(at, rate);
+        (self.timeline.place_asset(asset, track, at, mode), snapped)
+    }
+
     /// Takes the drag to `point`: works out the edit it stands for and has it shown.
     fn drag(&self, state: &mut State, point: Point, width: f32, shell: &mut Shell<'_, Message>) {
         let view = self.view(width);
@@ -794,6 +857,31 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                 }
             }
             Event::Window(window::Event::RedrawRequested(_)) => {
+                match self.bringing {
+                    Some(bringing) => {
+                        let (edit, snapped) = if bounds.contains(bringing.at) {
+                            let view = self.view(bounds.width);
+                            self.bring(view, bringing.asset, inside(bringing.at))
+                        } else {
+                            (None, None)
+                        };
+                        if bringing.dropped {
+                            state.brought = None;
+                            state.snapped = None;
+                            self.publish(Action::Drop(edit), shell);
+                        } else if edit != state.brought {
+                            state.brought = edit.clone();
+                            state.snapped = snapped;
+                            self.publish(Action::Bring(edit), shell);
+                        }
+                    }
+                    // Given up.
+                    None => {
+                        if state.brought.take().is_some() {
+                            state.snapped = None;
+                        }
+                    }
+                }
                 // When the playhead moved out of a zoomed-in view, by a key say, the view goes
                 // after it. A view the user scrolled away from the playhead is left alone.
                 let moved = state.followed.replace(self.playhead) != Some(self.playhead);
@@ -1093,7 +1181,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     bounds.x + MARGIN,
                     bounds.y + RULER_HEIGHT + LANE_GAP + LANE_HEIGHT / 2.0,
                 );
-                let hint = "Clips you add line up here".to_string();
+                let hint = "Drag media here to start".to_string();
                 fill_label(renderer, hint, position, faint, bounds, text::Shaping::Basic);
             }
         });
@@ -1553,5 +1641,32 @@ mod tests {
         let (edit, snapped) = panel.relocate(PLAIN, overlay, 0.0, Point::new(304.0, upper));
         assert_eq!(snapped, Some(300));
         assert!(matches!(edit, Some(Edit::Move { at: 300, ripple: false, .. })));
+    }
+
+    #[test]
+    fn media_dragged_in_goes_on_a_track_of_its_kind() {
+        use std::path::Path;
+        let (timeline, _) = project();
+        let asset = |sound| Asset {
+            media: Arc::new(Media::from_path(Path::new("C:/new.mp4"), timeline.rate(), 40)),
+            sound,
+        };
+        let placed = |asset: &Asset, x: f32, track: usize| {
+            let point = Point::new(x, lane_y(&timeline, track));
+            let edit = panel(&timeline, 0).bring(PLAIN, asset, point).0.unwrap();
+            let mut edited = timeline.clone();
+            let id = edited.apply(&edit).unwrap().unwrap();
+            let (track, clip, start) = edited.clip(id).unwrap();
+            assert_eq!(clip.duration, 40);
+            (track, start, edited.tracks().len())
+        };
+        // On the magnetic main track, in at the nearest cut; on a free one, where it is held.
+        assert_eq!(placed(&asset(false), 120.0, MAIN_TRACK), (MAIN_TRACK, 100, 2));
+        assert_eq!(placed(&asset(false), 200.0, 1), (1, 200, 2));
+        // Clear of the clip there, and lined up with what is near.
+        assert_eq!(placed(&asset(false), 420.0, 1).0, 1);
+        assert_eq!(placed(&asset(false), 103.0, 1), (1, 100, 2));
+        // Sound goes on an audio track, a new one here.
+        assert_eq!(placed(&asset(true), 200.0, MAIN_TRACK), (2, 200, 3));
     }
 }

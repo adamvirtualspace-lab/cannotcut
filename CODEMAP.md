@@ -37,6 +37,8 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
   undoable, whether it came from a drag, a key or an agent.
 - **`Media` is one of four things:** a file (`target`), another project
   (`project`, linked by path or kept inside), words (`title`), or missing.
+- **`Asset` is media at hand:** what has been imported (`Timeline::assets`), on the
+  timeline or not. Saved under `metadata.cannotcut.assets`; the Media panel lists it.
 - **Track 0 is the main track** and starts magnetic (clips keep together).
   Video tracks are stacked bottom first; clips on `TrackKind::Audio` tracks are
   only heard.
@@ -50,10 +52,10 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | File | Lines | Holds |
 |---|---|---|
 | `lib.rs` | 64 | Modules and what is exported. |
-| `model.rs` | 880 | `Rate` (`rescale`), `Media`, `ClipId`, `Clip` (`transform_at`, `grade_at`, `style_at`, `volume_at`, `pose_at`, `source_at`, `media_frame`), `Item`, `TrackKind`, `Track` (`clips`, `free_start`, `clip_at`), `Timeline` (`tracks`, `clip`, `canvas`, `light`, `same_as`, `next_picture_change`). |
-| `edit.rs` | 1500 | `Edit` (every kind of change), `Timeline::apply`, `NewClip` (`whole`, `sound`, `title`), `Timeline::sound_track` (where a sound file goes), `Placement`, `Edge`, `EditError`, `trim_range`, `compound`; `History` (`apply`, `apply_onto_last` for typing, `undo`, `redo`). |
+| `model.rs` | 880 | `Rate` (`rescale`), `Media`, `Asset`, `ClipId`, `Clip` (`transform_at`, `grade_at`, `style_at`, `volume_at`, `pose_at`, `source_at`, `media_frame`), `Item`, `TrackKind`, `Track` (`clips`, `free_start`, `clip_at`), `Timeline` (`tracks`, `clip`, `canvas`, `light`, `same_as`, `next_picture_change`). |
+| `edit.rs` | 1660 | `Edit` (every kind of change), `Timeline::apply`, `NewClip` (`whole`, `from_asset`, `title`), `place_asset` / `append_asset` / `track_for` (the edit that puts an asset on a track), `Placement`, `Edge`, `EditError`, `trim_range`, `compound`; `History` (`apply`, `apply_onto_last` for typing, `undo`, `redo`). |
 | `nest.rs` | 1546 | Projects inside projects: `Nested`, `Projects`, `Timeline::load`. What plays: `shots_at` → `Shot` (every picture at a frame), `first_shot` (gives the film its shape), `sounds` → `Sound` (every stretch heard, in samples), `Swell` (keyed volume), `frame_to_sample`. |
-| `otio.rs` | 1278 | `.otio` JSON: `save`, `to_otio`, `from_otio`. Our own data sits under `metadata.cannotcut`; what other editors wrote is passed through. |
+| `otio.rs` | 1350 | `.otio` JSON: `save`, `to_otio`, `from_otio`. Our own data sits under `metadata.cannotcut`; what other editors wrote is passed through. |
 | `transform.rs` | 709 | `Transform`, `Affine`, `Framing` (transforms through nests); the keyframes everything uses: `Keyed`, `Keyframes`, `Property`. |
 | `transition.rs` | 966 | `Transition`, `Recipe` (motion, shape, ease, dip…), `presets`, and what a frame of one looks like: `Phase`, `Reveal`, `Mask`, `Wash`. |
 | `grade.rs` | 988 | `Grade` (sliders, `Curve`, `Wheel`, colour bands, filters), `SETTINGS`, `LOOKS`, `GradeProperty`. The colour maths of the CPU side. |
@@ -98,9 +100,9 @@ seeking), `frame_dump`, `memory_probe`, `waveform_time`.
 
 | File | Lines | Holds |
 |---|---|---|
-| `control/lib.rs` | 337 | `run(host, tool, args)` and `Host`, implemented by the editor and by `FileHost`. |
+| `control/lib.rs` | 356 | `run(host, tool, args)` and `Host`, implemented by the editor and by `FileHost`. `import(path, rate)` → `Asset`: looks into a file, for the editor too. |
 | `control/tools.rs` | 386 | Each tool's name, description and arguments. |
-| `control/change.rs` | 850 | Tools that edit: `add_media`, `add_text`, `set_clip`, `set_grade`… |
+| `control/change.rs` | 818 | Tools that edit: `add_media`, `add_text`, `set_clip`, `set_grade`… |
 | `control/read.rs` | 398 | Tools that look: `get_project`, `get_clip`, `list_options`, `media_info`. |
 | `control/args.rs` | 110 | `Args`: arguments with clear errors. |
 | `control/link.rs` | 132 | `Contact` (port and token of a running editor), `settings_folder`. |
@@ -116,7 +118,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 |---|---|---|
 | `main.rs` | 6500 | `App` (all state), `Message`, `update` → `handle` (one big match), `media_event`, `subscription` (keys, ticks, windows), `view`. Also projects (`adopt_project`, `save_project`, `step_inside`, `step_out`), sources, playback, file dialogs, and the leave, export and compound dialogs. Command-line flags are constants at the top. |
 | `panels.rs` | 3230 | What the panels show: `layout` (`docked` / `stacked`), `media_panel` (Media, Text, Transitions, Effects), `details_panel` (`clip_details`, `transform_controls`, `grade_controls`, `style_controls`, `animation_controls`…), `tools`, `transport`. |
-| `timeline_panel.rs` | 1557 | `TimelinePanel`: draws ruler, lanes, clips and waveforms; turns the pointer into `Action`s (`Gesture`, `Hit`, `snap`, `trim`, `relocate`). `View` is the zoom. |
+| `timeline_panel.rs` | 1670 | `TimelinePanel`: draws ruler, lanes, clips and waveforms; turns the pointer into `Action`s (`Gesture`, `Hit`, `snap`, `trim`, `relocate`, `bring` for media dragged in). `View` is the zoom. |
 | `lane_bar.rs` | 346 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. |
 | `viewer.rs` / `viewer.wgsl` | 755 / 445 | The GPU viewer: `YuvPicture`, `Composite` (all layers), `Pipeline`; `renderer_probe` tells if the GPU path works. |
 | `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. |
@@ -139,12 +141,17 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 ## Flows
 
 **Importing files.** Import button → `pick_clips` → `FilesChosen` → `adding` →
-`add_next`, one file at a time. A project loads with `Nested::load` →
-`NestedLoaded`. Anything else is opened as video by `App::source` →
-`Media::Opened` → `place_at_end`: end of the main track, and the first clip sets
-the project's frame rate. If that fails, `look_for_sound` probes the file →
-`SoundProbed` → `place_sound`: end of the lowest audio track, or a new one.
-Agents' `add_media` uses the same `NewClip::sound` and `Timeline::sound_track`.
+`add_next`, one file at a time: `cannotcut_control::import` on a thread →
+`Imported` → `Edit::AddAssets`. Files dropped on the window arrive as
+`FilesChosen` too. Nothing goes on the timeline, except files named on the
+command line (`append_asset`).
+
+**Media onto the timeline.** Pressing media in `media_list` → `AssetGrabbed` →
+`App.asset_drag`, moved by `AssetDragged`. The timeline panel is given it as
+`Bringing`, works out the edit (`bring`) and tells `Action::Bring` (previewed),
+then `Action::Drop` → `place_asset`. Double-clicking appends it. The first video
+placed sets the project's frame rate (`Edit::SetRate`). Agents' `add_media` uses
+the same `import` and `Timeline::place_asset`.
 
 **An edit.** `Message` → an `Edit` → `App::edit` → `History::apply` →
 `timeline_changed` (stops playing, tidies the selection, `show_playhead`).

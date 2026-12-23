@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::Grade;
 use crate::model::{
-    CANVAS_SIDES, Clip, ClipId, Extras, Item, MAX_FRAMES, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
+    Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MAX_FRAMES, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
     VolumeProperty, new_id,
 };
 use crate::nest::Projects;
@@ -170,6 +170,18 @@ pub enum Edit {
         clip: ClipId,
         media: Arc<Media>,
     },
+    /// Puts media at hand in the project without placing it; what is there already stays once.
+    AddAssets {
+        assets: Vec<Asset>,
+    },
+    /// Takes the media at this place in [`Timeline::assets`] out again. Clips playing it stay.
+    RemoveAsset {
+        index: usize,
+    },
+    /// Runs the timeline at another frame rate, which only one without clips can change to.
+    SetRate {
+        rate: Rate,
+    },
     /// Several edits made as one, to undo as one.
     Many {
         label: &'static str,
@@ -209,6 +221,9 @@ impl Edit {
             Self::SetMagnetic { magnetic: false, .. } => "Free track",
             Self::Compound { .. } => "Compound clip",
             Self::SetMedia { .. } => "Edit inside",
+            Self::AddAssets { .. } => "Import",
+            Self::RemoveAsset { .. } => "Remove from media",
+            Self::SetRate { .. } => "Frame rate",
             Self::Many { label, .. } => label,
         }
     }
@@ -238,14 +253,27 @@ impl NewClip {
         })
     }
 
-    /// All of a file with sound alone, `seconds` long, on a timeline running at
-    /// `timeline_rate`. Sound has no frames of its own, so its media is kept at that rate. None
-    /// when it is shorter than one frame.
-    pub fn sound(path: &Path, seconds: f64, timeline_rate: Rate) -> Option<Self> {
-        let frames = (seconds * timeline_rate.as_f64()).ceil() as i64;
-        let name = path.file_stem().unwrap_or_default().to_string_lossy();
-        let media = Media::from_path(path, timeline_rate, frames);
-        Self::whole(name, Arc::new(media), timeline_rate)
+    /// All of an asset, on a timeline running at `timeline_rate`, named after its file. None
+    /// when its length is unknown or less than one frame.
+    pub fn from_asset(asset: &Asset, timeline_rate: Rate) -> Option<Self> {
+        let media = &asset.media;
+        let name = match media.path() {
+            Some(path) => path.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            None => media.name.clone(),
+        };
+        let media = match media.available {
+            // Sound has no frames of its own: counted at this timeline's rate, up to its end.
+            Some(available) if asset.sound && media.rate != timeline_rate => Arc::new(Media {
+                rate: timeline_rate,
+                available: Some(FrameRange {
+                    start: 0,
+                    duration: media.rate.rescale_up(available.duration, timeline_rate),
+                }),
+                ..Media::clone(media)
+            }),
+            _ => media.clone(),
+        };
+        Self::whole(name, media, timeline_rate)
     }
 
     /// A text clip `duration` timeline frames long, on a timeline running at `timeline_rate`.
@@ -282,6 +310,10 @@ pub enum EditError {
     OutOfBounds,
     /// No clip plays at the frame to split at, or one begins exactly there.
     NothingToSplit,
+    /// There is no imported media at that place in the list.
+    NoSuchAsset(usize),
+    /// The frame rate cannot change once there are clips.
+    HasClips,
     /// The edge cannot move that far; these are the amounts it can move.
     TrimTooFar { allowed: RangeInclusive<i64> },
     /// An edit of chosen clips was given none.
@@ -296,6 +328,8 @@ impl fmt::Display for EditError {
             Self::NoSuchTrack(index) => write!(f, "there is no track {index}"),
             Self::NoSuchClip(_) => f.write_str("the clip is no longer on the timeline"),
             Self::OutOfBounds => f.write_str("that is outside the timeline"),
+            Self::NoSuchAsset(_) => f.write_str("that media is no longer in the project"),
+            Self::HasClips => f.write_str("the frame rate is set by the clips already there"),
             Self::NothingToSplit => f.write_str("there is no clip to split there"),
             Self::TrimTooFar { allowed } => write!(
                 f,
@@ -599,6 +633,29 @@ impl Timeline {
                 self.canvas = size;
                 Ok(None)
             }
+            Edit::AddAssets { assets } => {
+                for asset in assets {
+                    if !self.assets.iter().any(|kept| kept.is_same(&asset.media)) {
+                        self.assets.push(asset.clone());
+                    }
+                }
+                Ok(None)
+            }
+            Edit::RemoveAsset { index } => {
+                if *index >= self.assets.len() {
+                    return Err(EditError::NoSuchAsset(*index));
+                }
+                self.assets.remove(*index);
+                Ok(None)
+            }
+            Edit::SetRate { rate } => {
+                if !self.has_no_clips() {
+                    return Err(EditError::HasClips);
+                }
+                self.start = self.rate.rescale(self.start, *rate);
+                self.rate = *rate;
+                Ok(None)
+            }
             Edit::SetLight { angle } => {
                 if !angle.is_finite() {
                     return Err(EditError::OutOfBounds);
@@ -740,6 +797,68 @@ impl Timeline {
             inner.tracks.push(Arc::new(copy));
         }
         Ok(inner)
+    }
+
+    fn has_no_clips(&self) -> bool {
+        self.tracks().all(|track| track.items().is_empty())
+    }
+
+    /// The rate the timeline runs at once `asset` is on it: the first clip with pictures decides
+    /// it, if there are no clips yet.
+    pub fn rate_with(&self, asset: &Asset) -> Rate {
+        if self.has_no_clips() && !asset.sound { asset.media.rate } else { self.rate }
+    }
+
+    /// The track an asset goes on unless told otherwise, with the edit that adds it if need be:
+    /// for one with pictures the lowest video track, which is the main track.
+    pub fn track_for(&self, asset: &Asset) -> (usize, Option<Edit>) {
+        if asset.sound {
+            return self.sound_track();
+        }
+        match self.tracks().position(|track| track.kind == TrackKind::Video) {
+            Some(index) => (index, None),
+            None => {
+                let name = "Main".to_string();
+                (0, Some(Edit::AddTrack { index: 0, kind: TrackKind::Video, name }))
+            }
+        }
+    }
+
+    /// The edit that puts all of `asset` at frame `at` (at the rate of
+    /// [`rate_with`](Self::rate_with)) of a track that takes its kind, or of the one it goes on
+    /// by itself. The asset is kept at hand too. None when it has no length.
+    pub fn place_asset(
+        &self,
+        asset: &Asset,
+        track: Option<usize>,
+        at: i64,
+        mode: Placement,
+    ) -> Option<Edit> {
+        let rate = self.rate_with(asset);
+        let clip = NewClip::from_asset(asset, rate)?;
+        let mut edits = vec![Edit::AddAssets { assets: vec![asset.clone()] }];
+        if rate != self.rate {
+            edits.push(Edit::SetRate { rate });
+        }
+        let track = track.unwrap_or_else(|| {
+            let (track, add) = self.track_for(asset);
+            edits.extend(add);
+            track
+        });
+        edits.push(Edit::Place { track, at, clip, mode });
+        let label = if asset.sound { "Add sound" } else { "Add clip" };
+        Some(Edit::Many { label, edits })
+    }
+
+    /// The edit that puts all of `asset` after what is on the track it goes on by itself.
+    pub fn append_asset(&self, asset: &Asset) -> Option<Edit> {
+        let (index, _) = self.track_for(asset);
+        let track = self.track(index).filter(|track| track.kind == asset.track_kind());
+        let mode = match track {
+            Some(track) if track.magnetic => Placement::Insert,
+            _ => Placement::Overwrite,
+        };
+        self.place_asset(asset, None, track.map_or(0, Track::duration), mode)
     }
 
     /// The track a file with sound alone goes on unless told otherwise: the lowest audio track,
@@ -1493,12 +1612,55 @@ mod tests {
     #[test]
     fn sound_goes_on_the_lowest_audio_track_or_a_new_one() {
         let mut timeline = Timeline::new("Film", Rate::new(30, 1));
-        let clip = NewClip::sound(Path::new("C:/music/song.mp3"), 2.01, timeline.rate()).unwrap();
-        assert_eq!((clip.name.as_str(), clip.duration), ("song", 61));
-        let (index, add) = timeline.sound_track();
-        assert_eq!(index, timeline.tracks().len());
-        timeline.apply(&add.unwrap()).unwrap();
-        assert_eq!(timeline.sound_track(), (index, None));
-        assert!(NewClip::sound(Path::new("empty.wav"), 0.0, timeline.rate()).is_none());
+        let song = asset("C:/music/song.mp3", Rate::new(30, 1), 61, true);
+        timeline.apply(&timeline.append_asset(&song).unwrap()).unwrap();
+        timeline.apply(&timeline.append_asset(&song).unwrap()).unwrap();
+        assert_eq!(timeline.tracks().len(), 2);
+        let track = timeline.track(1).unwrap();
+        assert_eq!((track.kind, track.duration()), (TrackKind::Audio, 122));
+        assert_eq!(track.clips().next().unwrap().1.name, "song");
+        // Placed twice, it is at hand once.
+        assert_eq!(timeline.assets().len(), 1);
+        // Its end is not cut off at another frame rate.
+        let ntsc = NewClip::from_asset(&asset("a.wav", Rate::new(30, 1), 150, true), Rate::new(30000, 1001));
+        assert_eq!(ntsc.unwrap().duration, 150);
+        let empty = asset("empty.wav", Rate::new(30, 1), 0, true);
+        assert!(timeline.append_asset(&empty).is_none());
+    }
+
+    fn asset(path: &str, rate: Rate, frames: i64, sound: bool) -> Asset {
+        Asset { media: Arc::new(Media::from_path(Path::new(path), rate, frames)), sound }
+    }
+
+    #[test]
+    fn importing_leaves_the_tracks_alone_and_can_be_undone() {
+        let mut history = History::new(Timeline::new("Film", Rate::new(30, 1)));
+        let assets = vec![
+            asset("a.mp4", Rate::new(60, 1), 600, false),
+            asset("b.mp3", Rate::new(30, 1), 90, true),
+            asset("a.mp4", Rate::new(60, 1), 600, false),
+        ];
+        history.apply(&Edit::AddAssets { assets }).unwrap();
+        assert_eq!(history.timeline().assets().len(), 2);
+        assert_eq!(history.timeline().duration(), 0);
+        history.apply(&Edit::RemoveAsset { index: 0 }).unwrap();
+        assert_eq!(history.timeline().assets().len(), 1);
+        assert!(history.apply(&Edit::RemoveAsset { index: 1 }).is_err());
+        history.undo();
+        history.undo();
+        assert!(history.timeline().assets().is_empty());
+    }
+
+    #[test]
+    fn the_first_video_placed_sets_the_frame_rate() {
+        let mut history = History::new(Timeline::new("Film", Rate::new(30, 1)));
+        let video = asset("a.mp4", Rate::new(60, 1), 600, false);
+        let edit = history.timeline().append_asset(&video).unwrap();
+        history.apply(&edit).unwrap();
+        assert_eq!(history.timeline().rate(), Rate::new(60, 1));
+        assert_eq!(history.timeline().duration(), 600);
+        assert!(history.apply(&Edit::SetRate { rate: Rate::new(24, 1) }).is_err());
+        history.undo();
+        assert_eq!(history.timeline().rate(), Rate::new(30, 1));
     }
 }

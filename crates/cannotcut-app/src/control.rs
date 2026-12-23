@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use cannotcut_control::{Contact, ExportJob, Host, Reply, State, contact_path, random_token};
-use cannotcut_timeline::{ClipId, Edit, History, Rate, Timeline};
+use cannotcut_timeline::{ClipId, Edit, Timeline};
 use iced::Subscription;
 use iced::Task;
 use iced::futures::channel::mpsc;
@@ -214,11 +214,6 @@ impl Host for Live<'_> {
         }
         self.changed(edit.label());
         Ok(created)
-    }
-
-    fn restart_at(&mut self, rate: Rate) {
-        let name = self.app.history.timeline().name.clone();
-        self.app.history = History::new(Timeline::new(name, rate));
     }
 
     fn undo(&mut self) -> Option<&'static str> {

@@ -30,7 +30,7 @@ pub use grade::{
     Setting, Wheel, hue_color,
 };
 pub use model::{
-    CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MOST_VOLUME, Media, Rate, SPEEDS, Timeline, Track,
+    Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MOST_VOLUME, Media, Rate, SPEEDS, Timeline, Track,
     TrackKind, VolumeProperty,
 };
 pub use nest::{Nested, Projects, Shot, Sound, Swell, frame_to_sample};

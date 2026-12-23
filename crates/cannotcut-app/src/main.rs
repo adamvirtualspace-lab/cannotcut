@@ -38,7 +38,7 @@ use cannotcut_media::{
     ClipInfo, Colors, Event, Matrix, Options, Output, Pixels, Scrubber, Waveform, picture_size,
 };
 use cannotcut_timeline::{
-    Affine, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
+    Affine, Asset, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
     Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
     CANVAS_SIDES, MOST_VOLUME, Transition, VolumeProperty,
@@ -83,7 +83,7 @@ const EXPORT_FLAG: &str = "--export=";
 const PLAYHEAD_FLAG: &str = "--at=";
 /// Starts playing once the project is open, to watch it play without touching anything.
 const PLAY_FLAG: &str = "--play";
-/// Adds a file to the end of the main track as "Add clips" does; for a project, that puts it in
+/// Imports a file and adds it to the end of its track; for a project, that puts it in
 /// as a clip instead of opening it.
 const ADD_FLAG: &str = "--add=";
 /// Saves a linked compound clip to this file without asking where.
@@ -97,6 +97,10 @@ const EXPORT_BAR_WIDTH: f32 = 160.0;
 const DIALOG_WIDTH: f32 = 380.0;
 /// How long a transition is when first put in.
 const TRANSITION_SECONDS: f64 = 0.5;
+/// A press on media becomes a drag once the pointer has moved this far.
+const ASSET_DRAG_THRESHOLD: f32 = 4.0;
+/// Two clicks on the same media within this put it on the timeline.
+const ASSET_DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// How long a text clip is when first put in.
 const TEXT_SECONDS: f64 = 3.0;
 
@@ -562,11 +566,17 @@ enum Message {
     KeyStepped(Option<Property>, bool),
     /// A media file's waveform has been read, or could not be.
     WaveformRead(String, Option<Arc<Waveform>>),
-    /// A project chosen to go on the timeline as a clip has been loaded, or could not be.
-    NestedLoaded(PathBuf, Result<Arc<Nested>, String>),
-    /// A file being added that does not open as video: how many seconds of sound it has, or why
-    /// it cannot be added.
-    SoundProbed(PathBuf, Result<f64, String>),
+    /// What a file being imported holds, or why it cannot be.
+    Imported(PathBuf, Result<Asset, String>),
+    /// Files are being dragged over a window from another program, or no longer are.
+    FilesOver(bool),
+    /// The button went down on media in the media panel: a click, or the start of a drag.
+    AssetGrabbed(Asset),
+    AssetDragged(window::Id, iced::Point),
+    AssetReleased,
+    /// Clicked, not dragged; with the clips that play it.
+    AssetClicked(Asset, Vec<ClipId>),
+    AssetRemoved(usize),
     /// Open the project a clip plays, to edit it in place of the one it sits in.
     StepInside(ClipId),
     /// Go back to the project at this place on the path, outermost first.
@@ -821,6 +831,20 @@ impl From<Event> for Media {
     }
 }
 
+/// Media being dragged from the media panel towards the timeline.
+struct AssetDrag {
+    asset: Asset,
+    /// The window it was taken up in, and where.
+    window: window::Id,
+    from: Option<iced::Point>,
+    /// Where the pointer is, in the window the timeline is in.
+    at: iced::Point,
+    /// Moved far enough to be a drag, not a click.
+    moving: bool,
+    /// Let go of: the timeline says next whether it was over it.
+    dropped: bool,
+}
+
 /// An edit being dragged in the timeline, shown before it is made.
 struct Preview {
     timeline: Timeline,
@@ -968,14 +992,17 @@ struct App {
     sources: Vec<Source>,
     /// Counts opened sources, so events from one that was since closed can be told apart.
     generation: u64,
-    /// Files waiting to go on the timeline, in the order they were chosen.
-    adding: VecDeque<PathBuf>,
-    /// The source being opened for the first file in `adding`.
-    opening: Option<u64>,
-    /// A project for the first file in `adding` is being loaded.
-    opening_project: bool,
-    /// The first file in `adding` did not open as video, and is being looked into for sound.
-    probing_sound: bool,
+    /// Files waiting to be imported, in the order they were chosen; and whether each goes on
+    /// the timeline too, as those named on the command line do.
+    adding: VecDeque<(PathBuf, bool)>,
+    /// The first file in `adding` is being looked into, on a thread of its own.
+    importing: bool,
+    /// Files are being dragged over the window from another program.
+    files_over: bool,
+    /// Media dragged from the media panel towards the timeline.
+    asset_drag: Option<AssetDrag>,
+    /// The media last clicked on, and when: a second click soon after puts it on the timeline.
+    asset_clicked: Option<(Asset, Instant)>,
     /// The projects stepped out of to edit one they use, outermost first.
     parents: Vec<Parent>,
     /// How the project shown was when opened, stepped into or last saved: whether it has
@@ -1302,9 +1329,10 @@ impl App {
             sources: Vec::new(),
             generation: 0,
             adding: VecDeque::new(),
-            opening: None,
-            opening_project: false,
-            probing_sound: false,
+            importing: false,
+            files_over: false,
+            asset_drag: None,
+            asset_clicked: None,
             parents: Vec::new(),
             unchanged: Timeline::new("Untitled", EMPTY_PROJECT_RATE),
             nest_step: 0,
@@ -1424,7 +1452,7 @@ impl App {
             } else if let Some(frame) = text.strip_prefix(PLAYHEAD_FLAG) {
                 playhead = frame.parse().unwrap_or(0);
             } else if let Some(added) = text.strip_prefix(ADD_FLAG) {
-                app.adding.push_back(PathBuf::from(added));
+                app.adding.push_back((PathBuf::from(added), true));
             } else if let Some(file) = text.strip_prefix(COMPOUND_FILE_FLAG) {
                 app.compound_file = Some(PathBuf::from(file));
             } else if path.extension().is_some_and(|extension| extension == PROJECT_EXTENSION) {
@@ -1433,7 +1461,7 @@ impl App {
                     Err(error) => app.notice = Some(error.to_string()),
                 }
             } else {
-                app.adding.push_back(path);
+                app.adding.push_back((path, true));
             }
         }
         app.playhead = playhead;
@@ -1479,9 +1507,8 @@ impl App {
         // The old project's files are closed; the new one's open as the playhead reaches them.
         self.sources.clear();
         self.adding.clear();
-        self.opening = None;
-        self.opening_project = false;
-        self.probing_sound = false;
+        self.importing = false;
+        self.asset_drag = None;
         self.layers.clear();
         self.pending = None;
         self.notice = None;
@@ -1680,49 +1707,105 @@ impl App {
         }
     }
 
-    /// Starts on the next file waiting to go on the timeline. Its length has to be known first,
-    /// which takes opening it; files go on one at a time so they keep the order they were
-    /// chosen in.
+    /// Starts on the next file waiting to be imported. What it holds is found out on a thread of
+    /// its own, one file at a time so they keep the order they were chosen in.
     fn add_next(&mut self) -> Task<Message> {
-        if self.opening.is_some() || self.opening_project || self.probing_sound {
+        let Some((path, _)) = self.adding.front().filter(|_| !self.importing) else {
+            return Task::none();
+        };
+        self.importing = true;
+        let (path, rate) = (path.clone(), self.history.timeline().rate());
+        let (sender, read) = oneshot::channel();
+        let file = path.clone();
+        let _ = std::thread::Builder::new()
+            .name("cannotcut-import".to_string())
+            .spawn(move || {
+                let _ = sender.send(cannotcut_control::import(&file, rate));
+            });
+        // Were the thread not to start, the sender is dropped with it.
+        let read = async move {
+            read.await.unwrap_or_else(|_| Err("the file could not be looked into".to_string()))
+        };
+        Task::perform(read, move |asset| Message::Imported(path.clone(), asset))
+    }
+
+    /// Takes in what a file being imported holds: into the media panel, and onto the timeline
+    /// too for one that is to go there.
+    fn imported(&mut self, path: &Path, asset: Result<Asset, String>) -> Task<Message> {
+        // Another project may have been opened since.
+        if !self.importing || self.adding.front().is_none_or(|(front, _)| front != path) {
             return Task::none();
         }
-        while let Some(path) = self.adding.front().cloned() {
-            if is_project(&path) {
-                // Read off the UI thread with the projects it uses in turn.
-                self.opening_project = true;
-                let loading = path.clone();
-                let load = async move { Nested::load(&loading).map_err(|error| error.to_string()) };
-                let shown = self.show_playhead();
-                let loaded = Task::perform(load, move |loaded| {
-                    Message::NestedLoaded(path.clone(), loaded)
-                });
-                return Task::batch([loaded, shown]);
+        self.importing = false;
+        let placed = self.adding.pop_front().is_some_and(|(_, placed)| placed);
+        let mut shown = Task::none();
+        match asset {
+            Ok(asset) if placed => shown = self.append_asset(&asset),
+            Ok(asset) => {
+                let known = self.history.timeline().assets().iter().any(|own| own.is_same(&asset.media));
+                self.notice = known.then(|| format!("{} is in the media panel already", file_name(path)));
+                if !known {
+                    self.typing = None;
+                    // The tracks stay as they are, so whatever plays plays on.
+                    if let Err(error) = self.history.apply(&Edit::AddAssets { assets: vec![asset] }) {
+                        self.notice = Some(error.to_string());
+                    }
+                }
             }
-            let key = file_key(&path);
-            let (index, task) = match self.source(&key, &path, 0, &[]) {
-                Ok(found) => found,
-                Err(error) => {
-                    self.notice = Some(error);
-                    self.adding.pop_front();
-                    continue;
-                }
-            };
-            match self.sources[index].info.clone() {
-                // Already open: a file can be on the timeline more than once.
-                Some(info) => {
-                    self.adding.pop_front();
-                    self.place_at_end(&path, &info);
-                }
-                None => {
-                    self.opening = Some(self.sources[index].generation);
-                    // What is on the timeline already does not wait for the rest.
-                    let shown = self.show_playhead();
-                    return Task::batch([task, shown]);
-                }
+            Err(error) => self.notice = Some(error),
+        }
+        Task::batch([shown, self.add_next()])
+    }
+
+    /// Puts all of `asset` on the timeline, after what is on the track it goes on by itself.
+    fn append_asset(&mut self, asset: &Asset) -> Task<Message> {
+        match self.history.timeline().append_asset(asset) {
+            Some(edit) => self.place_asset(asset, &edit),
+            None => {
+                self.notice = Some("that media could not be read, or has no length".to_string());
+                Task::none()
             }
         }
-        self.show_playhead()
+    }
+
+    /// Makes the edit that puts `asset` on the timeline, unless it is a project that holds the
+    /// one being edited: a project cannot go inside itself.
+    fn place_asset(&mut self, asset: &Asset, edit: &Edit) -> Task<Message> {
+        if let (Some(own), Some(nested)) = (self.own_file(), &asset.media.project)
+            && nested.holds(own)
+        {
+            let path = asset.media.path().unwrap_or_default();
+            let name = file_name(&path);
+            self.preview = None;
+            self.notice = Some(format!("{name} uses this project, so it cannot go inside it"));
+            return self.show_playhead();
+        }
+        self.edit(edit)
+    }
+
+    /// The window the timeline is in.
+    fn timeline_window(&self) -> window::Id {
+        let away = self.away.iter().find(|away| away.part == Part::Timeline);
+        away.map_or(self.main_window, |away| away.window)
+    }
+
+    /// Follows media being dragged to `at` in `window`, which hears of the pointer outside it
+    /// too while the button is down.
+    fn drag_asset(&mut self, window: window::Id, at: iced::Point) {
+        let over = self.timeline_window();
+        let shift = match (self.window_at.get(&window), self.window_at.get(&over)) {
+            (Some(from), Some(to)) if window != over => *from - *to,
+            _ => iced::Vector::ZERO,
+        };
+        if let Some(drag) = &mut self.asset_drag
+            && drag.window == window
+            && !drag.dropped
+        {
+            // The press itself does not say where it was; the first move does.
+            let from = *drag.from.get_or_insert(at);
+            drag.moving |= from.distance(at) >= ASSET_DRAG_THRESHOLD;
+            drag.at = at + shift;
+        }
     }
 
     /// Opens the project a clip plays in place of the one it sits in, which waits on the path
@@ -1830,108 +1913,6 @@ impl App {
         ])
     }
 
-    /// Puts all of a media file on the main track, after what is there.
-    fn place_at_end(&mut self, path: &Path, info: &ClipInfo) {
-        let media_rate = Rate::new(
-            info.frame_rate.num.max(1) as u32,
-            info.frame_rate.den.max(1) as u32,
-        );
-        let media = TimelineMedia::from_path(path, media_rate, info.frame_count as i64);
-        self.place_media_at_end(path, media);
-    }
-
-    /// Finds out, off the UI thread, whether the first file in `adding` has sound alone, after it
-    /// did not open as video for the reason in `failure`.
-    fn look_for_sound(&mut self, failure: String) -> Task<Message> {
-        let Some(path) = self.adding.front().cloned() else {
-            return Task::none();
-        };
-        self.probing_sound = true;
-        let (sender, read) = oneshot::channel();
-        let probed = path.clone();
-        // Were the thread not to start, the sender is dropped with it and `failure` is told.
-        let _ = std::thread::Builder::new()
-            .name("cannotcut-probe".to_string())
-            .spawn(move || {
-                let _ = sender.send(cannotcut_media::probe(&probed));
-            });
-        let found = async move {
-            match read.await {
-                Ok(Ok(facts)) if !facts.has_pictures => Ok(facts.seconds),
-                Ok(Err(error)) => Err(error.to_string()),
-                _ => Err(failure),
-            }
-        };
-        Task::perform(found, move |found| Message::SoundProbed(path.clone(), found))
-    }
-
-    /// Puts all of a file with sound alone on the lowest audio track, after what is there, or on
-    /// a new one.
-    fn place_sound(&mut self, path: &Path, seconds: f64) {
-        let timeline = self.history.timeline();
-        let Some(clip) = NewClip::sound(path, seconds, timeline.rate()) else {
-            self.notice = Some(format!("{} has no sound to play", file_name(path)));
-            return;
-        };
-        let (track, add) = timeline.sound_track();
-        let place = Edit::Place {
-            track,
-            at: timeline.track(track).map_or(0, |track| track.duration()),
-            clip,
-            mode: Placement::Overwrite,
-        };
-        let edit = Edit::Many {
-            label: "Add sound",
-            edits: add.into_iter().chain([place]).collect(),
-        };
-        match self.history.apply(&edit) {
-            Ok(_) => self.notice = None,
-            Err(error) => self.notice = Some(error.to_string()),
-        }
-    }
-
-    /// Puts all of another project on the main track, after what is there, unless that project
-    /// holds the one being edited: a project cannot go inside itself.
-    fn place_project_at_end(&mut self, path: &Path, nested: Arc<Nested>) {
-        if let Some(own) = self.own_file()
-            && nested.holds(own)
-        {
-            let name = path.file_name().unwrap_or_default().to_string_lossy();
-            self.notice = Some(format!("{name} uses this project, so it cannot go inside it"));
-            return;
-        }
-        self.place_media_at_end(path, TimelineMedia::from_project(path, nested));
-    }
-
-    fn place_media_at_end(&mut self, path: &Path, media: TimelineMedia) {
-        let media_rate = media.rate;
-        // The first clip decides the project's frame rate.
-        let empty = |timeline: &Timeline| timeline.tracks().all(|track| track.items().is_empty());
-        if empty(self.history.timeline()) && self.history.timeline().rate() != media_rate {
-            let name = self.history.timeline().name.clone();
-            self.history = History::new(Timeline::new(name, media_rate));
-        }
-        let timeline = self.history.timeline();
-        let name = path
-            .file_stem()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        let Some(clip) = NewClip::whole(name, Arc::new(media), timeline.rate()) else {
-            self.notice = Some(format!("{} has no frames", path.display()));
-            return;
-        };
-        let edit = Edit::Place {
-            track: 0,
-            at: timeline.track(0).map_or(0, |track| track.duration()),
-            clip,
-            mode: Placement::Insert,
-        };
-        match self.history.apply(&edit) {
-            Ok(_) => self.notice = None,
-            Err(error) => self.notice = Some(error.to_string()),
-        }
-    }
-
     /// An open source for a media file to show `frame` from, opening one if need be. `target`
     /// is the file's key ([`file_key`]). A file can be open more than once; the source whose
     /// decoder is nearest that frame is taken, other than those in `avoid`, which are at work
@@ -1989,7 +1970,6 @@ impl App {
                 // stay open, however many that takes.
                 let mut at_work = self.layers_at_work();
                 at_work.extend(self.warming.iter().copied());
-                at_work.extend(self.opening);
                 at_work.extend(avoid.iter().copied());
                 at_work.push(generation);
                 while self.sources.len() > MAX_OPEN_SOURCES {
@@ -2458,11 +2438,9 @@ impl App {
         match message {
             Message::AddRequested => return ask(self.main_window, pick_clips, Message::FilesChosen),
             Message::FilesChosen(paths) => {
-                // Pictures first: the first of them sets the frame rate of an empty project.
-                let (sounds, others): (Vec<_>, Vec<_>) =
-                    paths.into_iter().partition(|path| has_extension(path, SOUND_EXTENSIONS));
-                self.adding.extend(others);
-                self.adding.extend(sounds);
+                self.files_over = false;
+                self.media_tab = MediaTab::Media;
+                self.adding.extend(paths.into_iter().map(|path| (path, false)));
                 return self.add_next();
             }
             Message::RendererProbed(on_gpu) => {
@@ -2994,6 +2972,17 @@ impl App {
                     }
                 }
                 Action::Commit(edit) => return self.edit(&edit),
+                Action::Bring(Some(edit)) if self.asset_drag.is_some() => {
+                    return self.update(Message::Timeline(Action::Preview(edit)));
+                }
+                Action::Bring(_) => return self.update(Message::Timeline(Action::Cancel)),
+                Action::Drop(edit) => {
+                    self.preview = None;
+                    if let (Some(drag), Some(edit)) = (self.asset_drag.take(), edit) {
+                        return self.place_asset(&drag.asset, &edit);
+                    }
+                    return self.show_playhead();
+                }
                 Action::Open(clip) => return self.step_inside(clip),
                 Action::Cancel => {
                     if self.preview.take().is_some() {
@@ -3702,29 +3691,47 @@ impl App {
                 }
                 Err(error) => self.notice = Some(error),
             },
-            Message::NestedLoaded(path, loaded) => {
-                self.opening_project = false;
-                if self.adding.front() == Some(&path) {
-                    self.adding.pop_front();
-                }
-                match loaded {
-                    Ok(nested) => self.place_project_at_end(&path, nested),
-                    Err(error) => self.notice = Some(error),
-                }
-                return self.add_next();
+            Message::Imported(path, asset) => return self.imported(&path, asset),
+            Message::FilesOver(over) => self.files_over = over,
+            Message::AssetGrabbed(asset) => {
+                self.asset_drag = Some(AssetDrag {
+                    asset,
+                    window: self.main_window,
+                    from: None,
+                    at: iced::Point::ORIGIN,
+                    moving: false,
+                    dropped: false,
+                });
             }
-            Message::SoundProbed(path, probed) => {
-                // Another project may have been opened since.
-                if !self.probing_sound || self.adding.front() != Some(&path) {
-                    return Task::none();
+            Message::AssetDragged(window, at) => {
+                // Wherever the press was, the moves that follow come from that window.
+                if let Some(drag) = self.asset_drag.as_mut().filter(|drag| drag.from.is_none()) {
+                    drag.window = window;
                 }
-                self.probing_sound = false;
-                self.adding.pop_front();
-                match probed {
-                    Ok(seconds) => self.place_sound(&path, seconds),
-                    Err(error) => self.notice = Some(format!("{}: {error}", file_name(&path))),
+                self.drag_asset(window, at);
+            }
+            Message::AssetReleased => match &mut self.asset_drag {
+                Some(drag) if drag.moving => {
+                    drag.dropped = true;
+                    self.asset_clicked = None;
                 }
-                return self.add_next();
+                _ => self.asset_drag = None,
+            },
+            Message::AssetClicked(asset, clips) => {
+                let again = self.asset_clicked.take().is_some_and(|(last, at)| {
+                    last.is_same(&asset.media) && at.elapsed() <= ASSET_DOUBLE_CLICK
+                });
+                if again {
+                    return self.append_asset(&asset);
+                }
+                self.asset_clicked = Some((asset, Instant::now()));
+                self.selected = clips;
+            }
+            Message::AssetRemoved(index) => {
+                self.typing = None;
+                if let Err(error) = self.history.apply(&Edit::RemoveAsset { index }) {
+                    self.notice = Some(error.to_string());
+                }
             }
             Message::WaveformRead(target, waveform) => {
                 self.reading_waveform = false;
@@ -3767,6 +3774,10 @@ impl App {
                             .iter()
                             .find(|away| away.full_screen)
                             .map(|away| Message::FullScreenToggled(away.window))
+                    }
+                    Some(key::Named::Escape) if self.asset_drag.is_some() => {
+                        self.asset_drag = None;
+                        Some(Message::Timeline(Action::Cancel))
                     }
                     Some(key::Named::Escape) if self.leaving.is_some() && !self.leave_saving => {
                         Some(Message::LeaveCancel)
@@ -3851,6 +3862,10 @@ impl App {
             }
             Message::PlacementRead(_, None) => {}
             Message::MemoryTick => {
+                // Dropped with no timeline on screen to take it.
+                if self.asset_drag.as_ref().is_some_and(|drag| drag.dropped) {
+                    self.asset_drag = None;
+                }
                 self.memory_mb =
                     memory_stats::memory_stats().map(|usage| usage.physical_mem / BYTES_PER_MB);
                 self.smoothness = frame_meter::smoothness();
@@ -3859,9 +3874,7 @@ impl App {
                 }
                 let ready = self.history.timeline().duration() > 0
                     && self.adding.is_empty()
-                    && self.opening.is_none()
-                    && !self.opening_project
-                    && !self.probing_sound;
+                    && !self.importing;
                 if self.play_on_open && ready && self.playback.is_none() {
                     self.play_on_open = false;
                     return self.update(Message::PlayToggled);
@@ -3888,13 +3901,6 @@ impl App {
                     self.see_through_files.insert(target.clone());
                 }
                 self.picture_sizes.insert(target, (info.width, info.height));
-                if self.opening == Some(generation) {
-                    self.opening = None;
-                    if let Some(path) = self.adding.pop_front() {
-                        self.place_at_end(&path, &info);
-                    }
-                    return self.add_next();
-                }
             }
             Media::Picture { picture, surface } => {
                 // While playing, pictures are told apart by the request they answer, as the
@@ -3926,12 +3932,6 @@ impl App {
                 }
             }
             Media::Failed(error) => {
-                // A file being added that has no pictures to show may still have sound.
-                if self.opening == Some(generation) {
-                    self.opening = None;
-                    self.sources.retain(|source| source.generation != generation);
-                    return self.look_for_sound(error);
-                }
                 self.notice = Some(format!("{}: {error}", source.name));
             }
         }
@@ -4584,7 +4584,6 @@ impl App {
     /// which they do after a moment unless asked for a picture again.
     fn rest_idle_sources(&mut self) {
         let mut at_work = self.layers_at_work();
-        at_work.extend(self.opening);
         // Got ready for a cut that playback is heading for; once it stops, they wait like the
         // rest.
         if self.playback.is_some() {
@@ -5251,6 +5250,15 @@ impl App {
                 iced::Event::Window(window::Event::Rescaled(scale_factor)) => {
                     Some(Message::Rescaled(window, scale_factor))
                 }
+                iced::Event::Window(window::Event::FileDropped(path)) => {
+                    Some(Message::FilesChosen(vec![path]))
+                }
+                iced::Event::Window(window::Event::FileHovered(_)) => {
+                    Some(Message::FilesOver(true))
+                }
+                iced::Event::Window(window::Event::FilesHoveredLeft) => {
+                    Some(Message::FilesOver(false))
+                }
                 iced::Event::Window(window::Event::Moved(at)) => {
                     Some(Message::WindowMovedTo(window, at))
                 }
@@ -5288,6 +5296,23 @@ impl App {
                     Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
                         Some(Message::ViewerReleased)
                     }
+                    _ => None,
+                }
+            }));
+        }
+        if self.asset_drag.as_ref().is_some_and(|drag| !drag.dropped) {
+            // Wherever the pointer goes while media is dragged, until the button is let go.
+            subscriptions.push(iced::event::listen_with(|event, _status, window| {
+                use iced::{Event, mouse, touch};
+                match event {
+                    Event::Mouse(mouse::Event::CursorMoved { position })
+                    | Event::Touch(touch::Event::FingerMoved { position, .. }) => {
+                        Some(Message::AssetDragged(window, position))
+                    }
+                    Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+                    | Event::Touch(
+                        touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
+                    ) => Some(Message::AssetReleased),
                     _ => None,
                 }
             }));
@@ -6082,7 +6107,7 @@ impl App {
     /// keep together, and whether its sound is heard.
     /// Scrolled `down` as the lanes are, out of the `most` they can be.
     fn track_headers(&self, height: f32, down: f32, most: f32) -> Element<'_, Message> {
-        let tracks = self.history.timeline().tracks();
+        let tracks = self.preview.as_ref().map_or(self.history.timeline(), |preview| &preview.timeline).tracks();
         // The top of the stack is the top lane.
         let buttons = tracks.enumerate().rev().map(|(index, track)| {
             let (magnet_style, magnet_ink, magnet_about): (
@@ -6153,7 +6178,7 @@ impl App {
             .iter()
             .find(|source| {
                 let top = self.layers.last().and_then(|layer| layer.generation);
-                Some(source.generation) == top.or(self.opening)
+                Some(source.generation) == top
             });
         match source {
             Some(Source {
@@ -6439,7 +6464,7 @@ async fn load_project(path: PathBuf) -> Result<(PathBuf, Timeline), String> {
 async fn pick_clips(dialog: rfd::AsyncFileDialog) -> Vec<PathBuf> {
     let every = [VIDEO_EXTENSIONS, SOUND_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
     dialog
-        .set_title("Add video, sound or projects")
+        .set_title("Import video, sound or projects")
         .add_filter("Video, sound or project", &every)
         .add_filter("Video", VIDEO_EXTENSIONS)
         .add_filter("Sound", SOUND_EXTENSIONS)
@@ -6466,15 +6491,6 @@ fn project_name(path: Option<&Path>, timeline: &Timeline) -> String {
 fn file_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(|| path.display().to_string(), |name| name.to_string_lossy().into())
-}
-
-fn is_project(path: &Path) -> bool {
-    has_extension(path, &[PROJECT_EXTENSION])
-}
-
-fn has_extension(path: &Path, extensions: &[&str]) -> bool {
-    path.extension()
-        .is_some_and(|own| extensions.iter().any(|extension| own.eq_ignore_ascii_case(extension)))
 }
 
 /// What open media files, their picture sizes and decoders are known by: the full path. Two

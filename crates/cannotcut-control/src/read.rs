@@ -61,7 +61,11 @@ pub fn project(host: &dyn Host) -> Value {
         "light_angle": timeline.light(),
         "canvas": timeline.canvas().map_or_else(|| json!("from the first clip"), |(width, height)| json!([width, height])),
         "tracks": tracks,
-        "notes": "Times are in frames of the project. Track 0 is the bottom (main) track; higher tracks cover lower ones. Clips are named by their number.",
+        "media": timeline.assets().iter().map(|asset| json!({
+            "path": asset.media.path().map(|path| path.to_string_lossy().into_owned()),
+            "kind": if asset.media.is_project() { "project" } else if asset.sound { "sound" } else { "video" },
+        })).collect::<Vec<_>>(),
+        "notes": "media is what has been imported, on the timeline or not; add_media puts it there. Times are in frames of the project. Track 0 is the bottom (main) track; higher tracks cover lower ones. Clips are named by their number.",
     })
 }
 

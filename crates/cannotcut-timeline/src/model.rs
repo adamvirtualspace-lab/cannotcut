@@ -191,6 +191,27 @@ impl Media {
     }
 }
 
+/// Media a project has at hand, whether or not a clip plays it: what the media panel lists.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Asset {
+    pub media: Arc<Media>,
+    /// It has sound alone, so its clips go on audio tracks.
+    pub sound: bool,
+}
+
+impl Asset {
+    /// Whether the two are the same file, or the same project kept inside this one.
+    pub fn is_same(&self, media: &Arc<Media>) -> bool {
+        Arc::ptr_eq(&self.media, media)
+            || (self.media.target.is_some() && self.media.target == media.target)
+    }
+
+    /// The kind of track its clips go on.
+    pub fn track_kind(&self) -> TrackKind {
+        if self.sound { TrackKind::Audio } else { TrackKind::Video }
+    }
+}
+
 fn has_drive(path: &str) -> bool {
     let bytes = path.as_bytes();
     bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
@@ -711,6 +732,8 @@ pub struct Timeline {
     pub(crate) light: f32,
     /// The film's width and height, when chosen; None takes the first clip's.
     pub(crate) canvas: Option<(u32, u32)>,
+    /// What has been imported, in that order; clips can play media that is not among it.
+    pub(crate) assets: Vec<Asset>,
 }
 
 /// The smallest and largest a side of the canvas can be.
@@ -732,6 +755,7 @@ impl Timeline {
             next_id: 0,
             light: LIGHT,
             canvas: None,
+            assets: Vec::new(),
         }
     }
 
@@ -739,6 +763,11 @@ impl Timeline {
     /// inside it, and placed from there by their transforms. None takes them from the first clip.
     pub fn canvas(&self) -> Option<(u32, u32)> {
         self.canvas
+    }
+
+    /// The media imported into the project, whether or not it is on the timeline.
+    pub fn assets(&self) -> &[Asset] {
+        &self.assets
     }
 
     /// The way the shadows that follow the project's light fall (see [`crate::Aim::Light`]).
@@ -761,6 +790,7 @@ impl Timeline {
             && self.stack == other.stack
             && self.light == other.light
             && self.canvas == other.canvas
+            && self.assets == other.assets
             && self.tracks.len() == other.tracks.len()
             && self
                 .tracks

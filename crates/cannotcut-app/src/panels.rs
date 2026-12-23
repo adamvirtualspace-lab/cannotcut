@@ -11,6 +11,7 @@ use std::cell::Cell;
 
 use super::*;
 use crate::dock::Part;
+use crate::timeline_panel::Bringing;
 use crate::number_box::{NumberKey, number_box};
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
@@ -424,6 +425,7 @@ impl App {
             layers.push(slid(center(opaque(card)), Vector::new(0.0, rise)));
         }
         layers.extend(self.drop_highlight(window));
+        layers.extend(self.dragged_label());
         layers.push(window_edges(main));
         // Last, so that it is drawn after everything else.
         layers.push(frame_meter::frame_meter());
@@ -647,6 +649,11 @@ impl App {
             Message::Timeline,
         )
         .selecting(self.selecting)
+        .bringing(self.asset_drag.as_ref().filter(|drag| drag.moving).map(|drag| Bringing {
+            asset: &drag.asset,
+            at: drag.at,
+            dropped: drag.dropped,
+        }))
         .height(height);
         // More tracks than room: they scroll up and down, by whole pixels to stay sharp.
         let most = crate::timeline_panel::most_scrolled(timeline.tracks().len(), height);
@@ -723,7 +730,7 @@ impl App {
             ("New project".to_string(), Some(Message::NewRequested)),
             ("Open...".to_string(), Some(Message::OpenRequested)),
             ("Save".to_string(), Some(Message::SaveRequested)),
-            ("Add clips...".to_string(), Some(Message::AddRequested)),
+            ("Import...".to_string(), Some(Message::AddRequested)),
             ("Reset panel layout".to_string(), Some(Message::DockReset)),
             ("Sound output...".to_string(), Some(Message::SoundOutputOpened)),
             ("Appearance...".to_string(), Some(Message::AppearanceOpened)),
@@ -751,7 +758,7 @@ impl App {
                 .width(Fill)
                 .height(Fill)
                 .into(),
-            _ if timeline.duration() == 0 => center(ui_text("Add a clip to start")).into(),
+            _ if timeline.duration() == 0 => center(ui_text("Import a file, then drag it onto the timeline")).into(),
             _ => center(ui_text("")).into(),
         };
         let picture = container(picture)
@@ -996,11 +1003,37 @@ impl App {
         }
     }
 
-    /// The media files and projects the project uses, each once; pressing one selects the
-    /// clips that use it.
+    /// The name of the media being dragged, by the pointer.
+    fn dragged_label(&self) -> Option<Element<'_, Message>> {
+        let drag = self.asset_drag.as_ref().filter(|drag| drag.moving && !drag.dropped)?;
+        if self.timeline_window() != self.main_window {
+            return None;
+        }
+        let label = container(ui_text(self.media_name(&drag.asset.media)).font(theme::small_font()))
+            .padding([4, 8])
+            .style(theme::card);
+        Some(placed(label.into(), (drag.at.x + 14.0).max(0.0), (drag.at.y + 14.0).max(0.0)))
+    }
+
+    /// What media is called: as in the project, or by its file.
+    fn media_name(&self, media: &TimelineMedia) -> String {
+        if !media.name.is_empty() {
+            return media.name.clone();
+        }
+        match (media.path(), &media.project) {
+            (Some(path), _) => file_name(&path),
+            (None, Some(nested)) => nested.timeline.name.clone(),
+            (None, None) => "Missing file".to_string(),
+        }
+    }
+
+    /// What has been imported, and whatever else clips play, each once. Dragged onto the
+    /// timeline, or double-clicked, one is put there; pressing one selects the clips that use it.
     fn media_list(&self) -> Element<'_, Message> {
         let timeline = self.history.timeline();
-        let mut media: Vec<(&Arc<TimelineMedia>, Vec<ClipId>)> = Vec::new();
+        let mut media: Vec<(Asset, Vec<ClipId>)> =
+            timeline.assets().iter().map(|asset| (asset.clone(), Vec::new())).collect();
+        let imported = media.len();
         for track in timeline.tracks() {
             for (_, item) in track.placed() {
                 let Item::Clip(clip) = item else {
@@ -1010,43 +1043,38 @@ impl App {
                 if clip.media.title.is_some() {
                     continue;
                 }
-                let same = |seen: &&mut (&Arc<TimelineMedia>, Vec<ClipId>)| {
-                    Arc::ptr_eq(seen.0, &clip.media)
-                        || (seen.0.target.is_some() && seen.0.target == clip.media.target)
-                };
-                match media.iter_mut().find(|seen| same(seen)) {
+                match media.iter_mut().find(|seen| seen.0.is_same(&clip.media)) {
                     Some((_, clips)) => clips.push(clip.id),
-                    None => media.push((&clip.media, vec![clip.id])),
+                    None => {
+                        let sound = track.kind == TrackKind::Audio;
+                        media.push((Asset { media: clip.media.clone(), sound }, vec![clip.id]));
+                    }
                 }
             }
         }
         let import = button(labelled(Icon::Import, "Import", theme::on_accent()))
             .style(theme::primary)
             .on_press(Message::AddRequested);
-        let entries = media.into_iter().map(|(media, clips)| {
+        let nothing_yet = media.is_empty();
+        let entries = media.into_iter().enumerate().map(|(index, (asset, clips))| {
+            let media = &asset.media;
             let (kind, which) = if media.is_inside() {
                 ("Compound clip", Icon::Compound)
             } else if media.is_project() {
                 ("Project", Icon::Project)
             } else {
-                ("Media", Icon::MediaFile)
+                if asset.sound { ("Sound", Icon::Mute) } else { ("Video", Icon::MediaFile) }
             };
             let length = media
                 .available
                 .map(|available| format!(", {}", timecode(available.duration, media.rate)))
                 .unwrap_or_default();
             let used = match clips.len() {
+                0 => ", not used".to_string(),
                 1 => String::new(),
                 count => format!(", used {count} times"),
             };
-            // Named as in the project, or by its file.
-            let name = if media.name.is_empty() {
-                media
-                    .file(self.project_folder.as_deref())
-                    .map_or_else(|| "Missing file".to_string(), |path| file_name(&path))
-            } else {
-                media.name.clone()
-            };
+            let name = self.media_name(media);
             let entry = column![
                 one_line(name),
                 container(
@@ -1064,21 +1092,38 @@ impl App {
             let entry = row![icon(which, ENTRY_ICON_SIZE, theme::TEXT_DIM), entry]
                 .spacing(BAR_PADDING)
                 .align_y(Center);
-            button(entry)
+            let removable = index < imported && clips.is_empty();
+            let entry = button(entry)
                 .width(Fill)
                 .style(theme::quiet)
-                .on_press(Message::Timeline(Action::Select(clips)))
-                .into()
+                .on_down(Message::AssetGrabbed(asset.clone()))
+                .on_press(Message::AssetClicked(asset, clips));
+            if !removable {
+                return entry.into();
+            }
+            let remove = icon_button(Icon::Delete, theme::TEXT_DIM)
+                .style(theme::quiet)
+                .on_press(Message::AssetRemoved(index));
+            row![entry, hint(remove, "Remove from the project (the file stays)")].align_y(Center).into()
         });
         let list = Column::with_children(entries).spacing(2);
-        column![
-            import,
-            scrollable(list).height(Fill),
-        ]
-        .spacing(PANEL_PADDING)
-        .padding(PANEL_PADDING)
-        .height(Fill)
-        .into()
+        let body: Element<'_, Message> = if nothing_yet {
+            ui_text("Import files, or drop them here. Then drag them onto the timeline.")
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .into()
+        } else {
+            scrollable(list).height(Fill).into()
+        };
+        let panel = column![import, body]
+            .spacing(PANEL_PADDING)
+            .padding(PANEL_PADDING)
+            .height(Fill);
+        // Lit up while files are held over the window: let go, they are imported.
+        let light = self.files_over.then(|| {
+            container(space().width(Fill).height(Fill)).style(theme::drop_zone)
+        });
+        stack![panel].push(light).width(Fill).height(Fill).into()
     }
 
     /// The panel right of the viewer: the selected clip, the selected clips, or the project.

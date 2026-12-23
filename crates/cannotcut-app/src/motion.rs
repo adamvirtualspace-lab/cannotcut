@@ -193,6 +193,7 @@ const SPLASH_STEP: f32 = 0.6;
 pub struct Button<'a, Message> {
     content: Element<'a, Message>,
     on_press: Option<Message>,
+    on_down: Option<Message>,
     width: Length,
     height: Length,
     padding: Padding,
@@ -215,6 +216,7 @@ impl<'a, Message> Button<'a, Message> {
         Self {
             content,
             on_press: None,
+            on_down: None,
             width: size.width.fluid(),
             height: size.height.fluid(),
             padding: DEFAULT_PADDING,
@@ -240,6 +242,12 @@ impl<'a, Message> Button<'a, Message> {
 
     pub fn on_press(mut self, message: Message) -> Self {
         self.on_press = Some(message);
+        self
+    }
+
+    /// Told as the button goes down, before it is let go: for what can be dragged by it.
+    pub fn on_down(mut self, message: Message) -> Self {
+        self.on_down = Some(message);
         self
     }
 
@@ -361,6 +369,9 @@ impl<'a, Message: Clone + 'a> Widget<Message, Theme, iced::Renderer> for Button<
                     && let Some(position) = cursor.position_over(bounds)
                 {
                     state.pressed = true;
+                    if let Some(message) = &self.on_down {
+                        shell.publish(message.clone());
+                    }
                     if on() {
                         state.splash = Some(Splash {
                             start: now,

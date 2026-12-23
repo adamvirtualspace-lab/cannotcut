@@ -107,11 +107,6 @@ impl Host for FileHost {
         Ok(created)
     }
 
-    fn restart_at(&mut self, rate: Rate) {
-        let name = self.history.timeline().name.clone();
-        self.history = History::new(Timeline::new(name, rate));
-    }
-
     fn undo(&mut self) -> Option<&'static str> {
         let label = self.history.undo_label()?;
         self.history.undo().then_some(label)?;

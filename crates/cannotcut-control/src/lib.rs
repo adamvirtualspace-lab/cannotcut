@@ -12,9 +12,10 @@ mod read;
 mod tools;
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cannotcut_export::{Quality, Resolution};
-use cannotcut_timeline::{ClipId, Edit, Rate, Timeline};
+use cannotcut_timeline::{Asset, ClipId, Edit, Media, Nested, Rate, Timeline};
 use serde_json::{Value, json};
 
 pub use link::{Contact, PORTABLE_FILE, base64, contact_path, random_token, settings_folder};
@@ -35,9 +36,6 @@ pub trait Host {
     fn folder(&self) -> Option<PathBuf>;
     /// Makes the change, as one step to undo; gives the clip it made, if any.
     fn apply(&mut self, edit: &Edit) -> Result<Option<ClipId>, String>;
-    /// Starts the project again empty, running at `rate`: as the first clip put in an empty
-    /// project decides its frame rate.
-    fn restart_at(&mut self, rate: Rate);
     /// Takes back the last change; gives what it was called.
     fn undo(&mut self) -> Option<&'static str>;
     /// Makes the last change taken back again; gives what it was called.
@@ -186,6 +184,30 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Value) -> Result<Reply, Strin
     Ok(Reply::Done(done))
 }
 
+/// The media file or project at `path`, as media to have at hand in a project running at `rate`.
+/// Takes opening it: call it off the UI thread.
+pub fn import(path: &Path, rate: Rate) -> Result<Asset, String> {
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    // Written down as where it is, not from wherever the program was started.
+    let path = std::path::absolute(path).map_err(|error| format!("{name}: {error}"))?;
+    if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("otio")) {
+        let nested = Nested::load(&path).map_err(|error| format!("{name}: {error}"))?;
+        return Ok(Asset { media: Arc::new(Media::from_project(&path, nested)), sound: false });
+    }
+    let facts = cannotcut_media::probe(&path).map_err(|error| format!("{name}: {error}"))?;
+    // Sound has no frames of its own: it is kept at the project's rate.
+    let (rate, frames) = if facts.has_pictures {
+        let own = facts.frame_rate;
+        (Rate::new(own.num.max(1) as u32, own.den.max(1) as u32), facts.frame_count as i64)
+    } else {
+        (rate, (facts.seconds * rate.as_f64()).ceil() as i64)
+    };
+    if frames <= 0 {
+        return Err(format!("{name} has nothing to play"));
+    }
+    Ok(Asset { media: Arc::new(Media::from_path(&path, rate, frames)), sound: !facts.has_pictures })
+}
+
 /// `path` as a full path: one that is not is taken from the project's folder.
 fn resolve(host: &dyn Host, path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(path);
@@ -220,9 +242,6 @@ mod tests {
         }
         fn apply(&mut self, edit: &Edit) -> Result<Option<ClipId>, String> {
             self.history.apply(edit).map_err(|error| error.to_string())
-        }
-        fn restart_at(&mut self, rate: Rate) {
-            self.history = History::new(Timeline::new("Test", rate));
         }
         fn undo(&mut self) -> Option<&'static str> {
             let label = self.history.undo_label()?;
