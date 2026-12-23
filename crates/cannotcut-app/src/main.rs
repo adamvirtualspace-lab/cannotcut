@@ -1138,6 +1138,9 @@ struct App {
     drawer: Option<Side>,
     media_tab: MediaTab,
     details_tab: DetailsTab,
+    /// The tab shown before a sound clip was selected, which brings up its own: gone back to
+    /// for the next clip with pictures.
+    tab_before_sound: Option<DetailsTab>,
     /// The window opened at the start, with every panel not taken out of it.
     main_window: window::Id,
     /// Panels in windows of their own.
@@ -1403,6 +1406,7 @@ impl App {
             drawer: None,
             media_tab: MediaTab::default(),
             details_tab: DetailsTab::default(),
+            tab_before_sound: None,
             // Until the window is opened, at the end of the start.
             main_window: window::Id::unique(),
             away: Vec::new(),
@@ -2352,13 +2356,32 @@ impl App {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         let before = self.overlays();
+        let selected = self.selected_clip();
         let task = self.handle(message);
+        if self.selected_clip() != selected {
+            self.follow_selection();
+        }
         self.rest_idle_sources();
         // Whatever opened eases in.
         self.ease_in(before);
         self.follow_title_editor();
         // Whatever happened may have put a new file on the timeline.
         Task::batch([task, self.read_waveforms()])
+    }
+
+    /// Brings up the Audio tab for a sound clip just selected, as the others have little for it;
+    /// a clip with pictures selected after it gets the tab that was open before.
+    fn follow_selection(&mut self) {
+        let timeline = self.history.timeline();
+        let Some((track, ..)) = self.selected_clip().and_then(|id| timeline.clip(id)) else {
+            return;
+        };
+        if timeline.track(track).is_some_and(|track| track.kind == TrackKind::Audio) {
+            self.tab_before_sound.get_or_insert(self.details_tab);
+            self.details_tab = DetailsTab::Audio;
+        } else if let Some(tab) = self.tab_before_sound.take() {
+            self.details_tab = tab;
+        }
     }
 
     /// Keeps the words box showing the selected text clip's words: a fresh box when another
@@ -4728,6 +4751,7 @@ impl App {
                 self.notice = None;
                 self.selected = created.into_iter().collect();
                 self.details_tab = DetailsTab::Clip;
+                self.tab_before_sound = None;
             }
             Err(error) => self.notice = Some(error.to_string()),
         }
