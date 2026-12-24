@@ -5,7 +5,7 @@ use std::sync::Arc;
 use cannotcut_timeline::{
     CANVAS_SIDES, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME,
     NewClip, Placement, Property, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
-    TextAnimation, TextProperty, Timeline, Title, TitleFont, ToneCurve, Track, TrackKind,
+    TextAnimation, TextProperty, Timeline, Plate, Title, TitleFont, ToneCurve, Track, TrackKind,
     Transform, Transition, Vocals, VolumeProperty, Unit, Order, Curve, Field, presets, text_presets,
 };
 use serde_json::{Map, Value, json};
@@ -15,6 +15,8 @@ use crate::{Host, import, read, resolve};
 
 /// How long a text clip lasts unless asked otherwise, as in the editor.
 const TEXT_SECONDS: f64 = 3.0;
+const SHAPE_ARGUMENTS: [&str; 7] =
+    ["width", "height", "round", "round_top_left", "round_top_right", "round_bottom_right", "round_bottom_left"];
 /// How long a transition lasts unless asked otherwise.
 const TRANSITION_SECONDS: f64 = 1.0;
 
@@ -24,6 +26,7 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String
     }
     let timeline = host.timeline();
     let edit = match tool {
+        "add_shape" => add_shape(timeline, host.state().playhead, args)?,
         "add_text" => add_text(timeline, host.state().playhead, args)?,
         "add_track" => add_track(timeline, args)?,
         "remove_track" => Edit::RemoveTrack { index: need_track(timeline, args)?.0 },
@@ -190,7 +193,50 @@ fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
         title.color = [bytes[0], bytes[1], bytes[2], bytes.get(3).copied().unwrap_or(255)];
         changed = true;
     }
+    if let Some(plate) = &mut title.plate {
+        for (name, side) in [("width", &mut plate.width), ("height", &mut plate.height)] {
+            if let Some(value) = args.number(name)? {
+                if !Plate::SIDES.contains(&(value as f32)) {
+                    return Err(format!("{name} must be from {} to {}", Plate::SIDES.start(), Plate::SIDES.end()));
+                }
+                *side = value as f32;
+                changed = true;
+            }
+        }
+        // All of them, then any on its own.
+        let corners = ["round", "round_top_left", "round_top_right", "round_bottom_right", "round_bottom_left"];
+        for (index, name) in corners.into_iter().enumerate() {
+            if let Some(value) = args.number(name)? {
+                if !(0.0..=1.0).contains(&value) {
+                    return Err(format!("{name} must be from 0 (square) to 1 (as round as goes)"));
+                }
+                match index {
+                    0 => plate.round = [value as f32; 4],
+                    corner => plate.round[corner - 1] = value as f32,
+                }
+                changed = true;
+            }
+        }
+    }
     Ok((title, changed))
+}
+
+fn add_shape(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<Edit, String> {
+    let rate = timeline.rate();
+    let (shape, _) = titled(Title::shape(Plate { width: 0.5, height: 0.3, round: [0.0; 4] }), args)?;
+    let at = args.int("at")?.or(playhead).unwrap_or(0).max(0);
+    let duration = args.int("duration")?.unwrap_or_else(|| (TEXT_SECONDS * rate.as_f64()).round() as i64);
+    if duration < 1 {
+        return Err("\"duration\" must be at least 1 frame".to_string());
+    }
+    match args.index("track")? {
+        Some(index) => {
+            let track = track_at(timeline, index)?.0;
+            let clip = NewClip::title(shape, duration, rate);
+            Ok(Edit::Place { track, at, clip, mode: Placement::Overwrite })
+        }
+        None => Ok(timeline.add_shape(shape, at, duration)),
+    }
 }
 
 fn add_text(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<Edit, String> {
@@ -356,11 +402,18 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     if let Some(on) = args.flag("transparency")? {
         edits.push(Edit::SetTransparency { clip: clip.id, on });
     }
-    let words = ["text", "font", "size", "color", "wrap"].iter().any(|name| args.has(name));
+    let words = ["text", "font", "size", "color", "wrap"].iter().chain(&SHAPE_ARGUMENTS).any(|name| args.has(name));
     if words {
         let Some(title) = clip.media.title.clone() else {
-            return Err("text, font, size, color and wrap are for text clips".to_string());
+            return Err("text, font, size, color, wrap, width, height and round are for text clips and shapes".to_string());
         };
+        let given = |names: &[&str]| names.iter().any(|name| args.has(name));
+        if title.plate.is_some() && given(&["text", "font", "size", "wrap"]) {
+            return Err("text, font, size and wrap are for text clips; this is a shape".to_string());
+        }
+        if title.plate.is_none() && given(&SHAPE_ARGUMENTS) {
+            return Err("width, height and round are for shapes; this is a text clip".to_string());
+        }
         let (title, _) = titled(title, args)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }

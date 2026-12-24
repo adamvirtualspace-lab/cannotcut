@@ -63,6 +63,63 @@ pub struct Title {
     /// The width its lines are kept within, as a share of the frame's: longer ones go on in the
     /// next line. None leaves each line as long as it is written.
     pub wrap: Option<f32>,
+    /// A shape drawn in the colour instead of words, which there are none of then.
+    pub plate: Option<Plate>,
+}
+
+/// A box with rounded corners, in the middle of the frame until the clip's transform moves it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plate {
+    /// As shares of the frame's width and height.
+    pub width: f32,
+    pub height: f32,
+    /// How round each corner is, from 0, square, to 1, as round as goes: half the shorter side.
+    /// Top left, top right, bottom right, bottom left.
+    pub round: [f32; 4],
+}
+
+impl Plate {
+    /// The smallest and largest its sides can be.
+    pub const SIDES: std::ops::RangeInclusive<f32> = 0.005..=1.0;
+
+    /// With everything within what it can be.
+    pub fn within(self) -> Self {
+        let side = |side: f32| if side.is_finite() { side.clamp(*Self::SIDES.start(), 1.0) } else { 0.3 };
+        let round = |round: f32| if round.is_finite() { round.clamp(0.0, 1.0) } else { 0.0 };
+        Self { width: side(self.width), height: side(self.height), round: self.round.map(round) }
+    }
+
+    /// How far a point is from its edge, below nought inside it. The point is from its middle,
+    /// y down, in the measure `width` and `height` are given in: pixels, say.
+    pub fn distance(&self, [x, y]: [f32; 2], width: f32, height: f32) -> f32 {
+        let (half_width, half_height) = (width / 2.0, height / 2.0);
+        let corner = match (x < 0.0, y < 0.0) {
+            (true, true) => 0,
+            (false, true) => 1,
+            (false, false) => 2,
+            (true, false) => 3,
+        };
+        let radius = self.round[corner] * half_width.min(half_height);
+        let (across, down) = (x.abs() - half_width + radius, y.abs() - half_height + radius);
+        across.max(down).min(0.0) + across.max(0.0).hypot(down.max(0.0)) - radius
+    }
+
+    fn value(&self) -> Value {
+        json!({ "width": self.width, "height": self.height, "round": self.round })
+    }
+
+    fn from_value(value: &Value) -> Self {
+        let number = |value: Option<&Value>, other: f32| {
+            value.and_then(Value::as_f64).map_or(other, |value| value as f32)
+        };
+        let round = value.get("round");
+        Self {
+            width: number(value.get("width"), 0.3),
+            height: number(value.get("height"), 0.3),
+            round: std::array::from_fn(|corner| number(round.and_then(|round| round.get(corner)), 0.0)),
+        }
+        .within()
+    }
 }
 
 impl Title {
@@ -83,11 +140,20 @@ impl Title {
             size: Self::DEFAULT_SIZE,
             color: [255, 255, 255, 255],
             wrap: Some(Self::DEFAULT_WRAP),
+            plate: None,
         }
+    }
+
+    /// A shape, white to begin with.
+    pub fn shape(plate: Plate) -> Self {
+        Self { plate: Some(plate.within()), ..Self::new("") }
     }
 
     /// A short name for the clip it is on: its first line.
     pub fn label(&self) -> String {
+        if self.plate.is_some() {
+            return "Shape".to_string();
+        }
         let first = self.text.lines().find(|line| !line.trim().is_empty());
         first.unwrap_or("Text").trim().to_string()
     }
@@ -103,6 +169,9 @@ impl Title {
         });
         if let Some(wrap) = self.wrap {
             value["wrap"] = json!(wrap);
+        }
+        if let Some(plate) = &self.plate {
+            value["shape"] = plate.value();
         }
         value
     }
@@ -123,6 +192,7 @@ impl Title {
         if let Some(color) = value.get("color").and_then(Value::as_str).and_then(parse_color) {
             title.color = color;
         }
+        title.plate = value.get("shape").filter(|shape| shape.is_object()).map(Plate::from_value);
         // Files from before titles wrapped keep their lines as they are written.
         title.wrap = value
             .get("wrap")
@@ -157,12 +227,32 @@ mod tests {
             size: 0.2,
             color: [255, 128, 0, 200],
             wrap: Some(0.6),
+            plate: None,
         };
         assert_eq!(Title::from_value(&title.value()), title);
         // One that does not wrap says nothing of it, as files did before titles could.
         let unwrapped = Title { wrap: None, ..title };
         assert!(unwrapped.value().get("wrap").is_none());
         assert_eq!(Title::from_value(&unwrapped.value()), unwrapped);
+    }
+
+    #[test]
+    fn a_shape_survives_a_project_file_and_each_corner_is_its_own() {
+        let plate = Plate { width: 0.5, height: 0.25, round: [0.0, 1.0, 0.5, 0.25] };
+        let shape = Title { color: [10, 20, 30, 255], ..Title::shape(plate) };
+        assert_eq!(Title::from_value(&shape.value()), shape);
+        assert_eq!(shape.label(), "Shape");
+        // 200 by 100: corners are as round as 50 at most.
+        let at = |x: f32, y: f32| plate.distance([x, y], 200.0, 100.0);
+        assert_eq!(at(0.0, 0.0), -50.0);
+        assert_eq!(at(110.0, 0.0), 10.0);
+        // The top left is square; the point of the others is cut off, more the rounder.
+        assert_eq!(at(-100.0, -50.0), 0.0);
+        let (top_right, bottom_right, bottom_left) = (at(100.0, -50.0), at(100.0, 50.0), at(-100.0, 50.0));
+        assert!(top_right > bottom_right && bottom_right > bottom_left && bottom_left > 0.0);
+        assert!((top_right - 50.0 * (2.0f32.sqrt() - 1.0)).abs() < 0.001);
+        let wild = Plate { width: 9.0, height: f32::NAN, round: [-1.0, 2.0, 0.5, 0.0] }.within();
+        assert_eq!((wild.width, wild.height, wild.round), (1.0, 0.3, [0.0, 1.0, 0.5, 0.0]));
     }
 
     #[test]

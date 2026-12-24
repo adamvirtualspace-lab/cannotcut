@@ -38,6 +38,9 @@ pub struct Gizmo {
     pub frame: (u32, u32),
     pub picture: (u32, u32),
     pub transform: Transform,
+    /// How much of the picture, from its middle, there is something in, each way: a shape's own
+    /// box, which the handles go round; all of any other.
+    pub content: [f32; 2],
     /// Whether the handles are there: not while no selected clip is on screen, or while
     /// playing; a press still picks a picture then.
     pub handles: bool,
@@ -76,7 +79,7 @@ struct Drag {
 
 impl Gizmo {
     fn placement(&self) -> Affine {
-        self.transform.corners(self.frame, self.picture)
+        part_of(self.transform.corners(self.frame, self.picture), self.content)
     }
 
     /// What of the handles is at `position`, if they are there. The selected picture itself is
@@ -99,6 +102,7 @@ impl Gizmo {
             drag.now,
             self.frame,
             self.picture,
+            self.content,
             modifiers,
         )
     }
@@ -120,7 +124,7 @@ impl canvas::Program<Message> for Gizmo {
                 state.modifiers = *modifiers;
                 // Shift or Ctrl changes what a drag under way does, where it is.
                 let drag = state.drag.filter(|drag| drag.moved)?;
-                Some(canvas::Action::publish(Message::TransformChanged(
+                Some(canvas::Action::publish(Message::PictureDragged(
                     self.dragged(&drag, *modifiers),
                 )))
             }
@@ -162,7 +166,7 @@ impl canvas::Program<Message> for Gizmo {
                     drag.moved = true;
                     let drag = *drag;
                     return Some(
-                        canvas::Action::publish(Message::TransformChanged(
+                        canvas::Action::publish(Message::PictureDragged(
                             self.dragged(&drag, state.modifiers),
                         ))
                         .and_capture(),
@@ -433,6 +437,12 @@ pub fn on_picture(placement: &Affine, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
     Some([(d * x - c * y) / determinant, (a * y - b * x) / determinant])
 }
 
+/// Where the middle part of a picture goes, `content` of it each way, for the picture placed so.
+pub fn part_of(placement: Affine, [wide, high]: [f32; 2]) -> Affine {
+    let [a, b, c, d, e, f] = placement.0;
+    Affine([a * wide, b * wide, c * high, d * high, e, f])
+}
+
 /// What the pointer at `position` (on screen, in the viewer) would take hold of.
 pub fn grip_at(
     placement: &Affine,
@@ -475,7 +485,9 @@ fn cramped(point: Point, size: Size) -> bool {
 }
 
 /// The transform a drag of `grip` from `start` to `now` (in the frame's units) makes of `from`,
-/// for a picture of `picture` pixels' shape in a frame of `frame`'s.
+/// for a picture of `picture` pixels' shape in a frame of `frame`'s, held by the handles round
+/// `content` of it (see [`Gizmo::content`]).
+#[allow(clippy::too_many_arguments)]
 pub fn dragged(
     from: Transform,
     grip: Grip,
@@ -483,9 +495,10 @@ pub fn dragged(
     now: [f32; 2],
     frame: (u32, u32),
     picture: (u32, u32),
+    content: [f32; 2],
     modifiers: keyboard::Modifiers,
 ) -> Transform {
-    let placement = from.corners(frame, picture);
+    let placement = part_of(from.corners(frame, picture), content);
     let [a, b, c, d, e, f] = placement.0;
     let aspect = frame.0 as f32 / frame.1.max(1) as f32;
     // Turning and slanting are worked out where a step across is as long as a step up: in
@@ -596,11 +609,11 @@ mod tests {
     }
 
     fn drag(from: Transform, grip: Grip, start: [f32; 2], now: [f32; 2]) -> Transform {
-        dragged(from, grip, start, now, FRAME, FRAME, keyboard::Modifiers::empty())
+        dragged(from, grip, start, now, FRAME, FRAME, [1.0, 1.0], keyboard::Modifiers::empty())
     }
 
     fn with(modifiers: keyboard::Modifiers) -> impl Fn(Transform, Grip, [f32; 2], [f32; 2]) -> Transform {
-        move |from, grip, start, now| dragged(from, grip, start, now, FRAME, FRAME, modifiers)
+        move |from, grip, start, now| dragged(from, grip, start, now, FRAME, FRAME, [1.0, 1.0], modifiers)
     }
 
     #[test]
@@ -718,6 +731,7 @@ mod tests {
                 now,
                 frame,
                 frame,
+                [1.0, 1.0],
                 keyboard::Modifiers::CTRL,
             )
         };
@@ -733,5 +747,19 @@ mod tests {
         // What the handles make is what the picture shows: the slanted top is under the pointer.
         let placed = leaning.corners(frame, frame).apply([0.0, 1.0]);
         assert!(near(placed[0], 1.0) && near(placed[1], 1.0));
+    }
+
+    #[test]
+    fn handles_round_a_part_of_the_picture_scale_it_from_there() {
+        // A box a quarter as wide and half as high as the frame: its corner, dragged half as far
+        // out again.
+        let content = [0.25, 0.5];
+        let drag = |grip, start, now| {
+            dragged(Transform::IDENTITY, grip, start, now, FRAME, FRAME, content, keyboard::Modifiers::empty())
+        };
+        let made = drag(Grip::Corner([1.0, 1.0]), [0.25, 0.5], [0.375, 0.75]);
+        assert!(near(made.scale_x, 1.5) && near(made.scale_y, 1.5));
+        let made = drag(Grip::Side([1.0, 0.0]), [0.25, 0.0], [0.5, 0.3]);
+        assert!(near(made.scale_x, 2.0) && near(made.scale_y, 1.0));
     }
 }

@@ -40,7 +40,7 @@ use cannotcut_media::{
 };
 use cannotcut_timeline::{
     Affine, Asset, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
-    Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
+    Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Plate, Title, TitleFont, TrackKind,
     Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
     CANVAS_SIDES, MOST_VOLUME, Transition, Vocals, VolumeProperty,
 };
@@ -476,6 +476,8 @@ enum Message {
     /// dragged.
     TransformChanged(Transform),
     TransformReleased,
+    /// The same, by the handles on the picture.
+    PictureDragged(Transform),
     /// A drag of a handle on the picture given up: it stays where it was.
     TransformCancelled,
     /// Scale X and Scale Y to keep together, or not.
@@ -503,6 +505,11 @@ enum Message {
     TransitionRemoved,
     /// A text clip put in at the playhead, over the clips there.
     TextAdded,
+    ShapeAdded(Plate),
+    /// The selected shape, while one of its sliders is dragged: shown, not yet an edit.
+    PlateChanged(Plate),
+    /// The colour typed for the selected shape, as far as it is.
+    PlateColorTyped(ClipId, String),
     /// The selected clip's colour, while one of its sliders is dragged: shown, not yet an edit.
     GradeChanged(cannotcut_timeline::Grade),
     GradeReleased,
@@ -1042,6 +1049,8 @@ struct App {
     /// Media dragged from the media panel towards the timeline.
     asset_drag: Option<AssetDrag>,
     media_facts: MediaFacts,
+    /// The colour being typed for a shape, until it is one.
+    color_typed: Option<(ClipId, String)>,
     /// The open menu lists the recent projects.
     menu_recent: bool,
     recent_wanted: Option<PathBuf>,
@@ -1390,6 +1399,7 @@ impl App {
             asset_drag: None,
             asset_clicked: None,
             media_facts: MediaFacts::default(),
+            color_typed: None,
             menu_recent: false,
             recent_wanted: None,
             media_folder: String::new(),
@@ -3315,6 +3325,19 @@ impl App {
                     return task;
                 }
             }
+            Message::PictureDragged(transform) => {
+                // A shape made larger is a larger shape, not a stretched one: its corners stay
+                // as round.
+                let Some(edit) = self.resized_shape(transform) else {
+                    return self.update(Message::TransformChanged(transform));
+                };
+                let mut timeline = self.history.timeline().clone();
+                if timeline.apply(&edit).is_ok() {
+                    self.transform_drag = Some((transform, edit));
+                    self.preview = Some(Preview { timeline, look_at: None });
+                    return self.show_frame(self.playhead);
+                }
+            }
             Message::TransformChanged(transform) => {
                 // Shown in the viewer while dragging; made an edit once let go.
                 if let Some(edit) = self.transform_edit(transform) {
@@ -3341,6 +3364,7 @@ impl App {
                 self.preview = None;
                 self.transform_drag = None;
                 self.place_again();
+                return self.show_frame(self.playhead);
             }
             Message::ScaleLinkToggled => self.scale_linked = !self.scale_linked,
             Message::StyleChanged(style) => {
@@ -3539,6 +3563,43 @@ impl App {
                 }
             }
             Message::TextAdded => return self.add_text(),
+            Message::ShapeAdded(plate) => {
+                let timeline = self.history.timeline();
+                let length = (TEXT_SECONDS * timeline.rate().as_f64()).round() as i64;
+                let edit = timeline.add_shape(Title::shape(plate), self.playhead, length);
+                self.typing = None;
+                match self.history.apply(&edit) {
+                    Ok(created) => {
+                        self.notice = None;
+                        self.selected = created.into_iter().collect();
+                        self.details_tab = DetailsTab::Clip;
+                        self.tab_before_sound = None;
+                    }
+                    Err(error) => self.notice = Some(error.to_string()),
+                }
+                return self.timeline_changed();
+            }
+            Message::PlateChanged(plate) => {
+                if let Some(edit) = self.title_edit(|title| title.plate = Some(plate.within())) {
+                    let mut timeline = self.history.timeline().clone();
+                    if timeline.apply(&edit).is_ok() {
+                        self.title_drag = Some(edit);
+                        self.preview = Some(Preview { timeline, look_at: None });
+                        return self.show_frame(self.playhead);
+                    }
+                }
+            }
+            Message::PlateColorTyped(clip, typed) => {
+                let digits = typed.trim().trim_start_matches('#').len();
+                let color = theme::from_hex(&typed).filter(|_| digits == 6);
+                self.color_typed = color.is_none().then_some((clip, typed));
+                if let Some(color) = color {
+                    let [red, green, blue, _] = color.into_rgba8();
+                    if let Some(edit) = self.title_edit(|title| title.color = [red, green, blue, 255]) {
+                        return self.edit(&edit);
+                    }
+                }
+            }
             Message::GradeChanged(grade) => {
                 // Shown in the viewer while dragging; made an edit once let go.
                 if let Some(edit) = self.grade_edit(grade) {
@@ -3673,6 +3734,7 @@ impl App {
             }
             Message::FontSearched(name) => web_search::search(format!("\"{name}\" font")),
             Message::TitleColorChosen(color) => {
+                self.color_typed = None;
                 if let Some(edit) = self.title_edit(|title| title.color = color) {
                     return self.edit(&edit);
                 }
@@ -4236,6 +4298,31 @@ impl App {
         Some(placement_edit(clip.id, "Transform", own, keyframes))
     }
 
+    /// The edit a drag of the selected shape's handles to `transform` makes when it changes its
+    /// size: that of its box, the scale staying. None for what is no shape, or not that, or when
+    /// the scale has keyframes.
+    fn resized_shape(&self, transform: Transform) -> Option<Edit> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let mut title = clip.media.title.clone()?;
+        let plate = title.plate?;
+        let now = clip.transform_at(offset);
+        let keyed = [Property::ScaleX, Property::ScaleY].iter().any(|scale| clip.keyframes.is_keyed(*scale));
+        if keyed || (transform.scale_x, transform.scale_y) == (now.scale_x, now.scale_y) {
+            return None;
+        }
+        let (wide, high) = (transform.scale_x / now.scale_x, transform.scale_y / now.scale_y);
+        title.plate = Some(Plate { width: plate.width * wide, height: plate.height * high, ..plate }.within());
+        Some(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) })
+    }
+
+    /// How much of a clip's picture there is something in, each way from its middle: see
+    /// [`gizmo::Gizmo::content`].
+    fn content_of(&self, clip: ClipId) -> [f32; 2] {
+        let found = self.history.timeline().clip(clip);
+        let plate = found.and_then(|(_, clip, _)| clip.media.title.as_ref()?.plate);
+        plate.map_or([1.0, 1.0], |plate| [plate.width, plate.height])
+    }
+
     /// The edit that puts keyframes of `properties` at the playhead on the selected clip,
     /// holding their values there, or takes away those there: which, `first` decides. A
     /// property whose last keyframe goes keeps the value it had there.
@@ -4588,6 +4675,7 @@ impl App {
             frame: self.frame_shape(),
             picture: self.frame_shape(),
             transform: Transform::IDENTITY,
+            content: [1.0, 1.0],
             handles: false,
             above: Vec::new(),
         };
@@ -4686,6 +4774,18 @@ impl App {
                 Message::TitleWrapChanged(value.clamp(*Title::WRAPS.start(), *Title::WRAPS.end())),
                 Message::TitleSizeReleased,
             ),
+            NumberKey::PlateWidth | NumberKey::PlateHeight | NumberKey::PlateRound(_) => {
+                let Some(mut plate) = clip.media.title.as_ref().and_then(|title| title.plate) else {
+                    return Task::none();
+                };
+                match key {
+                    NumberKey::PlateWidth => plate.width = value,
+                    NumberKey::PlateHeight => plate.height = value,
+                    NumberKey::PlateRound(Some(corner)) => plate.round[corner] = value,
+                    _ => plate.round = [value; 4],
+                }
+                then(self, Message::PlateChanged(plate), Message::TitleSizeReleased)
+            }
             NumberKey::Volume => {
                 then(self, Message::VolumeChanged(value.clamp(0.0, MAX_VOLUME)), Message::VolumeReleased)
             }
@@ -4717,7 +4817,7 @@ impl App {
     fn picture_at(&self, at: [f32; 2]) -> Option<ClipId> {
         self.layers.iter().rev().find_map(|layer| {
             let clip = *layer.key.first()?;
-            let placement = self.layer_placement(layer)?;
+            let placement = gizmo::part_of(self.layer_placement(layer)?, self.content_of(clip));
             let [x, y] = gizmo::on_picture(&placement, at)?;
             (x.abs() <= 1.0 && y.abs() <= 1.0).then_some(clip)
         })
@@ -4734,7 +4834,10 @@ impl App {
         let above = self.layers[place + 1..]
             .iter()
             .filter(|over| over.key.first() != Some(&clip.id))
-            .filter_map(|over| self.layer_placement(over))
+            .filter_map(|over| {
+                let content = self.content_of(*over.key.first()?);
+                Some(gizmo::part_of(self.layer_placement(over)?, content))
+            })
             .collect();
         let frame = self.frame_shape();
         let picture = if layer.key.len() == 1 {
@@ -4751,6 +4854,7 @@ impl App {
             frame,
             picture,
             transform,
+            content: self.content_of(clip.id),
             handles: true,
             above,
         })
@@ -4946,7 +5050,8 @@ impl App {
                 None => {
                     let drawn = cannotcut_export::draw_posed_title(title, size, Some(pose));
                     let field = styled.then(|| {
-                        cannotcut_export::signed_distances(
+                        cannotcut_export::title_distances(
+                            title,
                             &drawn.alpha,
                             drawn.width as usize,
                             drawn.height as usize,
@@ -4991,7 +5096,8 @@ impl App {
                     full_range: false,
                 };
                 // How far each pixel is from the letters' edge, for their shadows and lines.
-                let field = cannotcut_export::signed_distances(
+                let field = cannotcut_export::title_distances(
+                    title,
                     &drawn.alpha,
                     drawn.width as usize,
                     drawn.height as usize,

@@ -47,6 +47,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Animate any of those with keyframes, each on its own
 - Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
+- Add boxes in any colour, each corner as round as you like, to cover something or as a background
 - Add text titles that wrap by themselves, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
 - Set text in any font installed on your PC; arrows, ticks and other symbols a font lacks come from one that has them
 - Speed clips up or slow them down (0.1× to 10×)

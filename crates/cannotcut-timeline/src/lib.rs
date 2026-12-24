@@ -39,7 +39,7 @@ pub use style::{
     Aim, Drawn, Line, MOST_DISTANCE, MOST_RADIUS, MOST_WIDTH, Shadow, Style, StyleProperty,
     shadow_offset,
 };
-pub use title::{Title, TitleFont};
+pub use title::{Plate, Title, TitleFont};
 pub use transition::{
     Dip, Ease, GROUPS, MOST_BLUR, Mask, Motion, Phase, Preset, Recipe, Reveal, Shape, Side,
     Transition, Wash, presets,

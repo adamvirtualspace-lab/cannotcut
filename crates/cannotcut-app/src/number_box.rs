@@ -25,6 +25,10 @@ pub enum NumberKey {
     Text(TextProperty),
     TitleSize,
     TitleWrap,
+    PlateWidth,
+    PlateHeight,
+    /// How round one of a shape's corners is, or with none, all of them.
+    PlateRound(Option<usize>),
     Volume,
     CanvasWidth,
     CanvasHeight,
@@ -53,6 +57,7 @@ impl NumberKey {
                 _ => 100.0,
             },
             Self::TitleSize | Self::TitleWrap | Self::Volume | Self::Softness | Self::Flash => 100.0,
+            Self::PlateWidth | Self::PlateHeight | Self::PlateRound(_) => 100.0,
             Self::TransitionBlur => 100.0 / MOST_BLUR,
             Self::Speed | Self::TransitionLength | Self::Light | Self::CanvasWidth | Self::CanvasHeight => 1.0,
         }

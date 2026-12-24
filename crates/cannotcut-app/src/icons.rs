@@ -82,6 +82,7 @@ icons! {
     Rename = "pencil",
     Redo = "arrow-forward-up",
     Select = "select-all",
+    Shape = "square-rounded",
     Split = "scissors",
     StepInside = "login-2",
     Table = "table",

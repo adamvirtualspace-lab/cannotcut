@@ -17,7 +17,7 @@ use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
 use cannotcut_timeline::{
     Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, MOST_BLUR, Motion, Order, Recipe,
-    Shape, Side as From, Slot, Style, StyleProperty, TextAnimation, TextProperty, Title, TitleFont,
+    Shape, Side as From, Slot, Plate, Style, StyleProperty, TextAnimation, TextProperty, Title, TitleFont,
     Unit, presets, text_presets,
 };
 use cannotcut_timeline::{BAND_NAMES, GRADE_PROPERTIES, GradeProperty, Section};
@@ -1200,6 +1200,8 @@ impl App {
         let rate = self.history.timeline().rate();
         let source = if clip.media.is_inside() {
             "Kept inside this project".to_string()
+        } else if clip.media.title.as_ref().is_some_and(|title| title.plate.is_some()) {
+            "Shape".to_string()
         } else if clip.media.title.is_some() {
             "Text".to_string()
         } else {
@@ -1261,11 +1263,14 @@ impl App {
         }
         let mut details = column![rows].spacing(PANEL_PADDING).padding(PANEL_PADDING);
         if let Some(title) = &clip.media.title {
-            details = details
-                .push(rule())
-                .push(self.title_controls(title))
-                .push(rule())
-                .push(self.animation_controls(clip));
+            details = match title.plate {
+                Some(plate) => details.push(rule()).push(self.shape_controls(clip.id, title, plate)),
+                None => details
+                    .push(rule())
+                    .push(self.title_controls(title))
+                    .push(rule())
+                    .push(self.animation_controls(clip)),
+            };
         }
         if video {
             details = details
@@ -1572,14 +1577,102 @@ impl App {
         let add = button(labelled(Icon::Text, "Add text", theme::on_accent()))
             .style(theme::primary)
             .on_press(Message::TextAdded);
+        let shape = |which: Icon, words: &'static str, plate: Plate| {
+            button(labelled(which, words, theme::ON_BUTTON)).on_press(Message::ShapeAdded(plate)).into()
+        };
+        // As wide as it is high, whatever the film's shape.
+        let (wide, high) = self.frame_shape();
+        let square = 0.4 * high as f32 / wide.max(1) as f32;
+        let plate = |width: f32, height: f32| Plate { width, height, round: [0.0; 4] }.within();
+        let shapes = Row::with_children([
+            shape(Icon::Shape, "Box", plate(square, 0.4)),
+            shape(Icon::Shape, "Rectangle", plate(0.5, 0.3)),
+            shape(Icon::Shape, "Background", plate(1.0, 1.0)),
+        ])
+        .spacing(8)
+        .wrap()
+        .vertical_spacing(8);
+        let about_shapes = "Covers something in the picture, or goes behind text. Its size, colour \
+            and the roundness of each corner are in Details; drag it into place in the viewer. It \
+            goes right above the main track: move it up to cover more.";
         let about = "Puts words over the picture at the playhead. Select the text clip to \
             change its words, face, size and colour; place it with Transform.";
         column![
             add,
             ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
+            rule(),
+            section("Shapes".to_string()),
+            shapes,
+            ui_text(about_shapes).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
         ]
         .spacing(PANEL_PADDING)
         .padding(PANEL_PADDING)
+        .into()
+    }
+
+    /// A shape's size, colour and corners.
+    fn shape_controls(&self, clip: ClipId, title: &Title, plate: Plate) -> Element<'_, Message> {
+        // As its slider is dragged, before that is an edit.
+        let plate = (self.title_drag.as_ref().and(self.preview.as_ref()))
+            .and_then(|preview| preview.timeline.clip(clip)?.1.media.title.as_ref()?.plate)
+            .unwrap_or(plate);
+        let line = |words: &'static str, value: f32, key: NumberKey, make: Box<dyn Fn(f32) -> Plate>| {
+            let least = if matches!(key, NumberKey::PlateRound(_)) { 0.0 } else { *Plate::SIDES.start() };
+            row![
+                ui_text(words)
+                    .size(theme::text_size(DETAIL_TEXT_SIZE))
+                    .font(theme::small_font())
+                    .color(theme::TEXT_DIM)
+                    .width(DETAIL_LABEL_WIDTH),
+                iced::widget::slider(least..=1.0, value, move |value| Message::PlateChanged(make(value)))
+                    .step(0.005_f32)
+                    .on_release(Message::TitleSizeReleased),
+                number_box(key, format!("{:.0}%", value * 100.0), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH),
+            ]
+            .spacing(8)
+            .align_y(Center)
+        };
+        let mean = plate.round.iter().sum::<f32>() / 4.0;
+        let corner = |words, at: usize| {
+            line(words, plate.round[at], NumberKey::PlateRound(Some(at)), Box::new(move |value| {
+                let mut made = plate;
+                made.round[at] = value;
+                made
+            }))
+        };
+        let typed = self.color_typed.as_ref().filter(|(typing, _)| *typing == clip);
+        let [red, green, blue, _] = title.color;
+        let hex = typed.map_or_else(|| format!("#{red:02x}{green:02x}{blue:02x}"), |(_, typed)| typed.clone());
+        let own = iced::widget::text_input("#rrggbb", &hex)
+            .on_input(move |typed| Message::PlateColorTyped(clip, typed))
+            .font(theme::body_font())
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .padding([3, 6])
+            .width(84);
+        column![
+            section("Shape".to_string()),
+            line("Width", plate.width, NumberKey::PlateWidth, Box::new(move |width| Plate { width, ..plate })),
+            line("Height", plate.height, NumberKey::PlateHeight, Box::new(move |height| Plate { height, ..plate })),
+            row![
+                ui_text("Colour")
+                    .size(theme::text_size(DETAIL_TEXT_SIZE))
+                    .font(theme::small_font())
+                    .color(theme::TEXT_DIM)
+                    .width(DETAIL_LABEL_WIDTH),
+                Row::with_children(color_swatches(title.color)).spacing(6),
+                hint(own, "Any colour, as #rrggbb"),
+            ]
+            .spacing(8)
+            .align_y(Center),
+            rule(),
+            section("Round corners".to_string()),
+            line("All", mean, NumberKey::PlateRound(None), Box::new(move |value| Plate { round: [value; 4], ..plate })),
+            corner("Top left", 0),
+            corner("Top right", 1),
+            corner("Bottom left", 3),
+            corner("Bottom right", 2),
+        ]
+        .spacing(8)
         .into()
     }
 
@@ -1701,25 +1794,7 @@ impl App {
                 .push(number_box(NumberKey::TitleWrap, format!("{:.0}%", width * 100.0), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH));
         }
         let wrap = wrap_row;
-        let swatches = TITLE_COLORS.map(|color| {
-            let [red, green, blue, _] = color;
-            let face = Color::from_rgb8(red, green, blue);
-            let lit = title.color == color;
-            let ring = if lit { theme::TEXT } else { Color::TRANSPARENT };
-            button(space().width(SWATCH).height(SWATCH))
-                .padding(0)
-                .style(move |_, _| button::Style {
-                    background: Some(face.into()),
-                    border: iced::Border {
-                        color: ring,
-                        width: 2.0,
-                        radius: 4.0.into(),
-                    },
-                    ..button::Style::default()
-                })
-                .on_press(Message::TitleColorChosen(color))
-                .into()
-        });
+        let swatches = color_swatches(title.color);
         column![
             section("Text".to_string()),
             row![label("Words"), words].spacing(8),
@@ -2783,6 +2858,24 @@ const TITLE_COLORS: [[u8; 4]; 8] = [
     [180, 120, 255, 255],
     [255, 128, 200, 255],
 ];
+/// A button for each of those, the one in use ringed.
+fn color_swatches<'a>(chosen: [u8; 4]) -> [Element<'a, Message>; TITLE_COLORS.len()] {
+    TITLE_COLORS.map(|color| {
+        let [red, green, blue, _] = color;
+        let face = Color::from_rgb8(red, green, blue);
+        let ring = if chosen == color { theme::TEXT } else { Color::TRANSPARENT };
+        button(space().width(SWATCH).height(SWATCH))
+            .padding(0)
+            .style(move |_, _| button::Style {
+                background: Some(face.into()),
+                border: iced::Border { color: ring, width: 2.0, radius: 4.0.into() },
+                ..button::Style::default()
+            })
+            .on_press(Message::TitleColorChosen(color))
+            .into()
+    })
+}
+
 /// Speeds a clip can be given with one press.
 const SPEED_PRESETS: [f64; 7] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
 /// The side of a colour swatch.

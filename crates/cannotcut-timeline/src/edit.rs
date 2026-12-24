@@ -1080,6 +1080,26 @@ impl Timeline {
         self.place_asset(asset, None, track.map_or(0, Track::duration), mode)
     }
 
+    /// The edit that puts a shape at frame `at` for `duration` frames: right above the main
+    /// track, so that words and what else is laid over the picture stay over it; on a new track
+    /// there when that place is taken.
+    pub fn add_shape(&self, shape: Title, at: i64, duration: i64) -> Edit {
+        const TRACK: usize = 1;
+        let track = TRACK.min(self.tracks.len());
+        let clip = NewClip::title(shape, duration, self.rate);
+        let free = self.track(track).is_some_and(|track| {
+            track.kind == TrackKind::Video
+                && track.clips().all(|(start, clip)| start + clip.duration <= at || start >= at + duration)
+        });
+        let mut edits = Vec::new();
+        if !free {
+            let name = "Shapes".to_string();
+            edits.push(Edit::AddTrack { index: track, kind: TrackKind::Video, name });
+        }
+        edits.push(Edit::Place { track, at, clip, mode: Placement::Overwrite });
+        Edit::Many { label: "Add shape", edits }
+    }
+
     /// The track a file with sound alone goes on unless told otherwise: the lowest audio track,
     /// or a new one on top, with the edit that adds it.
     pub fn sound_track(&self) -> (usize, Option<Edit>) {

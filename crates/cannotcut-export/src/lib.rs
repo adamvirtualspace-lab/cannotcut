@@ -10,7 +10,7 @@ mod title;
 pub use choices::{Options, Quality, Resolution};
 pub use fonts::{font_file, installed_font, installed_fonts, warm_fonts};
 pub use shape::{Shape, content_box, signed_distances};
-pub use title::{TitlePicture, draw_posed_title, draw_title};
+pub use title::{TitlePicture, draw_posed_title, draw_title, title_distances};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -662,7 +662,7 @@ impl<'a> Composer<'a> {
                     &*field.get_or_insert_with(|| {
                         timed(Work::Distances, || {
                             let content = content_box(alpha, width, height);
-                            (signed_distances(alpha, width, height), content)
+                            (title_distances(title, alpha, width, height), content)
                         })
                     })
                 });

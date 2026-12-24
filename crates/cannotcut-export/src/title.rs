@@ -24,6 +24,37 @@ pub fn draw_title(title: &Title, size: (u32, u32)) -> TitlePicture {
     draw_posed_title(title, size, None)
 }
 
+/// How far each pixel of a drawn title is from its edge, as [`signed_distances`] gives it: a
+/// shape's is known from what it is, words' is worked out from how they were drawn.
+///
+/// [`signed_distances`]: crate::signed_distances
+pub fn title_distances(title: &Title, alpha: &[u8], width: usize, height: usize) -> Vec<f32> {
+    let Some(plate) = &title.plate else {
+        return crate::signed_distances(alpha, width, height);
+    };
+    let mut field = vec![0.0f32; width * height];
+    let (wide, high) = (plate.width * width as f32, plate.height * height as f32);
+    cannotcut_media::spread(&mut field, width, |first, rows| {
+        for (row, out) in rows.chunks_mut(width).enumerate() {
+            let y = (first + row) as f32 + 0.5 - height as f32 / 2.0;
+            for (column, out) in out.iter_mut().enumerate() {
+                let x = column as f32 + 0.5 - width as f32 / 2.0;
+                *out = plate.distance([x, y], wide, high) / height as f32;
+            }
+        }
+    });
+    field
+}
+
+/// A shape's cover, from its distances: its edge is a pixel wide.
+fn draw_plate(title: &Title, width: usize, height: usize) -> Vec<f32> {
+    let mut cover = title_distances(title, &[], width, height);
+    cannotcut_media::spread(&mut cover, width, |_, rows| {
+        rows.iter_mut().for_each(|value| *value = (0.5 - *value * height as f32).clamp(0.0, 1.0));
+    });
+    cover
+}
+
 /// A glyph laid out: which character of the text it is, which of the faces in use it is from,
 /// and where it sits at rest.
 struct Laid {
@@ -39,6 +70,10 @@ struct Laid {
 pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) -> TitlePicture {
     let width = (size.0 & !1).max(2);
     let height = (size.1 & !1).max(2);
+    if title.plate.is_some() {
+        let cover = draw_plate(title, width as usize, height as usize);
+        return colored(title, width, height, &cover);
+    }
     let mut cover = vec![0.0f32; width as usize * height as usize];
     // The title's face first; then, as characters it lacks come up, faces that have them.
     let mut faces: Vec<(Option<fontdb::ID>, FontArc)> = vec![(None, title_face(&title.font))];
@@ -182,6 +217,11 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         lay(&mut cover, picture, &own, (own_width, own_height), origin, &placing);
     }
 
+    colored(title, width, height, &cover)
+}
+
+/// The picture of a title that covers each pixel as much as `cover` says, 0 to 1.
+fn colored(title: &Title, width: u32, height: u32, cover: &[f32]) -> TitlePicture {
     let [red, green, blue, opacity] = title.color;
     let (y, cb, cr) = to_yuv([red, green, blue]);
     let mut alpha = vec![0u8; cover.len()];

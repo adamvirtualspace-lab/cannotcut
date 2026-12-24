@@ -58,6 +58,8 @@ const WAVEFORM_STEP: f32 = 2.0;
 const NESTED_CLIP: Color = Color::from_rgb8(0x17, 0x80, 0x7f);
 /// The colour of a text clip.
 const TEXT_CLIP: Color = Color::from_rgb8(0xe8, 0xa8, 0x3a);
+/// Shapes.
+const SHAPE_CLIP: Color = Color::from_rgb8(0xc9, 0x7b, 0xd6);
 /// The colour of a compound clip kept inside the project, told apart from a linked one.
 const INSIDE_CLIP: Color = Color::from_rgb8(0x7a, 0x52, 0xb3);
 /// Two presses on the same clip this close together are a double-click.
@@ -1380,6 +1382,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     // be loaded is marked as a problem.
                     let nested = clip.media.is_project();
                     let pair = match (nested, &clip.media.project) {
+                        (false, _) if clip.media.title.as_ref().is_some_and(|title| title.plate.is_some()) => {
+                            Pair::new(SHAPE_CLIP, Color::BLACK)
+                        }
                         (false, _) if clip.media.title.is_some() => {
                             Pair::new(TEXT_CLIP, Color::BLACK)
                         }

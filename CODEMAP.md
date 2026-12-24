@@ -62,7 +62,7 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `transition.rs` | 966 | `Transition`, `Recipe` (motion, shape, ease, dip…), `presets`, and what a frame of one looks like: `Phase`, `Reveal`, `Mask`, `Wash`. |
 | `grade.rs` | 988 | `Grade` (sliders, `Curve`, `Wheel`, colour bands, filters), `SETTINGS`, `LOOKS`, `GradeProperty`. The colour maths of the CPU side. |
 | `style.rs` | 441 | `Style`: `Shadow` and `Line`, outside and inside; `StyleProperty`. |
-| `title.rs` | 191 | `Title` (words, `TitleFont`, size, colour, wrap). |
+| `title.rs` | 191 | `Title` (words, `TitleFont`, size, colour, wrap); with a `Plate` it is a shape instead: a box with a roundness for each corner. Shapes go wherever text does (drawing, shadows, transitions); `Edit::SetMedia` changes them. |
 | `animate.rs` | 801 | Text animation: `Animator` in three `Slot`s (`TextAnimation`), `Pose` (each letter's place at a frame), `text_presets`. |
 
 ## cannotcut-media/src

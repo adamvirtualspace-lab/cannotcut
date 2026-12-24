@@ -78,7 +78,9 @@ fn kind_name(kind: TrackKind) -> &'static str {
 }
 
 fn clip_kind(clip: &Clip, track: TrackKind) -> &'static str {
-    if clip.media.title.is_some() {
+    if clip.media.title.as_ref().is_some_and(|title| title.plate.is_some()) {
+        "shape"
+    } else if clip.media.title.is_some() {
         "text"
     } else if clip.media.is_project() {
         "compound"
