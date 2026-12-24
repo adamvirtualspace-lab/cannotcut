@@ -11,6 +11,7 @@ use cannotcut_export::{Options as ExportOptions, Quality, Resolution};
 use cannotcut_timeline::Recipe;
 use serde_json::{Map, Value, json};
 
+use crate::media_panel::{MediaLook, MediaView, SortBy};
 use crate::theme::{self, Look, UiFont};
 
 const FILE: &str = "settings.json";
@@ -18,6 +19,7 @@ const SOUND_DELAYS: &str = "sound_delay_ms";
 const SOUND_OUTPUT: &str = "sound_output";
 const EXPORT: &str = "export";
 const LAYOUT: &str = "layout";
+const MEDIA_LOOK: &str = "media_panel";
 const APPEARANCE: &str = "appearance";
 const TRANSITIONS: &str = "transition_presets";
 const MEDIA_WIDTH: &str = "media_width";
@@ -58,6 +60,8 @@ pub struct Settings {
     pub layout: Layout,
     /// The accent colour and fonts chosen; as they start, unless chosen.
     pub look: Look,
+    /// How the Media tab lists what it has.
+    pub media_look: MediaLook,
     /// Ways in kept under names of the user's own, in the order they were kept.
     pub transition_presets: Vec<(String, Recipe)>,
 }
@@ -110,6 +114,14 @@ impl Settings {
                 settings.look.motion = motion;
             }
         }
+        if let Some(look) = saved.get(MEDIA_LOOK) {
+            let key = |name: &str| look.get(name).and_then(Value::as_str);
+            settings.media_look = MediaLook {
+                view: key("view").and_then(MediaView::from_key).unwrap_or_default(),
+                sort: key("sort").and_then(SortBy::from_key).unwrap_or_default(),
+                descending: look.get("descending").and_then(Value::as_bool).unwrap_or(false),
+            };
+        }
         if let Some(Value::Array(kept)) = saved.get(TRANSITIONS) {
             settings.transition_presets = kept
                 .iter()
@@ -161,6 +173,19 @@ impl Settings {
                 "ui_scale": self.look.ui_scale,
                 "text_scale": self.look.text_scale,
                 "motion": self.look.motion,
+            }),
+        );
+    }
+
+    /// Keeps how the Media tab lists what it has in the file.
+    pub fn save_media_look(&self) {
+        let look = self.media_look;
+        save(
+            MEDIA_LOOK,
+            json!({
+                "view": look.view.key(),
+                "sort": look.sort.key(),
+                "descending": look.descending,
             }),
         );
     }

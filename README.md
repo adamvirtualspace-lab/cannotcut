@@ -30,6 +30,8 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 
 **Edit**
 - Import files into the *Media* panel, with the button or by dropping them on the window; they are saved with the project, used or not
+- See media as a list, a table (created, format, size, length) or a grid of pictures, sorted by any of those, ascending or descending
+- Sort media into folders: drag it in (<kbd>Ctrl</kbd>- or <kbd>Shift</kbd>-click picks several), or drop a whole folder from Explorer
 - Drag media from there onto the timeline (or double-click it), on as many tracks as you like
 - Use most video and sound files (MP4, MOV, MKV, WebM, AVI, MP3, WAV, M4A, FLAC, OGG and many more); anything else FFmpeg can read is under *All files*
 - Move, trim, split and delete clips
@@ -81,6 +83,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 | <kbd>Ctrl</kbd>+<kbd>[</kbd> / <kbd>]</kbd> | Hide or show the left / right panel |
 | <kbd>Ctrl</kbd>+mouse wheel | Zoom the timeline |
 | <kbd>Shift</kbd>+mouse wheel | Scroll the tracks up and down |
+| <kbd>F11</kbd> | Show the viewer full screen (<kbd>Esc</kbd> to leave) |
 
 ## Let an AI agent edit
 

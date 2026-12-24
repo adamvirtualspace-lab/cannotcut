@@ -51,10 +51,15 @@ impl Server {
             if let Some(live) = &mut self.live {
                 match live.call(tool, args) {
                     Ok(answer) => return answer,
-                    // Gone while asked: closed, most likely. Files from here on.
+                    // Gone while asked: closed, most likely. What was asked was meant for the
+                    // project in its window, so it is not carried out on a file instead; the
+                    // next request finds the editor again, or goes to a file.
                     Err(lost) => {
                         eprintln!("cannotcut-mcp: lost the editor: {lost}");
                         self.live = None;
+                        return Err(format!(
+                            "the connection to cannotcut was lost ({lost}), and this may not have been done: look at the project with get_project, then try again"
+                        ));
                     }
                 }
             }

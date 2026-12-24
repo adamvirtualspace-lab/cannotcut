@@ -39,6 +39,8 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
   (`project`, linked by path or kept inside), words (`title`), or missing.
 - **`Asset` is media at hand:** what has been imported (`Timeline::assets`), on the
   timeline or not. Saved under `metadata.cannotcut.assets`; the Media panel lists it.
+  Its `folder` is a path (`Music/Intro`) in `Timeline::folders`, which are the
+  project's own, not folders on disk.
 - **Track 0 is the main track** and starts magnetic (clips keep together).
   Video tracks are stacked bottom first; clips on `TrackKind::Audio` tracks are
   only heard.
@@ -117,7 +119,8 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | File | Lines | Holds |
 |---|---|---|
 | `main.rs` | 6500 | `App` (all state), `Message`, `update` → `handle` (one big match), `media_event`, `subscription` (keys, ticks, windows), `view`. Also projects (`adopt_project`, `save_project`, `step_inside`, `step_out`), sources, playback, file dialogs, and the leave, export and compound dialogs. Command-line flags are constants at the top. |
-| `panels.rs` | 3230 | What the panels show: `layout` (`docked` / `stacked`), `media_panel` (Media, Text, Transitions, Effects), `details_panel` (`clip_details`, `transform_controls`, `grade_controls`, `style_controls`, `animation_controls`…), `tools`, `transport`. |
+| `panels.rs` | 3230 | What the panels show: `layout` (`docked` / `stacked`), `media_panel` (tabs: Media, Text, Transitions, Effects), `details_panel` (`clip_details`, `transform_controls`, `grade_controls`, `style_controls`, `animation_controls`…), `tools`, `transport`. |
+| `media_panel.rs` | 1170 | The Media tab: `media_list` as `media_rows`, `media_table` or `media_grid` (`MediaLook`: view, `SortBy`, direction; kept in the settings), `sort`. Folders: `shown_folder`, `folder_path`, `FolderAction` → `folder_action`, `drop_in_folder`, `pick_media` (Ctrl/Shift), `files_in` (a folder on disk). `look_into_media` reads file dates, sizes and grid pictures in the background into `MediaFacts`. |
 | `timeline_panel.rs` | 1670 | `TimelinePanel`: draws ruler, lanes, clips and waveforms; turns the pointer into `Action`s (`Gesture`, `Hit`, `snap`, `trim`, `relocate`, `bring` for media dragged in). `View` is the zoom. |
 | `lane_bar.rs` | 346 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. |
 | `viewer.rs` / `viewer.wgsl` | 755 / 445 | The GPU viewer: `YuvPicture`, `Composite` (all layers), `Pipeline`; `renderer_probe` tells if the GPU path works. |
@@ -143,7 +146,8 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 **Importing files.** Import button → `pick_clips` → `FilesChosen` → `adding` →
 `add_next`, one file at a time: `cannotcut_control::import` on a thread →
 `Imported` → `Edit::AddAssets`. Files dropped on the window arrive as
-`FilesChosen` too. Nothing goes on the timeline, except files named on the
+`FilesChosen` too; a folder among them is looked through by `add_files` →
+`FilesFound`. Nothing goes on the timeline, except files named on the
 command line (`append_asset`).
 
 **Media onto the timeline.** Pressing media in `media_list` → `AssetGrabbed` →
@@ -168,6 +172,10 @@ at most `MAX_OPEN_SOURCES` idle ones kept) and a request → `media_event` →
 `Player::position` (or the system clock without sound), due pictures go up in
 `place_layers`, frames `LEAD_SECONDS` ahead are asked for, and `warm_up` opens
 what comes after the next cut.
+
+**Viewer full screen.** `ViewerFullScreen` → `fill_screen`: the docked viewer goes
+into a window of its own (`Away` with `visiting`) over the screen, and
+`put_back` returns it when left.
 
 **Exporting.** `Export::start` → `make`: a thread draws frames with `Composer`
 while this one encodes them and mixes the sound. The film is written as

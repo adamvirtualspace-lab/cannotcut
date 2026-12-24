@@ -62,6 +62,7 @@ pub fn project(host: &dyn Host) -> Value {
         "canvas": timeline.canvas().map_or_else(|| json!("from the first clip"), |(width, height)| json!([width, height])),
         "tracks": tracks,
         "media": timeline.assets().iter().map(|asset| json!({
+            "folder": asset.folder,
             "path": asset.media.path().map(|path| path.to_string_lossy().into_owned()),
             "kind": if asset.media.is_project() { "project" } else if asset.sound { "sound" } else { "video" },
         })).collect::<Vec<_>>(),

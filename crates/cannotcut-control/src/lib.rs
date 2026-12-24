@@ -192,7 +192,7 @@ pub fn import(path: &Path, rate: Rate) -> Result<Asset, String> {
     let path = std::path::absolute(path).map_err(|error| format!("{name}: {error}"))?;
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("otio")) {
         let nested = Nested::load(&path).map_err(|error| format!("{name}: {error}"))?;
-        return Ok(Asset { media: Arc::new(Media::from_project(&path, nested)), sound: false });
+        return Ok(Asset::new(Arc::new(Media::from_project(&path, nested)), false));
     }
     let facts = cannotcut_media::probe(&path).map_err(|error| format!("{name}: {error}"))?;
     // Sound has no frames of its own: it is kept at the project's rate.
@@ -205,7 +205,7 @@ pub fn import(path: &Path, rate: Rate) -> Result<Asset, String> {
     if frames <= 0 {
         return Err(format!("{name} has nothing to play"));
     }
-    Ok(Asset { media: Arc::new(Media::from_path(&path, rate, frames)), sound: !facts.has_pictures })
+    Ok(Asset::new(Arc::new(Media::from_path(&path, rate, frames)), !facts.has_pictures))
 }
 
 /// `path` as a full path: one that is not is taken from the project's folder.

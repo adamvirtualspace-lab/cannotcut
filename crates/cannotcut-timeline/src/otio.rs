@@ -17,7 +17,7 @@ use crate::Grade;
 use crate::Error;
 use crate::model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track,
-    TrackKind, new_id,
+    TrackKind, new_id, tidy_folder,
 };
 use crate::animate::{TextAnimation, TextProperty};
 use crate::style::{Aim, Style, StyleProperty};
@@ -55,6 +55,9 @@ impl Timeline {
         }
         if !self.assets.is_empty() {
             own["assets"] = write_assets(&self.assets);
+        }
+        if !self.folders.is_empty() {
+            own["folders"] = json!(self.folders);
         }
         metadata.insert(
             OWN_METADATA.to_string(),
@@ -132,7 +135,9 @@ impl Timeline {
             light: LIGHT,
             canvas: own.as_ref().and_then(read_canvas),
             assets: own.as_ref().map(read_assets).unwrap_or_default(),
+            folders: Vec::new(),
         };
+        read_folders(&mut timeline, own.as_ref().unwrap_or(&Value::Null));
         for (index, child) in children(stack).enumerate() {
             let child = object(child, "a track")?;
             if schema_name(child) != "Track" {
@@ -215,7 +220,13 @@ fn write_track(track: &Track, index: usize, rate: Rate) -> Value {
 fn write_assets(assets: &[Asset]) -> Value {
     assets
         .iter()
-        .map(|asset| json!({ "media": write_media(&asset.media), "sound": asset.sound }))
+        .map(|asset| {
+            let mut written = json!({ "media": write_media(&asset.media), "sound": asset.sound });
+            if !asset.folder.is_empty() {
+                written["folder"] = json!(asset.folder);
+            }
+            written
+        })
         .collect()
 }
 
@@ -231,9 +242,20 @@ fn read_assets(own: &Value) -> Vec<Asset> {
             Some(Asset {
                 media: Arc::new(media),
                 sound: asset.get("sound").and_then(Value::as_bool).unwrap_or(false),
+                folder: tidy_folder(asset.get("folder").and_then(Value::as_str).unwrap_or("")),
             })
         })
         .collect()
+}
+
+/// The media panel's folders from a project's own metadata, and any its media says it is in.
+fn read_folders(timeline: &mut Timeline, own: &Value) {
+    let kept = own.get("folders").and_then(Value::as_array);
+    let kept = kept.into_iter().flatten().filter_map(Value::as_str).map(tidy_folder);
+    let used: Vec<String> = timeline.assets.iter().map(|asset| asset.folder.clone()).collect();
+    for folder in kept.chain(used) {
+        timeline.add_folder(&folder);
+    }
 }
 
 /// A media reference, as a clip has one.
@@ -365,6 +387,9 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     }
     if !inner.assets.is_empty() {
         own["assets"] = write_assets(&inner.assets);
+    }
+    if !inner.folders.is_empty() {
+        own["folders"] = json!(inner.folders);
     }
     if clip.volume != 1.0 {
         own["volume"] = json!(clip.volume);
@@ -682,10 +707,12 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
             .unwrap_or(LIGHT),
         canvas: read_canvas(&own),
         assets: read_assets(&own),
+        folders: Vec::new(),
         tracks: Vec::new(),
         stack: Extras::default(),
         next_id: 0,
     };
+    read_folders(&mut inner, &own);
     for (index, child) in children(stack).enumerate() {
         let child = object(child, "a track")?;
         if schema_name(child) != "Track" {
@@ -1325,26 +1352,30 @@ mod tests {
     #[test]
     fn media_at_hand_is_kept_in_the_file_whether_or_not_a_clip_plays_it() {
         let mut timeline = Timeline::new("Film", Rate::new(30, 1));
-        let asset = |path: &str, sound| Asset {
+        let asset = |path: &str, sound, folder: &str| Asset {
             media: Arc::new(Media::from_path(Path::new(path), Rate::new(60, 1), 90)),
             sound,
+            folder: folder.to_string(),
         };
-        let assets = vec![asset("C:/clips/a b.mp4", false), asset("music/song.mp3", true)];
+        let assets = vec![asset("C:/clips/a b.mp4", false, ""), asset("music/song.mp3", true, "Music/Intro")];
+        timeline.apply(&crate::Edit::AddFolder { path: "Empty".to_string() }).unwrap();
         timeline.apply(&crate::Edit::AddAssets { assets: assets.clone() }).unwrap();
         let read = Timeline::from_otio(&timeline.to_otio()).unwrap();
         assert_eq!(read.assets(), assets);
+        assert_eq!(read.folders(), ["Empty", "Music", "Music/Intro"]);
         assert!(read.same_as(&timeline));
         assert!(!read.same_as(&Timeline::new("Film", Rate::new(30, 1))));
         // Inside a compound clip too.
         let mut outer = Timeline::new("Outer", Rate::new(30, 1));
         let song = &assets[1];
         timeline.apply(&timeline.append_asset(song).unwrap()).unwrap();
-        let compound = Asset { media: Arc::new(Media::inside(timeline)), sound: false };
+        let compound = Asset::new(Arc::new(Media::inside(timeline)), false);
         let clip = crate::NewClip::from_asset(&compound, outer.rate()).unwrap();
         let place = crate::Edit::Place { track: 0, at: 0, clip, mode: crate::Placement::Insert };
         outer.apply(&place).unwrap();
         let read = Timeline::from_otio(&outer.to_otio()).unwrap();
         let (_, clip) = read.track(0).unwrap().clips().next().unwrap();
         assert_eq!(clip.media.project.as_ref().unwrap().timeline.assets(), assets);
+        assert_eq!(clip.media.project.as_ref().unwrap().timeline.folders().len(), 3);
     }
 }

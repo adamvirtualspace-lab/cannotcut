@@ -99,7 +99,9 @@ fn serve_one(stream: TcpStream, token: &str, sender: &mpsc::UnboundedSender<Mess
     if hello.get("token").and_then(Value::as_str) != Some(token) {
         return Ok(());
     }
-    writer.set_read_timeout(None)?;
+    // On the reader itself: on Windows a clone of a socket keeps a time limit of its own, and a
+    // program that asked for nothing for a while would be cut off.
+    reader.get_ref().set_read_timeout(None)?;
     writeln!(writer, "{}", json!({ "hello": "cannotcut", "version": env!("CARGO_PKG_VERSION") }))?;
     loop {
         line.clear();

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::Grade;
 use crate::model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MAX_FRAMES, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
-    VolumeProperty, new_id,
+    VolumeProperty, is_in_folder, new_id, parent_folder, tidy_folder,
 };
 use crate::nest::Projects;
 use crate::animate::{TextAnimation, TextProperty};
@@ -178,6 +178,25 @@ pub enum Edit {
     RemoveAsset {
         index: usize,
     },
+    /// Puts media in a folder of the media panel, made if need be; empty for the top. What only
+    /// clips have so far is put at hand there.
+    MoveAssets {
+        assets: Vec<Asset>,
+        folder: String,
+    },
+    /// Makes a folder in the media panel.
+    AddFolder {
+        path: String,
+    },
+    /// Gives a folder another path, with all that is in it: another name, or another place.
+    RenameFolder {
+        from: String,
+        to: String,
+    },
+    /// Takes a folder away. What is in it goes to the one it was in.
+    RemoveFolder {
+        path: String,
+    },
     /// Runs the timeline at another frame rate, which only one without clips can change to.
     SetRate {
         rate: Rate,
@@ -223,6 +242,10 @@ impl Edit {
             Self::SetMedia { .. } => "Edit inside",
             Self::AddAssets { .. } => "Import",
             Self::RemoveAsset { .. } => "Remove from media",
+            Self::MoveAssets { .. } => "Move media",
+            Self::AddFolder { .. } => "New folder",
+            Self::RenameFolder { .. } => "Rename folder",
+            Self::RemoveFolder { .. } => "Remove folder",
             Self::SetRate { .. } => "Frame rate",
             Self::Many { label, .. } => label,
         }
@@ -312,6 +335,9 @@ pub enum EditError {
     NothingToSplit,
     /// There is no imported media at that place in the list.
     NoSuchAsset(usize),
+    NoSuchFolder,
+    /// A folder is there already, by that name whatever its capitals, or it would go in itself.
+    FolderTaken,
     /// The frame rate cannot change once there are clips.
     HasClips,
     /// The edge cannot move that far; these are the amounts it can move.
@@ -329,6 +355,8 @@ impl fmt::Display for EditError {
             Self::NoSuchClip(_) => f.write_str("the clip is no longer on the timeline"),
             Self::OutOfBounds => f.write_str("that is outside the timeline"),
             Self::NoSuchAsset(_) => f.write_str("that media is no longer in the project"),
+            Self::NoSuchFolder => f.write_str("that folder is no longer in the project"),
+            Self::FolderTaken => f.write_str("there is a folder with that name already"),
             Self::HasClips => f.write_str("the frame rate is set by the clips already there"),
             Self::NothingToSplit => f.write_str("there is no clip to split there"),
             Self::TrimTooFar { allowed } => write!(
@@ -636,6 +664,7 @@ impl Timeline {
             Edit::AddAssets { assets } => {
                 for asset in assets {
                     if !self.assets.iter().any(|kept| kept.is_same(&asset.media)) {
+                        self.add_folder(&asset.folder);
                         self.assets.push(asset.clone());
                     }
                 }
@@ -646,6 +675,46 @@ impl Timeline {
                     return Err(EditError::NoSuchAsset(*index));
                 }
                 self.assets.remove(*index);
+                Ok(None)
+            }
+            Edit::MoveAssets { assets, folder } => {
+                let folder = tidy_folder(folder);
+                self.add_folder(&folder);
+                for asset in assets {
+                    match self.assets.iter_mut().find(|kept| kept.is_same(&asset.media)) {
+                        Some(kept) => kept.folder = folder.clone(),
+                        None => self.assets.push(Asset { folder: folder.clone(), ..asset.clone() }),
+                    }
+                }
+                Ok(None)
+            }
+            Edit::AddFolder { path } => {
+                let path = tidy_folder(path);
+                if path.is_empty() || self.folder_like(&path).is_some() {
+                    return Err(EditError::FolderTaken);
+                }
+                self.add_folder(&path);
+                Ok(None)
+            }
+            Edit::RenameFolder { from, to } => {
+                let to = tidy_folder(to);
+                if !self.folders.contains(from) {
+                    return Err(EditError::NoSuchFolder);
+                }
+                // Changing only its capitals finds the folder itself.
+                let taken = self.folder_like(&to).is_some_and(|found| found != from);
+                if to.is_empty() || taken || (to != *from && is_in_folder(&to, from)) {
+                    return Err(EditError::FolderTaken);
+                }
+                self.move_folder(from, &to);
+                Ok(None)
+            }
+            Edit::RemoveFolder { path } => {
+                if !self.folders.contains(path) {
+                    return Err(EditError::NoSuchFolder);
+                }
+                self.folders.retain(|folder| folder != path);
+                self.move_folder(path, parent_folder(path));
                 Ok(None)
             }
             Edit::SetRate { rate } => {
@@ -797,6 +866,29 @@ impl Timeline {
             inner.tracks.push(Arc::new(copy));
         }
         Ok(inner)
+    }
+
+    /// The folder with this path, whatever its capitals.
+    fn folder_like(&self, path: &str) -> Option<&String> {
+        let path = path.to_lowercase();
+        self.folders.iter().find(|folder| folder.to_lowercase() == path)
+    }
+
+    /// Puts all that is in one folder in another, with the folders in it. Where both hold a
+    /// folder of the same name, the two become one.
+    fn move_folder(&mut self, from: &str, to: &str) {
+        let moved = |path: &str| {
+            is_in_folder(path, from).then(|| tidy_folder(&format!("{to}{}", &path[from.len()..])))
+        };
+        for folder in std::mem::take(&mut self.folders) {
+            let folder = moved(&folder).unwrap_or(folder);
+            self.add_folder(&folder);
+        }
+        for asset in &mut self.assets {
+            if let Some(folder) = moved(&asset.folder) {
+                asset.folder = folder;
+            }
+        }
     }
 
     fn has_no_clips(&self) -> bool {
@@ -1629,7 +1721,41 @@ mod tests {
     }
 
     fn asset(path: &str, rate: Rate, frames: i64, sound: bool) -> Asset {
-        Asset { media: Arc::new(Media::from_path(Path::new(path), rate, frames)), sound }
+        Asset::new(Arc::new(Media::from_path(Path::new(path), rate, frames)), sound)
+    }
+
+    #[test]
+    fn folders_hold_media_and_give_it_up_when_removed() {
+        let mut history = History::new(Timeline::new("Film", Rate::new(30, 1)));
+        let video = asset("a.mp4", Rate::new(30, 1), 60, false);
+        let song = asset("b.mp3", Rate::new(30, 1), 60, true);
+        let folder_of = |history: &History, index: usize| history.timeline().assets()[index].folder.clone();
+        history.apply(&Edit::AddAssets { assets: vec![video.clone()] }).unwrap();
+        // Into a folder in a folder, both made; the song was not at hand before.
+        let assets = vec![video, song];
+        history.apply(&Edit::MoveAssets { assets, folder: "Shoot/Day 1".to_string() }).unwrap();
+        assert_eq!(history.timeline().folders(), ["Shoot", "Shoot/Day 1"]);
+        assert_eq!((folder_of(&history, 0), folder_of(&history, 1)), ("Shoot/Day 1".into(), "Shoot/Day 1".into()));
+        // No second one by the same name, and none inside itself.
+        assert!(history.apply(&Edit::AddFolder { path: "shoot".to_string() }).is_err());
+        let rename = |from: &str, to: &str| Edit::RenameFolder { from: from.into(), to: to.into() };
+        assert!(history.apply(&rename("Shoot", "Shoot/Inner")).is_err());
+        history.apply(&rename("Shoot", "shoot")).unwrap();
+        history.apply(&rename("shoot", "Film")).unwrap();
+        assert_eq!(history.timeline().folders(), ["Film", "Film/Day 1"]);
+        assert_eq!(folder_of(&history, 0), "Film/Day 1");
+        // A name that only starts the same is another folder.
+        history.apply(&Edit::AddFolder { path: "Film 2".to_string() }).unwrap();
+        history.apply(&Edit::RemoveFolder { path: "Film".to_string() }).unwrap();
+        assert_eq!(history.timeline().folders(), ["Day 1", "Film 2"]);
+        assert_eq!(folder_of(&history, 1), "Day 1");
+        history.apply(&Edit::RemoveFolder { path: "Day 1".to_string() }).unwrap();
+        assert_eq!(folder_of(&history, 0), "");
+        for _ in 0..6 {
+            history.undo();
+        }
+        assert_eq!(folder_of(&history, 0), "");
+        assert!(history.timeline().folders().is_empty());
     }
 
     #[test]

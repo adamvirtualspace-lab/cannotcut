@@ -197,9 +197,39 @@ pub struct Asset {
     pub media: Arc<Media>,
     /// It has sound alone, so its clips go on audio tracks.
     pub sound: bool,
+    /// The folder of the media panel it is in (see [`Timeline::folders`]); empty at the top.
+    pub folder: String,
+}
+
+/// Between a folder and one in it, in their paths: `Music/Intro`.
+pub const FOLDER_SEPARATOR: char = '/';
+
+/// The folder `path` is in; empty for one at the top.
+pub fn parent_folder(path: &str) -> &str {
+    path.rsplit_once(FOLDER_SEPARATOR).map_or("", |(parent, _)| parent)
+}
+
+/// Whether `path` is `folder` or somewhere in it. Everything is in the top one.
+pub fn is_in_folder(path: &str, folder: &str) -> bool {
+    folder.is_empty()
+        || path
+            .strip_prefix(folder)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(FOLDER_SEPARATOR))
+}
+
+/// A folder's path as it is kept: no empty names, no spaces round them.
+pub(crate) fn tidy_folder(path: &str) -> String {
+    let names: Vec<&str> =
+        path.split(FOLDER_SEPARATOR).map(str::trim).filter(|name| !name.is_empty()).collect();
+    names.join("/")
 }
 
 impl Asset {
+    /// Media at the top of the media panel.
+    pub fn new(media: Arc<Media>, sound: bool) -> Self {
+        Self { media, sound, folder: String::new() }
+    }
+
     /// Whether the two are the same file, or the same project kept inside this one.
     pub fn is_same(&self, media: &Arc<Media>) -> bool {
         Arc::ptr_eq(&self.media, media)
@@ -734,6 +764,9 @@ pub struct Timeline {
     pub(crate) canvas: Option<(u32, u32)>,
     /// What has been imported, in that order; clips can play media that is not among it.
     pub(crate) assets: Vec<Asset>,
+    /// The media panel's folders by their paths, those in others too, with every folder on the
+    /// way to one. They sort only the panel, not the files on disk.
+    pub(crate) folders: Vec<String>,
 }
 
 /// The smallest and largest a side of the canvas can be.
@@ -756,6 +789,7 @@ impl Timeline {
             light: LIGHT,
             canvas: None,
             assets: Vec::new(),
+            folders: Vec::new(),
         }
     }
 
@@ -768,6 +802,20 @@ impl Timeline {
     /// The media imported into the project, whether or not it is on the timeline.
     pub fn assets(&self) -> &[Asset] {
         &self.assets
+    }
+
+    /// The folders the media is sorted into in the media panel, by their paths (`Music/Intro`).
+    pub fn folders(&self) -> &[String] {
+        &self.folders
+    }
+
+    /// Makes sure of a folder and those it is in.
+    pub(crate) fn add_folder(&mut self, path: &str) {
+        if path.is_empty() || self.folders.iter().any(|folder| folder == path) {
+            return;
+        }
+        self.add_folder(parent_folder(path));
+        self.folders.push(path.to_string());
     }
 
     /// The way the shadows that follow the project's light fall (see [`crate::Aim::Light`]).
@@ -791,6 +839,7 @@ impl Timeline {
             && self.light == other.light
             && self.canvas == other.canvas
             && self.assets == other.assets
+            && self.folders == other.folders
             && self.tracks.len() == other.tracks.len()
             && self
                 .tracks

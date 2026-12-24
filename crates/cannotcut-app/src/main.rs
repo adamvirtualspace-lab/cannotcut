@@ -13,6 +13,7 @@ mod fit;
 mod frame_meter;
 mod gizmo;
 mod grade_widgets;
+mod media_panel;
 mod motion;
 mod number_box;
 mod icons;
@@ -30,7 +31,7 @@ mod web_search;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use cannotcut_audio::{Player, Status as SoundStatus};
 use cannotcut_export::{Event as ExportEvent, Export, Quality, Resolution, draw_title};
@@ -61,6 +62,7 @@ use fit::{Control, Fitted, button_width, fit, text_width};
 use icons::{ICON_BUTTON_WIDTH, Icon};
 use panels::{DETAILS_WIDTH, DetailsTab, Divider, MEDIA_WIDTH, MediaTab, Side, icon_button,
     labelled, labelled_width, tool_control};
+use media_panel::{FileFacts, FolderAction, MediaFacts, MediaLook};
 use settings::Settings;
 use sound_output::{Outputs, SyncTest};
 use theme::{button, ui_text};
@@ -318,6 +320,8 @@ struct Away {
     /// to.
     tabs: Vec<(Part, dock::Back)>,
     full_screen: bool,
+    /// Taken out only to fill the screen: it goes back in the main window after.
+    visiting: bool,
     /// Where its window is on the screens, as last seen.
     placement: Option<placement::Placement>,
 }
@@ -577,6 +581,19 @@ enum Message {
     /// Clicked, not dragged; with the clips that play it.
     AssetClicked(Asset, Vec<ClipId>),
     AssetRemoved(usize),
+    /// How the Media tab lists what it has.
+    MediaLookChosen(MediaLook),
+    /// The files in folders dropped on the window, and the folder of the Media tab for each.
+    FilesFound(Vec<(PathBuf, String)>),
+    ModifiersHeld(keyboard::Modifiers),
+    /// Something done with the Media tab's folders.
+    Folder(FolderAction),
+    /// What the folders say of media files.
+    FactsRead(Vec<(PathBuf, FileFacts)>),
+    /// A video's picture for the grid; none when it could not be read.
+    MediaPictured(PathBuf, Option<image::Handle>),
+    /// The docked viewer over the whole screen.
+    ViewerFullScreen,
     /// Open the project a clip plays, to edit it in place of the one it sits in.
     StepInside(ClipId),
     /// Go back to the project at this place on the path, outermost first.
@@ -831,6 +848,15 @@ impl From<Event> for Media {
     }
 }
 
+/// A file waiting to be imported.
+struct Adding {
+    path: PathBuf,
+    /// The folder of the media panel it goes in.
+    folder: String,
+    /// It goes on the timeline too, as those named on the command line do.
+    placed: bool,
+}
+
 /// Media being dragged from the media panel towards the timeline.
 struct AssetDrag {
     asset: Asset,
@@ -992,15 +1018,24 @@ struct App {
     sources: Vec<Source>,
     /// Counts opened sources, so events from one that was since closed can be told apart.
     generation: u64,
-    /// Files waiting to be imported, in the order they were chosen; and whether each goes on
-    /// the timeline too, as those named on the command line do.
-    adding: VecDeque<(PathBuf, bool)>,
+    /// Files waiting to be imported, in the order they were chosen.
+    adding: VecDeque<Adding>,
     /// The first file in `adding` is being looked into, on a thread of its own.
     importing: bool,
     /// Files are being dragged over the window from another program.
     files_over: bool,
     /// Media dragged from the media panel towards the timeline.
     asset_drag: Option<AssetDrag>,
+    media_facts: MediaFacts,
+    /// The folder the Media tab shows; gone from the project, the one it was in shows.
+    media_folder: String,
+    /// The folder media is being dragged over.
+    folder_over: Option<String>,
+    /// The media picked in the Media tab, to put in a folder together.
+    media_picked: Vec<Asset>,
+    /// The folder being given a name, and the name as typed so far.
+    folder_naming: Option<(String, String)>,
+    modifiers: keyboard::Modifiers,
     /// The media last clicked on, and when: a second click soon after puts it on the timeline.
     asset_clicked: Option<(Asset, Instant)>,
     /// The projects stepped out of to edit one they use, outermost first.
@@ -1336,6 +1371,12 @@ impl App {
             files_over: false,
             asset_drag: None,
             asset_clicked: None,
+            media_facts: MediaFacts::default(),
+            media_folder: String::new(),
+            folder_over: None,
+            media_picked: Vec::new(),
+            folder_naming: None,
+            modifiers: keyboard::Modifiers::default(),
             parents: Vec::new(),
             unchanged: Timeline::new("Untitled", EMPTY_PROJECT_RATE),
             nest_step: 0,
@@ -1456,7 +1497,7 @@ impl App {
             } else if let Some(frame) = text.strip_prefix(PLAYHEAD_FLAG) {
                 playhead = frame.parse().unwrap_or(0);
             } else if let Some(added) = text.strip_prefix(ADD_FLAG) {
-                app.adding.push_back((PathBuf::from(added), true));
+                app.adding.push_back(Adding { path: PathBuf::from(added), folder: String::new(), placed: true });
             } else if let Some(file) = text.strip_prefix(COMPOUND_FILE_FLAG) {
                 app.compound_file = Some(PathBuf::from(file));
             } else if path.extension().is_some_and(|extension| extension == PROJECT_EXTENSION) {
@@ -1465,7 +1506,7 @@ impl App {
                     Err(error) => app.notice = Some(error.to_string()),
                 }
             } else {
-                app.adding.push_back((path, true));
+                app.adding.push_back(Adding { path, folder: String::new(), placed: true });
             }
         }
         app.playhead = playhead;
@@ -1513,6 +1554,9 @@ impl App {
         self.adding.clear();
         self.importing = false;
         self.asset_drag = None;
+        self.media_folder.clear();
+        self.media_picked.clear();
+        self.folder_naming = None;
         self.layers.clear();
         self.pending = None;
         self.notice = None;
@@ -1714,7 +1758,7 @@ impl App {
     /// Starts on the next file waiting to be imported. What it holds is found out on a thread of
     /// its own, one file at a time so they keep the order they were chosen in.
     fn add_next(&mut self) -> Task<Message> {
-        let Some((path, _)) = self.adding.front().filter(|_| !self.importing) else {
+        let Some(Adding { path, .. }) = self.adding.front().filter(|_| !self.importing) else {
             return Task::none();
         };
         self.importing = true;
@@ -1737,11 +1781,14 @@ impl App {
     /// too for one that is to go there.
     fn imported(&mut self, path: &Path, asset: Result<Asset, String>) -> Task<Message> {
         // Another project may have been opened since.
-        if !self.importing || self.adding.front().is_none_or(|(front, _)| front != path) {
+        if !self.importing || self.adding.front().is_none_or(|front| front.path != path) {
             return Task::none();
         }
         self.importing = false;
-        let placed = self.adding.pop_front().is_some_and(|(_, placed)| placed);
+        let Some(Adding { folder, placed, .. }) = self.adding.pop_front() else {
+            return Task::none();
+        };
+        let asset = asset.map(|asset| Asset { folder, ..asset });
         let mut shown = Task::none();
         match asset {
             Ok(asset) if placed => shown = self.append_asset(&asset),
@@ -2366,7 +2413,7 @@ impl App {
         self.ease_in(before);
         self.follow_title_editor();
         // Whatever happened may have put a new file on the timeline.
-        Task::batch([task, self.read_waveforms()])
+        Task::batch([task, self.read_waveforms(), self.look_into_media()])
     }
 
     /// Brings up the Audio tab for a sound clip just selected, as the others have little for it;
@@ -2463,7 +2510,14 @@ impl App {
             Message::FilesChosen(paths) => {
                 self.files_over = false;
                 self.media_tab = MediaTab::Media;
-                self.adding.extend(paths.into_iter().map(|path| (path, false)));
+                return self.add_files(paths);
+            }
+            Message::FilesFound(files) => {
+                if files.is_empty() {
+                    self.notice = Some("there is no video, sound or project in that folder".to_string());
+                }
+                let files = files.into_iter();
+                self.adding.extend(files.map(|(path, folder)| Adding { path, folder, placed: false }));
                 return self.add_next();
             }
             Message::RendererProbed(on_gpu) => {
@@ -2767,7 +2821,13 @@ impl App {
             }
             Message::PopOut(part) => return self.pop_out(part, None),
             Message::PutBack(window) => return self.put_back(window),
+            Message::ViewerFullScreen => return self.fill_screen(),
             Message::FullScreenToggled(window) => {
+                if self.away.iter().any(|away| away.window == window && away.visiting) {
+                    // Back to the main window, not to whichever program was used before it.
+                    let main = window::gain_focus(self.main_window);
+                    return main.chain(self.put_back(window));
+                }
                 if let Some(away) = self.away.iter_mut().find(|away| away.window == window) {
                     away.full_screen = !away.full_screen;
                     self.layout_moved = true;
@@ -3716,7 +3776,11 @@ impl App {
             },
             Message::Imported(path, asset) => return self.imported(&path, asset),
             Message::FilesOver(over) => self.files_over = over,
+            Message::ModifiersHeld(modifiers) => self.modifiers = modifiers,
+            Message::Folder(action) => return self.folder_action(action),
             Message::AssetGrabbed(asset) => {
+                self.name_folder();
+                self.folder_over = None;
                 self.asset_drag = Some(AssetDrag {
                     asset,
                     window: self.main_window,
@@ -3737,10 +3801,17 @@ impl App {
                 Some(drag) if drag.moving => {
                     drag.dropped = true;
                     self.asset_clicked = None;
+                    if let Some(folder) = self.folder_over.take() {
+                        self.drop_in_folder(folder);
+                    }
                 }
                 _ => self.asset_drag = None,
             },
+            Message::AssetClicked(asset, _) if self.modifiers.command() || self.modifiers.shift() => {
+                self.pick_media(asset);
+            }
             Message::AssetClicked(asset, clips) => {
+                self.media_picked = vec![asset.clone()];
                 let again = self.asset_clicked.take().is_some_and(|(last, at)| {
                     last.is_same(&asset.media) && at.elapsed() <= ASSET_DOUBLE_CLICK
                 });
@@ -3750,6 +3821,12 @@ impl App {
                 self.asset_clicked = Some((asset, Instant::now()));
                 self.selected = clips;
             }
+            Message::MediaLookChosen(look) => {
+                self.settings.media_look = look;
+                self.settings.save_media_look();
+            }
+            Message::FactsRead(facts) => self.facts_read(facts),
+            Message::MediaPictured(path, picture) => self.media_pictured(path, picture),
             Message::AssetRemoved(index) => {
                 self.typing = None;
                 if let Err(error) = self.history.apply(&Edit::RemoveAsset { index }) {
@@ -3791,13 +3868,15 @@ impl App {
                         .away
                         .iter()
                         .find(|away| away.part == Part::Viewer)
-                        .map(|away| Message::FullScreenToggled(away.window)),
+                        .map(|away| Message::FullScreenToggled(away.window))
+                        .or(Some(Message::ViewerFullScreen)),
                     Some(key::Named::Escape) if self.away.iter().any(|away| away.full_screen) => {
                         self.away
                             .iter()
                             .find(|away| away.full_screen)
                             .map(|away| Message::FullScreenToggled(away.window))
                     }
+                    Some(key::Named::Escape) if self.folder_naming.take().is_some() => None,
                     Some(key::Named::Escape) if self.asset_drag.is_some() => {
                         self.asset_drag = None;
                         Some(Message::Timeline(Action::Cancel))
@@ -5271,6 +5350,9 @@ impl App {
             window::close_requests().map(Message::CloseRequested),
             time::every(MEMORY_REFRESH).map(|_| Message::MemoryTick),
             iced::event::listen_with(|event, _status, window| match event {
+                iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
+                    Some(Message::ModifiersHeld(modifiers))
+                }
                 iced::Event::Window(window::Event::Rescaled(scale_factor)) => {
                     Some(Message::Rescaled(window, scale_factor))
                 }
@@ -5577,6 +5659,7 @@ impl App {
             back,
             tabs: Vec::new(),
             full_screen: false,
+            visiting: false,
             placement: None,
         });
         if part == Part::Viewer {
@@ -5727,6 +5810,7 @@ impl App {
                 back,
                 tabs,
                 full_screen,
+                visiting: false,
                 placement,
             });
             let mode = if full_screen {
@@ -5745,6 +5829,47 @@ impl App {
             }));
         }
         Task::batch(tasks)
+    }
+
+    /// Shows the docked viewer over the whole of the screen the main window is on, until left.
+    fn fill_screen(&mut self) -> Task<Message> {
+        self.finish_panel_motion();
+        if self.is_away(Part::Viewer) {
+            return Task::none();
+        }
+        let Some(back) = dock::take_out(&mut self.dock, Part::Viewer) else {
+            return Task::none();
+        };
+        // Shown once over the screen, not on its way there.
+        let (window, opened) = window::open(window::Settings {
+            visible: false,
+            ..panel_window_settings()
+        });
+        self.away.push(Away {
+            window,
+            part: Part::Viewer,
+            back,
+            tabs: Vec::new(),
+            full_screen: true,
+            visiting: true,
+            placement: None,
+        });
+        self.scale_factor = None;
+        let main = self.main_window;
+        opened.then(move |window| {
+            let beside = placement::read(main).then(move |found| match found {
+                // On the same screen, but never maximized: Windows would then keep the taskbar's
+                // strip free of the picture.
+                Some(placement) => {
+                    placement::apply(window, placement::Placement { maximized: false, ..placement })
+                }
+                None => Task::none(),
+            });
+            title_bar::dress(window)
+                .chain(beside)
+                .chain(window::set_mode(window, window::Mode::Fullscreen))
+                .chain(window::gain_focus(window))
+        })
     }
 
     /// Closes a panel's own window, and puts the panel back where it was in the main one.
@@ -5790,6 +5915,7 @@ impl App {
             away: Some(serde_json::Value::Array(
                 self.away
                     .iter()
+                    .filter(|away| !away.visiting)
                     .map(|away| {
                         serde_json::json!({
                             "part": away.part.key(),

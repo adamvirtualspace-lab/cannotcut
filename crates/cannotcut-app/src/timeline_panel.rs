@@ -1647,9 +1647,8 @@ mod tests {
     fn media_dragged_in_goes_on_a_track_of_its_kind() {
         use std::path::Path;
         let (timeline, _) = project();
-        let asset = |sound| Asset {
-            media: Arc::new(Media::from_path(Path::new("C:/new.mp4"), timeline.rate(), 40)),
-            sound,
+        let asset = |sound| {
+            Asset::new(Arc::new(Media::from_path(Path::new("C:/new.mp4"), timeline.rate(), 40)), sound)
         };
         let placed = |asset: &Asset, x: f32, track: usize| {
             let point = Point::new(x, lane_y(&timeline, track));

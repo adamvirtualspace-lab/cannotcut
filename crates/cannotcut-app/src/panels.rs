@@ -16,7 +16,7 @@ use crate::number_box::{NumberKey, number_box};
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
 use cannotcut_timeline::{
-    Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, Item, MOST_BLUR, Motion, Order, Recipe,
+    Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, MOST_BLUR, Motion, Order, Recipe,
     Shape, Side as From, Slot, Style, StyleProperty, TextAnimation, TextProperty, Title, TitleFont,
     Unit, presets, text_presets,
 };
@@ -53,7 +53,10 @@ pub(crate) const DOCKED_WIDTH: f32 = 1000.0;
 /// The bar of tools above the tracks.
 const TOOLS_HEIGHT: f32 = 40.0;
 const VIEWER_TITLE_HEIGHT: f32 = 30.0;
-const TRANSPORT_HEIGHT: f32 = 44.0;
+/// The play bar's words and buttons are this much of the size others are.
+const TRANSPORT_SCALE: f32 = 0.65;
+const TRANSPORT_HEIGHT: f32 = 29.0;
+const TRANSPORT_BUTTON: f32 = ICON_BUTTON_WIDTH * TRANSPORT_SCALE;
 /// The viewer's title shows only while the panels above the timeline are at least this tall.
 const TITLE_ROOM: f32 = 300.0;
 const STATUS_HEIGHT: f32 = 20.0;
@@ -914,14 +917,14 @@ impl App {
         let play_ink = if has_clips { theme::on_accent() } else { theme::TEXT_DIM };
         let buttons = row![
             hint(
-                icon_button(Icon::Previous, theme::TEXT)
+                transport_button(Icon::Previous, theme::TEXT)
                     .style(theme::quiet)
                     .on_press(Message::Stepped(-1)),
                 "Previous frame (Left arrow)",
             ),
             hint(
                 container(
-                    icon_button(play, play_ink)
+                    transport_button(play, play_ink)
                         .style(theme::primary)
                         .on_press_maybe(has_clips.then_some(Message::PlayToggled)),
                 )
@@ -929,7 +932,7 @@ impl App {
                 "Play or pause (Space)",
             ),
             hint(
-                icon_button(Icon::Next, theme::TEXT)
+                transport_button(Icon::Next, theme::TEXT)
                     .style(theme::quiet)
                     .on_press(Message::Stepped(1)),
                 "Next frame (Right arrow)",
@@ -937,26 +940,44 @@ impl App {
         ]
         .spacing(EXPORT_SPACING)
         .align_y(Center);
-        let buttons_width = 3.0 * ICON_BUTTON_WIDTH + 2.0 * PLAY_MARGIN + 2.0 * EXPORT_SPACING;
+        let buttons_width = 3.0 * TRANSPORT_BUTTON + 2.0 * PLAY_MARGIN + 2.0 * EXPORT_SPACING;
         // The time on the left, as much of it as fits beside the buttons.
         let side = (room - buttons_width) / 2.0 - ROW_SPACING;
         let position = timecode(self.playhead, timeline.rate());
         let length = format!(" / {}", timecode(timeline.duration(), timeline.rate()));
-        let time: Element<'_, Message> = if text_width(&position) + text_width(&length) <= side {
+        let small = theme::default_text_size() * TRANSPORT_SCALE;
+        let time: Element<'_, Message> = if (text_width(&position) + text_width(&length)) * TRANSPORT_SCALE <= side {
             row![
-                ui_text(position).color(theme::accent()).wrapping(text::Wrapping::None),
-                ui_text(length).color(theme::TEXT_DIM).wrapping(text::Wrapping::None),
+                ui_text(position).color(theme::accent()).size(small).wrapping(text::Wrapping::None),
+                ui_text(length).color(theme::TEXT_DIM).size(small).wrapping(text::Wrapping::None),
             ]
             .into()
         } else {
             hint(
-                ui_text(position.clone()).color(theme::accent()).wrapping(text::Wrapping::None),
+                ui_text(position.clone()).color(theme::accent()).size(small).wrapping(text::Wrapping::None),
                 format!("{position}{length}"),
             )
         };
         let end: Element<'_, Message> = match pops_out {
-            Some(part) => container(pop_out(part, TRANSPORT_HEIGHT)).align_right(Fill).into(),
-            None => space().width(Fill).into(),
+            Some(part) => {
+                let fill = button(icon(Icon::FullScreen, POP_OUT_ICON_SIZE, theme::TEXT_DIM))
+                    .padding(POP_OUT_PADDING)
+                    .style(theme::quiet)
+                    .on_press(Message::ViewerFullScreen);
+                let ends = row![hint(fill, "Full screen (F11)"), pop_out(part, TRANSPORT_HEIGHT)];
+                container(ends.align_y(Center)).align_right(Fill).into()
+            }
+            // Over the whole screen, the way back; in a window, its title bar has the buttons.
+            None => match self.away.iter().find(|away| away.part == Part::Viewer && away.full_screen) {
+                Some(away) => {
+                    let leave = button(icon(Icon::LeaveFullScreen, POP_OUT_ICON_SIZE, theme::TEXT_DIM))
+                        .padding(POP_OUT_PADDING)
+                        .style(theme::quiet)
+                        .on_press(Message::FullScreenToggled(away.window));
+                    container(hint(leave, "Leave full screen (Esc)")).align_right(Fill).into()
+                }
+                None => space().width(Fill).into(),
+            },
         };
         let bar = row![container(time).width(Fill).clip(true), buttons, end]
             .spacing(ROW_SPACING)
@@ -1009,14 +1030,14 @@ impl App {
         if self.timeline_window() != self.main_window {
             return None;
         }
-        let label = container(ui_text(self.media_name(&drag.asset.media)).font(theme::small_font()))
+        let label = container(ui_text(self.dragged_words(&drag.asset)).font(theme::small_font()))
             .padding([4, 8])
             .style(theme::card);
         Some(placed(label.into(), (drag.at.x + 14.0).max(0.0), (drag.at.y + 14.0).max(0.0)))
     }
 
     /// What media is called: as in the project, or by its file.
-    fn media_name(&self, media: &TimelineMedia) -> String {
+    pub(super) fn media_name(&self, media: &TimelineMedia) -> String {
         if !media.name.is_empty() {
             return media.name.clone();
         }
@@ -1025,105 +1046,6 @@ impl App {
             (None, Some(nested)) => nested.timeline.name.clone(),
             (None, None) => "Missing file".to_string(),
         }
-    }
-
-    /// What has been imported, and whatever else clips play, each once. Dragged onto the
-    /// timeline, or double-clicked, one is put there; pressing one selects the clips that use it.
-    fn media_list(&self) -> Element<'_, Message> {
-        let timeline = self.history.timeline();
-        let mut media: Vec<(Asset, Vec<ClipId>)> =
-            timeline.assets().iter().map(|asset| (asset.clone(), Vec::new())).collect();
-        let imported = media.len();
-        for track in timeline.tracks() {
-            for (_, item) in track.placed() {
-                let Item::Clip(clip) = item else {
-                    continue;
-                };
-                // Words are no media file.
-                if clip.media.title.is_some() {
-                    continue;
-                }
-                match media.iter_mut().find(|seen| seen.0.is_same(&clip.media)) {
-                    Some((_, clips)) => clips.push(clip.id),
-                    None => {
-                        let sound = track.kind == TrackKind::Audio;
-                        media.push((Asset { media: clip.media.clone(), sound }, vec![clip.id]));
-                    }
-                }
-            }
-        }
-        let import = button(labelled(Icon::Import, "Import", theme::on_accent()))
-            .style(theme::primary)
-            .on_press(Message::AddRequested);
-        let nothing_yet = media.is_empty();
-        let entries = media.into_iter().enumerate().map(|(index, (asset, clips))| {
-            let media = &asset.media;
-            let (kind, which) = if media.is_inside() {
-                ("Compound clip", Icon::Compound)
-            } else if media.is_project() {
-                ("Project", Icon::Project)
-            } else {
-                if asset.sound { ("Sound", Icon::Mute) } else { ("Video", Icon::MediaFile) }
-            };
-            let length = media
-                .available
-                .map(|available| format!(", {}", timecode(available.duration, media.rate)))
-                .unwrap_or_default();
-            let used = match clips.len() {
-                0 => ", not used".to_string(),
-                1 => String::new(),
-                count => format!(", used {count} times"),
-            };
-            let name = self.media_name(media);
-            let entry = column![
-                one_line(name),
-                container(
-                    ui_text(format!("{kind}{length}{used}"))
-                        .font(theme::small_font())
-                        .wrapping(text::Wrapping::None),
-                )
-                .clip(true)
-                .style(|_| container::Style {
-                    text_color: Some(theme::TEXT_DIM),
-                    ..container::Style::default()
-                }),
-            ]
-            .spacing(2);
-            let entry = row![icon(which, ENTRY_ICON_SIZE, theme::TEXT_DIM), entry]
-                .spacing(BAR_PADDING)
-                .align_y(Center);
-            let removable = index < imported && clips.is_empty();
-            let entry = button(entry)
-                .width(Fill)
-                .style(theme::quiet)
-                .on_down(Message::AssetGrabbed(asset.clone()))
-                .on_press(Message::AssetClicked(asset, clips));
-            if !removable {
-                return entry.into();
-            }
-            let remove = icon_button(Icon::Delete, theme::TEXT_DIM)
-                .style(theme::quiet)
-                .on_press(Message::AssetRemoved(index));
-            row![entry, hint(remove, "Remove from the project (the file stays)")].align_y(Center).into()
-        });
-        let list = Column::with_children(entries).spacing(2);
-        let body: Element<'_, Message> = if nothing_yet {
-            ui_text("Import files, or drop them here. Then drag them onto the timeline.")
-                .font(theme::small_font())
-                .color(theme::TEXT_DIM)
-                .into()
-        } else {
-            scrollable(list).height(Fill).into()
-        };
-        let panel = column![import, body]
-            .spacing(PANEL_PADDING)
-            .padding(PANEL_PADDING)
-            .height(Fill);
-        // Lit up while files are held over the window: let go, they are imported.
-        let light = self.files_over.then(|| {
-            container(space().width(Fill).height(Fill)).style(theme::drop_zone)
-        });
-        stack![panel].push(light).width(Fill).height(Fill).into()
     }
 
     /// The panel right of the viewer: the selected clip, the selected clips, or the project.
@@ -3207,6 +3129,12 @@ pub(crate) fn labelled<'a>(which: Icon, words: &'a str, ink: Color) -> Element<'
 /// A button with an icon and these words on it.
 pub(crate) fn labelled_width(words: &str) -> f32 {
     ICON_SIZE + ICON_GAP + button_width(words)
+}
+
+/// A button on the play bar.
+fn transport_button<'a>(which: Icon, ink: Color) -> crate::motion::Button<'a, Message> {
+    button(icon(which, ICON_SIZE * TRANSPORT_SCALE, ink))
+        .padding(crate::icons::ICON_PADDING * TRANSPORT_SCALE)
 }
 
 /// A button with nothing on it but an icon in `ink`.
