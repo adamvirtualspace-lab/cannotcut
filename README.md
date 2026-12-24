@@ -56,6 +56,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Pick the canvas (16:9, 9:16, 4:5, 1:1 or any size) and scale landscape clips to fill a portrait film; they stay sharp
 - Export to MP4, up to 4K
 - Save projects as `.otio` files, which other editors can open too
+- Go back to a recent project from *Menu → Recent projects*
 
 **Let an AI agent edit**
 - Claude Code, opencode or any MCP client can add clips, sound files and text, trim, grade, animate, add transitions and keyframes, look at frames, and export (see [below](#let-an-ai-agent-edit))

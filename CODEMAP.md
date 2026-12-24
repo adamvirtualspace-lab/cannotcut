@@ -136,7 +136,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | `motion.rs` | 951 | `Tween`, `Glide`, the app's `Button` with its splash, `Wipe`. |
 | `theme.rs` | 612 | Colours, fonts, button styles, UI scale. |
 | `appearance.rs`, `about.rs`, `sound_output.rs` | 203, 158, 312 | Those dialogs. |
-| `settings.rs` | 269 | `settings.json`. |
+| `settings.rs` | 380 | `settings.json`: sound, look, layout, export, media view, recent projects (`remember_project` when one is opened or saved; listed by `recent_menu` in `panels.rs`). |
 | `icons.rs` | 108 | `Icon`: Tabler SVGs in `icons/`. |
 | `frame_meter.rs` | 180 | How smoothly the window draws (`CANNOTCUT_FRAME_LOG`). |
 | `web_search.rs` | 142 | Opens a web search, for missing fonts. |

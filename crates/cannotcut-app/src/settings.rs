@@ -4,7 +4,7 @@
 //! elsewhere.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use cannotcut_export::{Options as ExportOptions, Quality, Resolution};
@@ -19,6 +19,9 @@ const SOUND_DELAYS: &str = "sound_delay_ms";
 const SOUND_OUTPUT: &str = "sound_output";
 const EXPORT: &str = "export";
 const LAYOUT: &str = "layout";
+const RECENT: &str = "recent_projects";
+/// How many projects are remembered.
+const MOST_RECENT: usize = 10;
 const MEDIA_LOOK: &str = "media_panel";
 const APPEARANCE: &str = "appearance";
 const TRANSITIONS: &str = "transition_presets";
@@ -60,6 +63,8 @@ pub struct Settings {
     pub layout: Layout,
     /// The accent colour and fonts chosen; as they start, unless chosen.
     pub look: Look,
+    /// The projects opened or saved last, the latest first.
+    pub recent: Vec<PathBuf>,
     /// How the Media tab lists what it has.
     pub media_look: MediaLook,
     /// Ways in kept under names of the user's own, in the order they were kept.
@@ -113,6 +118,10 @@ impl Settings {
             if let Some(motion) = appearance.get("motion").and_then(Value::as_bool) {
                 settings.look.motion = motion;
             }
+        }
+        if let Some(Value::Array(recent)) = saved.get(RECENT) {
+            let paths = recent.iter().filter_map(Value::as_str).map(PathBuf::from);
+            settings.recent = paths.take(MOST_RECENT).collect();
         }
         if let Some(look) = saved.get(MEDIA_LOOK) {
             let key = |name: &str| look.get(name).and_then(Value::as_str);
@@ -175,6 +184,27 @@ impl Settings {
                 "motion": self.look.motion,
             }),
         );
+    }
+
+    /// Puts a project first among the recent ones, once, and keeps them in the file.
+    pub fn remember_project(&mut self, path: &Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        if self.recent.first() == Some(&path) {
+            return;
+        }
+        put_first(&mut self.recent, path);
+        self.save_recent();
+    }
+
+    /// Takes a project off the recent ones, and keeps them in the file.
+    pub fn forget_project(&mut self, path: &Path) {
+        self.recent.retain(|kept| kept != path);
+        self.save_recent();
+    }
+
+    pub fn save_recent(&self) {
+        let paths: Vec<_> = self.recent.iter().map(|path| path.to_string_lossy()).collect();
+        save(RECENT, json!(paths));
     }
 
     /// Keeps how the Media tab lists what it has in the file.
@@ -240,6 +270,17 @@ impl Settings {
     }
 }
 
+/// Puts `path` first, taking it from where it was; on Windows capitals make no other file.
+fn put_first(recent: &mut Vec<PathBuf>, path: PathBuf) {
+    let same = |path: &Path| match cfg!(windows) {
+        true => path.to_string_lossy().to_lowercase(),
+        false => path.to_string_lossy().into_owned(),
+    };
+    recent.retain(|kept| same(kept) != same(&path));
+    recent.insert(0, path);
+    recent.truncate(MOST_RECENT);
+}
+
 /// Puts `value` in the file under `key`. Whatever else it holds stays as it is. Returns at
 /// once; the file is written on a thread of its own.
 fn save(key: &'static str, value: Value) {
@@ -291,4 +332,22 @@ fn read() -> Option<Map<String, Value>> {
 
 fn path() -> Option<PathBuf> {
     Some(cannotcut_control::settings_folder()?.join(FILE))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_project_opened_again_moves_to_the_front_and_the_oldest_are_forgotten() {
+        let mut recent = Vec::new();
+        for number in 0..12 {
+            put_first(&mut recent, PathBuf::from(format!("film{number}.otio")));
+        }
+        assert_eq!(recent.len(), MOST_RECENT);
+        assert_eq!(recent[0], PathBuf::from("film11.otio"));
+        put_first(&mut recent, PathBuf::from("film5.otio"));
+        assert_eq!(recent.len(), MOST_RECENT);
+        assert_eq!(recent[..2], [PathBuf::from("film5.otio"), PathBuf::from("film11.otio")]);
+    }
 }

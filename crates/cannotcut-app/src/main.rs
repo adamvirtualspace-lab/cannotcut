@@ -139,6 +139,8 @@ const EXPORT_SPACING: f32 = 8.0;
 const ROW_SPACING: f32 = 12.0;
 /// The button that opens a row's menu of the controls with no room in it.
 const MENU_WIDTH: f32 = 200.0;
+/// The menu while it lists the recent projects, with where each one is.
+const RECENT_WIDTH: f32 = 340.0;
 /// Between a row and its menu.
 const MENU_GAP: f32 = 4.0;
 /// The most of the window's height the timeline panel takes, however many tracks there are.
@@ -346,6 +348,10 @@ enum Message {
     /// Start an empty project in place of this one.
     NewRequested,
     OpenRequested,
+    /// The menu shows the recent projects, or what it did before.
+    RecentShown(bool),
+    RecentChosen(PathBuf),
+    RecentCleared,
     ProjectChosen(Option<PathBuf>),
     ProjectLoaded(Result<(PathBuf, Timeline), String>),
     SaveRequested,
@@ -727,6 +733,8 @@ enum Leave {
     New,
     /// Opening another project.
     Open,
+    /// Opening the project in `App::recent_wanted`, picked from the recent ones.
+    Recent,
     /// Closing the window, which ends the app.
     Close,
 }
@@ -1027,6 +1035,9 @@ struct App {
     /// Media dragged from the media panel towards the timeline.
     asset_drag: Option<AssetDrag>,
     media_facts: MediaFacts,
+    /// The open menu lists the recent projects.
+    menu_recent: bool,
+    recent_wanted: Option<PathBuf>,
     /// The folder the Media tab shows; gone from the project, the one it was in shows.
     media_folder: String,
     /// The folder media is being dragged over.
@@ -1372,6 +1383,8 @@ impl App {
             asset_drag: None,
             asset_clicked: None,
             media_facts: MediaFacts::default(),
+            menu_recent: false,
+            recent_wanted: None,
             media_folder: String::new(),
             folder_over: None,
             media_picked: Vec::new(),
@@ -1542,6 +1555,9 @@ impl App {
         self.nest_step += 1;
         self.project_folder = path.as_deref().and_then(Path::parent).map(Path::to_path_buf);
         self.project_path = path;
+        if let Some(path) = &self.project_path {
+            self.settings.remember_project(path);
+        }
         self.selected.clear();
         self.compound_dialog = false;
         self.selecting = false;
@@ -1715,6 +1731,10 @@ impl App {
                 task
             }
             Some(Leave::Open) => ask(self.main_window, pick_project, Message::ProjectChosen),
+            Some(Leave::Recent) => match self.recent_wanted.take() {
+                Some(path) => Task::perform(load_project(path), Message::ProjectLoaded),
+                None => Task::none(),
+            },
             Some(Leave::Close) => {
                 if std::mem::take(&mut self.layout_moved) {
                     self.keep_layout();
@@ -2569,6 +2589,23 @@ impl App {
             },
             Message::NewRequested => return self.ask_to_leave(Leave::New),
             Message::OpenRequested => return self.ask_to_leave(Leave::Open),
+            Message::RecentShown(shown) => self.menu_recent = shown,
+            Message::RecentChosen(path) => {
+                // Moved or deleted since: it is no use on the list.
+                if !path.is_file() {
+                    self.notice = Some(format!("{} is not there any more", path.display()));
+                    self.settings.forget_project(&path);
+                    return Task::none();
+                }
+                if !self.leave_saving {
+                    self.recent_wanted = Some(path);
+                }
+                return self.ask_to_leave(Leave::Recent);
+            }
+            Message::RecentCleared => {
+                self.settings.recent.clear();
+                self.settings.save_recent();
+            }
             Message::CloseRequested(window) if window == self.main_window => {
                 return self.ask_to_leave(Leave::Close);
             }
@@ -2595,10 +2632,16 @@ impl App {
             Message::LeaveDiscard => return self.leave(),
             Message::LeaveCancel => self.leaving = None,
             Message::SelectToggled => self.selecting = !self.selecting,
-            Message::MoreOpened(bar) => self.more = Some(bar),
+            Message::MoreOpened(bar) => {
+                self.more = Some(bar);
+                self.menu_recent = false;
+            }
             Message::MoreClosed => self.more = None,
             Message::FromMenu(message) => {
-                self.more = None;
+                // Turning to another page of the menu leaves it open.
+                if !matches!(*message, Message::RecentShown(_)) {
+                    self.more = None;
+                }
                 return self.update(*message);
             }
             Message::MediaTabChosen(tab) => self.media_tab = tab,
@@ -4749,6 +4792,10 @@ impl App {
     fn project_saved(&mut self, saved: SavedProject) {
         let folder = saved.path.parent().map(Path::to_path_buf);
         let shown = self.parents.len();
+        // The film itself, not a project inside it.
+        if saved.level == 0 {
+            self.settings.remember_project(&saved.path);
+        }
         if saved.level == shown {
             self.unchanged = saved.timeline;
             self.project_path = Some(saved.path);
@@ -6016,7 +6063,7 @@ impl App {
     fn leave_dialog(&self, leave: Leave) -> Element<'_, Message> {
         let title = match leave {
             Leave::New => "Save changes before starting a new project?",
-            Leave::Open => "Save changes before opening another project?",
+            Leave::Open | Leave::Recent => "Save changes before opening another project?",
             Leave::Close => "Save changes before closing?",
         };
         let names: Vec<String> = self

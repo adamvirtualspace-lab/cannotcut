@@ -365,10 +365,11 @@ impl App {
                     left: GUTTER + BAR_PADDING,
                     ..Padding::ZERO
                 };
-                Some((self.main_menu(), place, false))
+                let page = if self.menu_recent { self.recent_menu() } else { more_menu(self.main_menu()) };
+                Some((page, place, false))
             }
             Some(Bar::Tools) if !tools_menu.is_empty() => {
-                Some((tools_menu, tools_menu_place, tools_menu_from_bottom))
+                Some((more_menu(tools_menu), tools_menu_place, tools_menu_from_bottom))
             }
             _ => None,
         };
@@ -377,7 +378,7 @@ impl App {
             // back into that edge when it closes. Closing, it no longer answers the pointer.
             let open = self.more.is_some();
             let edge = if from_bottom { Edge::Bottom } else { Edge::Top };
-            let shown = wipe(more_menu(entries), self.menu_in.value(now), edge, open);
+            let shown = wipe(entries, self.menu_in.value(now), edge, open);
             let placed = container(shown).padding(place);
             let placed = if from_bottom {
                 placed.align_bottom(Fill)
@@ -727,11 +728,42 @@ impl App {
         fit(controls, room, ROW_SPACING, nothing(), 0.0, 0)
     }
 
+    /// The menu turned to the recent projects: each by its name, over the folder it is in.
+    fn recent_menu(&self) -> Element<'_, Message> {
+        let does = |message| Message::FromMenu(Box::new(message));
+        let entry = |words, message| {
+            button(ui_text(words)).width(Fill).style(theme::quiet).on_press(does(message))
+        };
+        let mut entries = column![entry("\u{2039}  Menu", Message::RecentShown(false)), rule()].spacing(2);
+        for path in &self.settings.recent {
+            let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            let folder = path.parent().unwrap_or(path).to_string_lossy().into_owned();
+            let folder = ui_text(folder)
+                .size(theme::text_size(11.0))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .wrapping(text::Wrapping::None);
+            let words = column![one_line(name), container(folder).clip(true)].spacing(1);
+            entries = entries.push(
+                button(words)
+                    .width(Fill)
+                    .style(theme::quiet)
+                    .on_press(does(Message::RecentChosen(path.clone()))),
+            );
+        }
+        let entries = entries.push(rule()).push(entry("Clear the list", Message::RecentCleared));
+        container(scrollable(entries)).padding(6).width(RECENT_WIDTH).style(theme::card).into()
+    }
+
     /// What the main menu offers.
     fn main_menu(&self) -> Vec<(String, Option<Message>)> {
         vec![
             ("New project".to_string(), Some(Message::NewRequested)),
             ("Open...".to_string(), Some(Message::OpenRequested)),
+            (
+                "Recent projects  \u{203a}".to_string(),
+                (!self.settings.recent.is_empty()).then_some(Message::RecentShown(true)),
+            ),
             ("Save".to_string(), Some(Message::SaveRequested)),
             ("Import...".to_string(), Some(Message::AddRequested)),
             ("Reset panel layout".to_string(), Some(Message::DockReset)),
