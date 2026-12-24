@@ -121,17 +121,19 @@ pub(crate) enum MediaTab {
     #[default]
     Media,
     Text,
+    Shapes,
     Transitions,
     Effects,
 }
 
 impl MediaTab {
-    const ALL: [MediaTab; 4] = [Self::Media, Self::Text, Self::Transitions, Self::Effects];
+    const ALL: [MediaTab; 5] = [Self::Media, Self::Text, Self::Shapes, Self::Transitions, Self::Effects];
 
     fn name(self) -> &'static str {
         match self {
             Self::Media => "Media",
             Self::Text => "Text",
+            Self::Shapes => "Shapes",
             Self::Transitions => "Transitions",
             Self::Effects => "Effects",
         }
@@ -141,6 +143,7 @@ impl MediaTab {
         match self {
             Self::Media => Icon::MediaFile,
             Self::Text => Icon::Text,
+            Self::Shapes => Icon::Shape,
             Self::Transitions => Icon::Transitions,
             Self::Effects => Icon::Effects,
         }
@@ -1103,6 +1106,7 @@ impl App {
         match self.media_tab {
             MediaTab::Media => self.media_list(),
             MediaTab::Text => self.text_list(),
+            MediaTab::Shapes => self.shape_list(),
             MediaTab::Transitions => self.transition_list(),
             MediaTab::Effects => self.look_list(),
         }
@@ -1577,6 +1581,19 @@ impl App {
         let add = button(labelled(Icon::Text, "Add text", theme::on_accent()))
             .style(theme::primary)
             .on_press(Message::TextAdded);
+        let about = "Puts words over the picture at the playhead. Select the text clip to \
+            change its words, face, size and colour; place it with Transform.";
+        column![
+            add,
+            ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
+        ]
+        .spacing(PANEL_PADDING)
+        .padding(PANEL_PADDING)
+        .into()
+    }
+
+    /// The Shapes tab: putting a box in at the playhead.
+    fn shape_list(&self) -> Element<'_, Message> {
         let shape = |which: Icon, words: &'static str, plate: Plate| {
             button(labelled(which, words, theme::ON_BUTTON)).on_press(Message::ShapeAdded(plate)).into()
         };
@@ -1592,18 +1609,12 @@ impl App {
         .spacing(8)
         .wrap()
         .vertical_spacing(8);
-        let about_shapes = "Covers something in the picture, or goes behind text. Its size, colour \
+        let about = "Covers something in the picture, or goes behind text. Its size, colour \
             and the roundness of each corner are in Details; drag it into place in the viewer. It \
             goes right above the main track: move it up to cover more.";
-        let about = "Puts words over the picture at the playhead. Select the text clip to \
-            change its words, face, size and colour; place it with Transform.";
         column![
-            add,
-            ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
-            rule(),
-            section("Shapes".to_string()),
             shapes,
-            ui_text(about_shapes).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
+            ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
         ]
         .spacing(PANEL_PADDING)
         .padding(PANEL_PADDING)
