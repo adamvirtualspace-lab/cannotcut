@@ -32,6 +32,7 @@ impl Drop for Folder {
 
 fn write_clip(path: &Path) {
     let film = FilmFormat {
+        frames: 10_000,
         width: 320,
         height: 240,
         rate: (30, 1),

@@ -72,7 +72,9 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `lib.rs` | 633 | `Scrubber` (`open`, `request`, `set_output`, `set_max_preview`, `set_playing`, `rest`): a decode thread per open file; the latest request wins. `Event`, `ClipInfo`, `Picture`, `Pixels`. |
 | `session.rs` | 888 | `Session`: one open video. Seeking, stepping, hardware decoding (`Device`, `DecoderSource`), `PictureCache`. `video_stream` picks the pictures to show and passes over cover art. |
 | `gate.rs` | 117 | `Gate`: how many files may be opening or closing at once. |
-| `spread.rs` | 58 | `spread`: rows of a picture shared between threads. |
+| `spread.rs` | 210 | `spread`: rows of a picture shared between threads, which are kept and shared by all (`Workers`); `give_way`: run below other programs. |
+| `resize.rs` | 125 | `Resizer`: pictures to another size and format (swscale, on several threads). |
+| `timing.rs` | 90 | `timed`, `report`: where an export's time goes, with `CANNOTCUT_EXPORT_TIMES` set. |
 | `audio.rs` | 411 | `AudioReader` (stereo f32 at any rate, from any sample), `Waveform` (peaks for drawing). |
 | `export.rs` | 1670 | `probe` → `MediaFacts` (what a file holds; works for sound alone), `picture_size`, `ClipReader` (full-size sequential decode), `FilmPicture` (`lay_over`, `adjust`, `recolor`, `paint`), `FilmWriter` (H.264 + AAC in MP4). |
 
@@ -86,12 +88,13 @@ seeking), `frame_dump`, `memory_probe`, `waveform_time`.
 | `lib.rs` | 771 | `Player` (`play`, `replace`, `stop`, `position`, `choose`): a thread feeding the sound card through a ring; `position` is the playback clock. `output_devices`, `Status`. |
 | `mixer.rs` | 273 | `Mixer`: `Timeline::sounds` mixed into blocks of samples, for playing and for export. |
 | `sync.rs` | 192 | `Tone` and `Listener`: measuring how late an output is heard. |
+| `vocals.rs` | 270 | `Splitter`: takes the voice out of a song or leaves it alone (`Vocals`, a clip's setting), by what the channels share, frequency by frequency. |
 
 ## cannotcut-export/src
 
 | File | Lines | Holds |
 |---|---|---|
-| `lib.rs` | 650 | `Export::start` → `Event`s, `still` (one frame, for agents), `Composer` (draws a frame from its shots). |
+| `lib.rs` | 650 | `Export::start` → `Event`s, `still` (one frame, for agents), `Gatherer` (reads a frame's clips), `grade_shots`, `Composer` (lays the frame together). |
 | `choices.rs` | 195 | `Options`, `Resolution`, `Quality`. |
 | `title.rs` | 579 | `draw_title`, `draw_posed_title`, wrapping. |
 | `fonts.rs` | 289 | Shipped and installed fonts, and fallbacks for missing characters. |
@@ -184,9 +187,13 @@ what comes after the next cut.
 into a window of its own (`Away` with `visiting`) over the screen, and
 `put_back` returns it when left.
 
-**Exporting.** `Export::start` → `make`: a thread draws frames with `Composer`
-while this one encodes them and mixes the sound. The film is written as
-`<name>.exporting` and renamed when whole.
+**Exporting.** `Export::start` → `make`, in stages at work at once, each a frame or
+two behind the one before: `Gatherer` reads the clips, `grade_shots` changes their
+colours, `Composer` lays the frame together, and this thread encodes it and mixes
+the sound. The film is written as `<name>.exporting` and renamed when whole; room
+for its index is kept at the front (`index_room`). To find what is slow: the
+`export_part` example times some seconds of a project; `stills` draws frames to
+compare two versions by.
 
 **Stepping into a nested project.** `step_inside` puts the outer project on
 `App.parents`; `step_out` saves a linked project's file, or folds an inside one

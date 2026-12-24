@@ -191,6 +191,32 @@ impl Media {
     }
 }
 
+/// What is heard of a clip's sound: all of it, or with the voice taken out or left alone, as
+/// far as it can be told from the rest (see the audio crate).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Vocals {
+    #[default]
+    Keep,
+    Remove,
+    Only,
+}
+
+impl Vocals {
+    pub const ALL: [Self; 3] = [Self::Keep, Self::Remove, Self::Only];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Keep => "keep",
+            Self::Remove => "remove",
+            Self::Only => "only",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|vocals| vocals.key() == key)
+    }
+}
+
 /// Media a project has at hand, whether or not a clip plays it: what the media panel lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asset {
@@ -352,6 +378,8 @@ pub struct Clip {
     /// what is under it; off, its pictures cover whole. Media without alpha covers whole
     /// either way.
     pub transparency: bool,
+    /// Whether the voice in its sound is heard, and the rest.
+    pub vocals: Vocals,
     pub extras: Extras,
 }
 

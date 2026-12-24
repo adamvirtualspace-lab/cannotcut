@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::Error;
 use crate::model::{
-    Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind, VolumeProperty,
+    Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind, Vocals, VolumeProperty,
 };
 use crate::transform::{Framing, Transform};
 use crate::animate::Pose;
@@ -526,6 +526,7 @@ impl Timeline {
                     gain: if clip.volume_keys.is_empty() { clip.volume } else { 1.0 },
                     swells: own_swells().collect(),
                     speed,
+                    vocals: clip.vocals,
                 }),
                 Some(nested) => {
                     // Inner samples heard over the clip, and back to this timeline's.
@@ -558,6 +559,8 @@ impl Timeline {
                             gain: inner.gain * own,
                             swells,
                             speed: inner.speed * speed,
+                            // Set outside, it holds for all inside that is heard whole.
+                            vocals: if inner.vocals == Vocals::Keep { clip.vocals } else { inner.vocals },
                         });
                     }
                 }
@@ -743,6 +746,8 @@ pub struct Sound {
     /// Media samples heard for each timeline sample: the speeds of the clips it is heard
     /// through, multiplied.
     pub speed: f64,
+    /// What of it is heard, besides.
+    pub vocals: Vocals,
 }
 
 /// A volume that changes: how loud at chosen samples of the timeline, in order, and on the line

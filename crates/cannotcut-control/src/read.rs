@@ -142,6 +142,7 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     value["source_start"] = json!(clip.source_start);
     value["speed"] = json!(clip.speed);
     value["volume"] = json!(clip.volume);
+    value["vocals"] = json!(clip.vocals.key());
     value["transparency"] = json!(clip.transparency);
     value["enabled"] = json!(clip.enabled);
     value["transform"] = clip.transform.value();

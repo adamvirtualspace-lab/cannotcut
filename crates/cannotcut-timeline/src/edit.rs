@@ -7,7 +7,7 @@ use std::sync::Arc;
 use crate::Grade;
 use crate::model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MAX_FRAMES, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
-    VolumeProperty, is_in_folder, new_id, parent_folder, tidy_folder,
+    Vocals, VolumeProperty, is_in_folder, new_id, parent_folder, tidy_folder,
 };
 use crate::nest::Projects;
 use crate::animate::{TextAnimation, TextProperty};
@@ -101,6 +101,11 @@ pub enum Edit {
     SetTransparency {
         clip: ClipId,
         on: bool,
+    },
+    /// Takes the voice out of a clip's sound, or leaves it alone (see [`Vocals`]).
+    SetVocals {
+        clip: ClipId,
+        vocals: Vocals,
     },
     /// Sets how loud a clip's sound plays: 1 as recorded, 0 silent.
     SetVolume {
@@ -241,6 +246,7 @@ impl Edit {
             Self::Move { .. } => "Move",
             Self::Cross { .. } => "Crossfade",
             Self::SetVolume { .. } => "Volume",
+            Self::SetVocals { .. } => "Vocals",
             Self::SetTransparency { on: true, .. } => "Use transparency",
             Self::SetTransparency { on: false, .. } => "Ignore transparency",
             Self::SetMuted { muted: true, .. } => "Mute",
@@ -449,6 +455,7 @@ impl Timeline {
                     animation: TextAnimation::NONE,
                     animation_keys: Keyframes::default(),
                     transparency: true,
+                    vocals: Vocals::Keep,
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -538,6 +545,13 @@ impl Timeline {
                 let (track, index) = self.locate(*clip)?;
                 if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
                     clip.volume = *volume;
+                }
+                Ok(None)
+            }
+            Edit::SetVocals { clip, vocals } => {
+                let (track, index) = self.locate(*clip)?;
+                if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                    clip.vocals = *vocals;
                 }
                 Ok(None)
             }
@@ -807,6 +821,7 @@ impl Timeline {
                     animation: TextAnimation::NONE,
                     animation_keys: Keyframes::default(),
                     transparency: true,
+                    vocals: Vocals::Keep,
                     extras: Extras::default(),
                 };
                 let id = clip.id;

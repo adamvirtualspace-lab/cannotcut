@@ -31,7 +31,7 @@ pub use grade::{
 };
 pub use model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MOST_VOLUME, Media, Rate, SPEEDS, Timeline, Track,
-    TrackKind, VolumeProperty, FOLDER_SEPARATOR, is_in_folder, parent_folder,
+    TrackKind, VolumeProperty, FOLDER_SEPARATOR, Vocals, is_in_folder, parent_folder,
 };
 pub use nest::{Nested, Projects, Shot, Sound, Swell, frame_to_sample};
 pub use transform::{Affine, Framing, Key, Keyed, Keyframes, Property, Transform, transform_at};

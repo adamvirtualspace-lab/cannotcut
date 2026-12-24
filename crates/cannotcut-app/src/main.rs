@@ -42,7 +42,7 @@ use cannotcut_timeline::{
     Affine, Asset, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Title, TitleFont, TrackKind,
     Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
-    CANVAS_SIDES, MOST_VOLUME, Transition, VolumeProperty,
+    CANVAS_SIDES, MOST_VOLUME, Transition, Vocals, VolumeProperty,
 };
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
@@ -456,6 +456,8 @@ enum Message {
     AddTrack,
     /// Silence a track, or let it be heard again.
     ToggleMute(usize),
+    /// What is heard of the selected clip's sound.
+    VocalsChosen(ClipId, Vocals),
     /// A track's clips made to keep together, or to go where they are put.
     ToggleMagnetic(usize),
     /// The volume slider of the selected clip is being dragged.
@@ -3258,6 +3260,9 @@ impl App {
                 if let Some(magnetic) = magnetic {
                     return self.edit(&Edit::SetMagnetic { track, magnetic });
                 }
+            }
+            Message::VocalsChosen(clip, vocals) => {
+                return self.sound_edit(&Edit::SetVocals { clip, vocals });
             }
             Message::ToggleMute(track) => {
                 let muted = self.history.timeline().track(track).map(|track| !track.muted);

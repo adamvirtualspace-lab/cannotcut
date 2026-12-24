@@ -208,6 +208,7 @@ fn build() -> Value {
             json!({
                 "clip": clip(),
                 "volume": number("0 silent, 1 as recorded, 2 twice as loud, up to 4. To change it over the clip (fades, music under talk) use set_keyframe with property \"volume\""),
+                "vocals": one_of(&["keep", "remove", "only"], "Takes the singing out of a song, or leaves it alone. Works on stereo music with the voice in the middle; a mono recording is all taken for voice"),
                 "speed": number("0.1 to 10: 2 twice as fast. The clip gets shorter or longer to match"),
                 "transparency": flag("For a video with an alpha channel: true lets what it leaves see-through show what is under it (as it starts), false shows all of its picture"),
                 "text": text("A text clip's words"),

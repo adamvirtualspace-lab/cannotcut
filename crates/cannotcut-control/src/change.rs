@@ -6,7 +6,7 @@ use cannotcut_timeline::{
     CANVAS_SIDES, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME,
     NewClip, Placement, Property, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
     TextAnimation, TextProperty, Timeline, Title, TitleFont, ToneCurve, Track, TrackKind,
-    Transform, Transition, VolumeProperty, Unit, Order, Curve, Field, presets, text_presets,
+    Transform, Transition, Vocals, VolumeProperty, Unit, Order, Curve, Field, presets, text_presets,
 };
 use serde_json::{Map, Value, json};
 
@@ -349,6 +349,10 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         }
         edits.push(Edit::SetSpeed { clip: clip.id, speed });
     }
+    if let Some(name) = args.text("vocals")? {
+        let vocals = Vocals::from_key(name).ok_or("vocals must be keep, remove or only")?;
+        edits.push(Edit::SetVocals { clip: clip.id, vocals });
+    }
     if let Some(on) = args.flag("transparency")? {
         edits.push(Edit::SetTransparency { clip: clip.id, on });
     }
@@ -360,7 +364,7 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         let (title, _) = titled(title, args)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }
-    one_or_many("Clip", edits, "give at least one of volume, speed, transparency, text, font, size, color, wrap")
+    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, transparency, text, font, size, color, wrap")
 }
 
 /// Refuses changing numbers that go by their keyframes: their own value would not be seen.

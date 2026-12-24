@@ -2433,6 +2433,31 @@ impl App {
                 .font(theme::small_font())
                 .color(theme::TEXT_DIM),
         );
+        let choices = Vocals::ALL.map(|vocals| {
+            let words = match vocals {
+                Vocals::Keep => "Off",
+                Vocals::Remove => "Remove vocals",
+                Vocals::Only => "Vocals only",
+            };
+            button(ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)))
+                .padding([4, 8])
+                .style(if clip.vocals == vocals { theme::on } else { theme::quiet })
+                .on_press(Message::VocalsChosen(clip.id, vocals))
+                .into()
+        });
+        rows = rows
+            .push(rule())
+            .push(section("Vocals".to_string()))
+            .push(Row::with_children(choices).spacing(4).wrap())
+            .push(
+                ui_text(
+                    "For stereo songs with the singer in the middle. Some echo can stay, and \
+                     mono recordings are taken as all voice.",
+                )
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM),
+            );
         rows = rows.push(rule()).push(section("Track".to_string())).push(mute);
         container(rows).padding(PANEL_PADDING).into()
     }

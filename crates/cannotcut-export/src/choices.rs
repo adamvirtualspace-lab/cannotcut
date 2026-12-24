@@ -128,6 +128,9 @@ impl fmt::Display for Quality {
 pub struct Options {
     pub resolution: Resolution,
     pub quality: Quality,
+    /// Only these frames of the project, from the first up to but not with the second; all of
+    /// it when None.
+    pub part: Option<(i64, i64)>,
 }
 
 impl Default for Options {
@@ -135,6 +138,7 @@ impl Default for Options {
         Self {
             resolution: Resolution::Short(1080),
             quality: Quality::Recommended,
+            part: None,
         }
     }
 }

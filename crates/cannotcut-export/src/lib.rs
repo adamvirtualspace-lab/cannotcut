@@ -21,7 +21,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cannotcut_audio::{Mixer, frame_to_sample};
-use cannotcut_media::{CHANNELS, ClipReader, FilmFormat, FilmPicture, FilmWriter, fit, picture_size};
+use cannotcut_media::timing::{self, Work, timed};
+use cannotcut_media::{CHANNELS, give_way, ClipReader, FilmFormat, FilmPicture, FilmWriter, fit, picture_size};
 use cannotcut_timeline::{Affine, ClipId, Drawn, Framing, Grade, Shot, Timeline, Title, shadow_offset};
 
 const SAMPLE_RATE: u32 = 48_000;
@@ -29,6 +30,10 @@ const SAMPLE_RATE: u32 = 48_000;
 const CHUNK: usize = 1024;
 /// Pictures drawn while others are encoded.
 const PICTURES_AHEAD: usize = 2;
+/// Frames whose clips are read, and whose colours are changed, while others are laid together.
+const FRAMES_AHEAD: usize = 2;
+/// Pictures kept to read clips into again.
+const MOST_SPARES: usize = 12;
 /// How often progress is reported.
 const PROGRESS_EVERY: Duration = Duration::from_millis(250);
 /// Clips whose readers are kept open, for timelines that go back and forth between them; and
@@ -132,8 +137,11 @@ fn run(
 ) -> Result<Summary, String> {
     let began = Instant::now();
     let _awake = awake::Awake::keep();
-    let total = timeline.duration();
-    if total == 0 {
+    let whole = timeline.duration();
+    let (from, to) = options.part.unwrap_or((0, whole));
+    let (from, to) = (from.max(0), to.min(whole));
+    let total = to - from;
+    if total <= 0 {
         return Err("there is nothing on the timeline to export".to_string());
     }
     let locate = |shot: &Shot| -> Result<PathBuf, String> {
@@ -157,6 +165,7 @@ fn run(
     let rate = timeline.rate();
     let (width, height) = options.resolution.film_size(source);
     let film = FilmFormat {
+        frames: total,
         width,
         height,
         rate: (rate.num, rate.den),
@@ -168,7 +177,7 @@ fn run(
     let mut partial = path.as_os_str().to_owned();
     partial.push(".exporting");
     let partial = PathBuf::from(partial);
-    let made = make(timeline, folder, &partial, film, cancelled, sink, &locate);
+    let made = make(timeline, folder, &partial, film, (from, to), cancelled, sink, &locate);
     match made {
         Ok(()) => {
             fs::rename(&partial, path).map_err(|error| format!("finish the film: {error}"))?;
@@ -185,11 +194,13 @@ fn run(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make(
     timeline: &Timeline,
     folder: Option<&Path>,
     path: &Path,
     film: FilmFormat,
+    (from, to): (i64, i64),
     cancelled: &AtomicBool,
     sink: &mut dyn FnMut(Event),
     locate: &(dyn Fn(&Shot) -> Result<PathBuf, String> + Sync),
@@ -200,13 +211,15 @@ fn make(
         height: film.height,
         encoder: writer.encoder,
     });
-    let total = timeline.duration();
+    let total = to - from;
     let rate = timeline.rate();
-    let mut mixer = Mixer::new(timeline.clone(), 0, SAMPLE_RATE, folder.map(Path::to_path_buf));
+    let began = Instant::now();
+    let mut mixer = Mixer::new(timeline.clone(), from, SAMPLE_RATE, folder.map(Path::to_path_buf));
     let mut sound = vec![0.0; CHUNK * CHANNELS];
     let mut reported = Instant::now();
-    // Pictures are drawn on a thread of their own while this one encodes those before them.
-    // They go round: drawn, encoded, and back to be drawn into again.
+    // A film is made in stages, each on a thread of its own and a frame or two behind the one
+    // before: clips are read, their colours changed, the frame laid together, and here encoded.
+    // Pictures go round: drawn, encoded, and back to be drawn into again.
     thread::scope(|scope| -> Result<(), String> {
         let (drawn_to, drawn) = mpsc::channel();
         let (empty_to, empty) = mpsc::channel();
@@ -214,38 +227,82 @@ fn make(
             let _ = empty_to.send(writer.spare_picture());
         }
         let like = writer.spare_picture();
-        thread::Builder::new()
-            .name("cannotcut-draw".to_string())
+        let (gathered_to, gathered) = mpsc::sync_channel::<Result<ReadyShots, String>>(FRAMES_AHEAD);
+        let (graded_to, graded) = mpsc::sync_channel::<Result<ReadyShots, String>>(FRAMES_AHEAD);
+        let (used_to, used) = mpsc::channel::<FilmPicture>();
+        let start = |name: &str| {
+            thread::Builder::new().name(format!("cannotcut-{name}"))
+        };
+        let not_started = |error| format!("start drawing: {error}");
+        let gather_like = like.blank_like();
+        // Each stage ends when the one after does, or the export, early or not: their channels
+        // close.
+        start("gather")
             .spawn_scoped(scope, move || {
-                let mut composer = Composer::new(timeline, locate, &like, true);
-                // Either channel ends when the export does, early or not.
-                for (index, mut picture) in (0..total).zip(empty) {
-                    let result = composer.draw(index, &mut picture).map(|()| picture);
+                give_way();
+                let mut gatherer = Gatherer::new(timeline, locate, &gather_like, true);
+                for index in from..to {
+                    used.try_iter().for_each(|picture| gatherer.give_back(picture));
+                    let ready = timed(Work::Gathered, || gatherer.gather(index));
+                    let failed = ready.is_err();
+                    if gathered_to.send(ready).is_err() || failed {
+                        break;
+                    }
+                }
+            })
+            .map_err(not_started)?;
+        start("grade")
+            .spawn_scoped(scope, move || {
+                give_way();
+                let mut tables = GradeTables::default();
+                for (index, mut ready) in (from..to).zip(gathered) {
+                    if let Ok(ready) = &mut ready {
+                        grade_shots(&mut tables, &timeline.shots_at(index), ready);
+                    }
+                    if graded_to.send(ready).is_err() {
+                        break;
+                    }
+                }
+            })
+            .map_err(not_started)?;
+        start("draw")
+            .spawn_scoped(scope, move || {
+                give_way();
+                let mut composer = Composer::new(timeline, &like);
+                for ((index, ready), mut picture) in (from..to).zip(graded).zip(empty) {
+                    let result = ready.map(|mut ready| {
+                        timed(Work::Drawn, || composer.draw(index, &mut picture, &mut ready));
+                        for ready in ready.into_iter().flatten() {
+                            let _ = used_to.send(ready.picture);
+                        }
+                        picture
+                    });
                     let failed = result.is_err();
                     if drawn_to.send(result).is_err() || failed {
                         break;
                     }
                 }
             })
-            .map_err(|error| format!("start drawing: {error}"))?;
+            .map_err(not_started)?;
         for index in 0..total {
             if cancelled.load(Ordering::Relaxed) {
                 return Err("cancelled".to_string());
             }
             let mut picture: FilmPicture =
-                drawn.recv().map_err(|_| "drawing the pictures stopped".to_string())??;
+                timed(Work::Wait, || drawn.recv()).map_err(|_| "drawing the pictures stopped".to_string())??;
             writer.swap_picture(&mut picture).map_err(|error| error.to_string())?;
             let _ = empty_to.send(picture);
-            writer.write_picture(index).map_err(|error| error.to_string())?;
+            timed(Work::Encode, || writer.write_picture(index)).map_err(|error| error.to_string())?;
 
             // The sound up to the end of this frame.
-            let until = frame_to_sample(index + 1, rate, SAMPLE_RATE);
+            let until = frame_to_sample(from + index + 1, rate, SAMPLE_RATE);
             while mixer.position() < until && !mixer.finished() {
                 let wanted = ((until - mixer.position()) as usize).min(CHUNK);
-                let count = mixer.mix(&mut sound[..wanted * CHANNELS]);
-                writer
-                    .write_sound(&sound[..count * CHANNELS])
-                    .map_err(|error| error.to_string())?;
+                timed(Work::Sound, || {
+                    let count = mixer.mix(&mut sound[..wanted * CHANNELS]);
+                    writer.write_sound(&sound[..count * CHANNELS])
+                })
+                .map_err(|error| error.to_string())?;
                 if let Some(problem) = mixer.problem.take() {
                     return Err(problem);
                 }
@@ -262,7 +319,11 @@ fn make(
         Ok(())
     })?;
     sink(Event::Progress { done: total, total });
-    writer.finish().map_err(|error| error.to_string())
+    timed(Work::Encode, || writer.finish()).map_err(|error| error.to_string())?;
+    if timing::kept() {
+        eprint!("{total} frames in {:.1} s\n{}", began.elapsed().as_secs_f64(), timing::report(total));
+    }
+    Ok(())
 }
 
 /// The size to read a clip's pictures at when `framing` shows them larger than they fit inside a
@@ -312,31 +373,200 @@ pub fn still(timeline: &Timeline, folder: Option<&Path>, frame: i64, longest: u3
     let shrink = (longest.max(16) as f32 / source.0.max(source.1).max(1) as f32).min(1.0);
     let size = |side: u32| (side as f32 * shrink).round() as u32;
     let mut picture = FilmPicture::blank(size(source.0), size(source.1));
-    let mut composer = Composer::new(timeline, &locate, &picture, false);
-    composer.draw(frame.clamp(0, (timeline.duration() - 1).max(0)), &mut picture)?;
+    let frame = frame.clamp(0, (timeline.duration() - 1).max(0));
+    let mut ready = Gatherer::new(timeline, &locate, &picture, false).gather(frame)?;
+    grade_shots(&mut GradeTables::default(), &timeline.shots_at(frame), &mut ready);
+    Composer::new(timeline, &picture).draw(frame, &mut picture, &mut ready);
     let (width, height) = picture.size();
     let jpeg = picture.to_jpeg().map_err(|error| error.to_string())?;
     Ok(Still { width, height, jpeg })
 }
 
-/// Draws a timeline's frames into pictures of one size, keeping the clips it reads from open
-/// and the words it has drawn, for the frames after.
-struct Composer<'a> {
+/// A clip's picture as it goes into a frame, before its colour is changed and it is laid there.
+struct Ready {
+    /// Of the film's size, or larger for a clip scaled up, so that it stays sharp.
+    picture: FilmPicture,
+    /// Where in that the clip's picture is; None when it has none.
+    area: Option<[u32; 4]>,
+}
+
+/// What a frame's shots need of their clips, in the shots' order; None for words.
+type ReadyShots = Vec<Option<Ready>>;
+
+/// Whether a frame is a single clip's picture as it comes, which needs no laying over.
+fn is_plain(shots: &[Shot]) -> bool {
+    shots.len() == 1
+        && shots[0].clip.media.title.is_none()
+        && shots[0].framing.is_identity()
+        && shots[0].reveal.is_full()
+}
+
+/// Reads the clips' pictures for a timeline's frames, one frame after another, keeping the
+/// clips open for the frames after.
+struct Gatherer<'a> {
     timeline: &'a Timeline,
-    locate: &'a dyn Fn(&Shot) -> Result<PathBuf, String>,
+    locate: &'a (dyn Fn(&Shot) -> Result<PathBuf, String> + Sync),
     /// Whether clips are decoded on the graphics card where they can be.
     hardware: bool,
     /// By the clips a picture is seen through, the one used last at the end: each clip reads
     /// its media from front to back.
     readers: Vec<(Vec<ClipId>, ClipReader)>,
-    /// Where a layer is drawn before it is laid over the frame's picture.
-    spare: FilmPicture,
-    /// The same for a clip scaled up, larger than the film so that it stays sharp.
-    large: Option<FilmPicture>,
+    /// One like the film's.
+    like: FilmPicture,
+    /// Pictures done with, to read into again.
+    spares: Vec<FilmPicture>,
+}
+
+impl<'a> Gatherer<'a> {
+    fn new(
+        timeline: &'a Timeline,
+        locate: &'a (dyn Fn(&Shot) -> Result<PathBuf, String> + Sync),
+        like: &FilmPicture,
+        hardware: bool,
+    ) -> Self {
+        Self { timeline, locate, hardware, readers: Vec::new(), like: like.blank_like(), spares: Vec::new() }
+    }
+
+    /// Takes back a picture done with.
+    fn give_back(&mut self, picture: FilmPicture) {
+        if self.spares.len() < MOST_SPARES {
+            self.spares.push(picture);
+        }
+    }
+
+    fn spare(&mut self, size: (u32, u32)) -> FilmPicture {
+        match self.spares.iter().position(|spare| spare.size() == size) {
+            Some(place) => self.spares.swap_remove(place),
+            None => self.like.blank_sized(size.0, size.1),
+        }
+    }
+
+    /// The pictures for frame `index`. Clips on top of each other are read at the same time.
+    fn gather(&mut self, index: i64) -> Result<ReadyShots, String> {
+        let timeline = self.timeline;
+        let shots = timeline.shots_at(index);
+        let plain = is_plain(&shots);
+        let film_size = self.like.size();
+        let (locate, hardware) = (self.locate, self.hardware);
+        // Each clip's reader, open already or to be opened, and one picture to start with.
+        let mut jobs = Vec::new();
+        for (place, shot) in shots.iter().enumerate() {
+            if shot.clip.media.title.is_none() {
+                let open = self.readers.iter().position(|(key, _)| *key == shot.key);
+                let reader = open.map(|open| self.readers.remove(open).1);
+                jobs.push((place, shot, reader));
+            }
+        }
+        let opened: Vec<_> = thread::scope(|scope| {
+            let opening: Vec<_> = jobs
+                .into_iter()
+                .map(|(place, shot, reader)| {
+                    let open = move || -> Result<ClipReader, String> {
+                        let path = locate(shot)?;
+                        timed(Work::Open, || ClipReader::open(&path, hardware))
+                            .map_err(|error| format!("{}: {error}", shot.clip.name))
+                    };
+                    let reader = match reader {
+                        Some(reader) => Ok(reader),
+                        None => Err(scope.spawn(open)),
+                    };
+                    (place, shot, reader)
+                })
+                .collect();
+            opening
+                .into_iter()
+                .map(|(place, shot, reader)| {
+                    let reader = reader.or_else(|opening| {
+                        opening.join().unwrap_or_else(|_| Err("opening a clip failed".to_string()))
+                    });
+                    reader.map(|reader| (place, shot, reader))
+                })
+                .collect::<Result<Vec<_>, String>>()
+        })?;
+        let mut jobs = Vec::new();
+        for (place, shot, reader) in opened {
+            let larger = if plain { None } else { larger_than_fitted(&shot.framing, film_size, reader.size()) };
+            let picture = self.spare(larger.unwrap_or(film_size));
+            jobs.push((place, shot, reader, picture));
+        }
+        let read = |shot: &Shot, reader: &mut ClipReader, picture: &mut FilmPicture| {
+            // Past the end of its media a clip shows its last picture.
+            reader
+                .draw_with(shot.media_frame.max(0) as u64, picture, shot.framing.2.see_through)
+                .map_err(|error| format!("{}: {error}", shot.clip.name))?;
+            if plain {
+                // Nothing under it but black: what it leaves see-through shows that.
+                picture.flatten();
+            }
+            Ok::<_, String>(reader.drawn_area())
+        };
+        let mut ready: ReadyShots = shots.iter().map(|_| None).collect();
+        let areas: Vec<Result<Option<[u32; 4]>, String>> = thread::scope(|scope| {
+            // The last on this thread: mostly there is only one.
+            let last = jobs.len().saturating_sub(1);
+            let (others, last) = jobs.split_at_mut(last);
+            let others: Vec<_> = others
+                .iter_mut()
+                .map(|(_, shot, reader, picture)| scope.spawn(|| read(shot, reader, picture)))
+                .collect();
+            let last = last.iter_mut().map(|(_, shot, reader, picture)| read(shot, reader, picture));
+            let last: Vec<_> = last.collect();
+            let others = others.into_iter().map(|other| {
+                other.join().unwrap_or_else(|_| Err("reading a clip failed".to_string()))
+            });
+            others.chain(last).collect()
+        });
+        for ((place, shot, reader, picture), area) in jobs.into_iter().zip(areas) {
+            ready[place] = Some(Ready { picture, area: area? });
+            self.readers.push((shot.key.clone(), reader));
+        }
+        // The one used last is at the end.
+        let open = OPEN_READERS.max(shots.len());
+        let over = self.readers.len().saturating_sub(open);
+        self.readers.drain(..over);
+        Ok(ready)
+    }
+}
+
+/// Changes the colour of a frame's pictures, and applies their filters, worked out here as the
+/// viewer works them on the GPU.
+fn grade_shots(tables: &mut GradeTables, shots: &[Shot], ready: &mut ReadyShots) {
+    if is_plain(shots) {
+        return;
+    }
+    for (shot, ready) in shots.iter().zip(ready) {
+        let grade = shot.framing.1;
+        let Some(Ready { picture, area: Some(area) }) = ready else {
+            continue;
+        };
+        if grade.is_neutral() {
+            continue;
+        }
+        timed(Work::Grade, || {
+            let only_colors = grade.blur_radius(area[3]) < 0.5 && grade.sharpen <= 0.0 && grade.vignette <= 0.0;
+            let table = if only_colors { tables.of(grade) } else { None };
+            if table.is_some_and(|table| picture.recolor(*area, table, &grade.coloring())) {
+                return;
+            }
+            let sharpen = |y: f32, around: f32| grade.sharpened(y, around);
+            picture.adjust(
+                *area,
+                grade.blur_radius(area[3]),
+                (grade.sharpen > 0.0).then_some(&sharpen as &dyn Fn(f32, f32) -> f32),
+                &grade.coloring(),
+                &|x, y| grade.vignette_at(x, y),
+            );
+        });
+    }
+}
+
+/// Lays a timeline's frames together from their clips' pictures and the words it draws, which
+/// it keeps for the frames after.
+struct Composer<'a> {
+    timeline: &'a Timeline,
     /// Text clips' words, drawn once each, with how much of each pixel they cover and, once
     /// asked for, how far each is from the edge of the letters; the one used last at the end.
     titles: Vec<DrawnTitle>,
-    tables: GradeTables,
     film_size: (u32, u32),
     /// Shapes that reveal a picture are drawn in a frame this many times as wide as high.
     aspect: f32,
@@ -346,44 +576,43 @@ struct Composer<'a> {
 
 impl<'a> Composer<'a> {
     /// One drawing pictures like `like`.
-    fn new(
-        timeline: &'a Timeline,
-        locate: &'a dyn Fn(&Shot) -> Result<PathBuf, String>,
-        like: &FilmPicture,
-        hardware: bool,
-    ) -> Self {
+    fn new(timeline: &'a Timeline, like: &FilmPicture) -> Self {
         let film_size = like.size();
         Self {
             timeline,
-            locate,
-            hardware,
-            readers: Vec::new(),
-            spare: like.blank_like(),
-            large: None,
             titles: Vec::new(),
-            tables: GradeTables::default(),
             film_size,
             aspect: film_size.0 as f32 / film_size.1.max(1) as f32,
             pixel: 1.0 / film_size.1.max(1) as f32,
         }
     }
 
-    /// Draws frame `index` into `picture`.
-    fn draw(&mut self, index: i64, picture: &mut FilmPicture) -> Result<(), String> {
+    /// Draws frame `index` into `picture`, from its clips' pictures.
+    fn draw(&mut self, index: i64, picture: &mut FilmPicture, ready: &mut ReadyShots) {
         let timeline = self.timeline;
         let shots = timeline.shots_at(index);
-        // A single picture as it comes is drawn straight into the film's, as before layers.
-        let plain = shots.len() == 1
-            && shots[0].clip.media.title.is_none()
-            && shots[0].framing.is_identity()
-            && shots[0].reveal.is_full();
-        let open = OPEN_READERS.max(shots.len());
-        let (film_size, aspect, pixel) = (self.film_size, self.aspect, self.pixel);
-        if !plain {
-            // Where nothing plays the film is black, and layers go over black.
-            picture.clear();
+        if is_plain(&shots) {
+            // As it is: the one goes in the place of the other.
+            if let Some(Some(ready)) = ready.first_mut() {
+                std::mem::swap(picture, &mut ready.picture);
+            }
+            return;
         }
-        for shot in &shots {
+        let (film_size, aspect, pixel) = (self.film_size, self.aspect, self.pixel);
+        // Where nothing plays the film is black, and layers go over black; unless the lowest
+        // covers all of it anyway.
+        let covered = shots.first().zip(ready.first()).is_some_and(|(shot, ready)| {
+            ready.as_ref().is_some_and(|ready| {
+                shot.framing.is_identity()
+                    && shot.reveal.is_full()
+                    && !ready.picture.is_see_through()
+                    && ready.area == Some([0, 0, film_size.0 & !1, film_size.1 & !1])
+            })
+        });
+        if !covered {
+            timed(Work::Clear, || picture.clear());
+        }
+        for (shot, ready) in shots.iter().zip(ready) {
             let clip = shot.clip;
             if let Some(title) = &clip.media.title {
                 // Words moving by their animators are drawn afresh for each frame; still ones
@@ -392,7 +621,7 @@ impl<'a> Composer<'a> {
                 let mut fresh: Option<DrawnTitle> = None;
                 let entry = match posed {
                     Some(pose) => {
-                        let drawn = draw_posed_title(title, film_size, Some(pose));
+                        let drawn = timed(Work::Words, || draw_posed_title(title, film_size, Some(pose)));
                         let mut drawn_picture = picture.blank_like();
                         let alpha = drawn.alpha.clone();
                         drawn_picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
@@ -406,7 +635,7 @@ impl<'a> Composer<'a> {
                                 titles.push(used);
                             }
                             None => {
-                                let drawn = draw_title(title, film_size);
+                                let drawn = timed(Work::Words, || draw_title(title, film_size));
                                 let mut drawn_picture = picture.blank_like();
                                 let alpha = drawn.alpha.clone();
                                 drawn_picture.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
@@ -431,8 +660,10 @@ impl<'a> Composer<'a> {
                 let styled = shot.framing.2.is_on();
                 let field = styled.then(|| {
                     &*field.get_or_insert_with(|| {
-                        let content = content_box(alpha, width, height);
-                        (signed_distances(alpha, width, height), content)
+                        timed(Work::Distances, || {
+                            let content = content_box(alpha, width, height);
+                            (signed_distances(alpha, width, height), content)
+                        })
                     })
                 });
                 let shape = Shape {
@@ -442,67 +673,16 @@ impl<'a> Composer<'a> {
                     content: field.and_then(|(_, content)| *content),
                 };
                 if styled {
-                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true);
+                    timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true));
                 }
-                picture.lay_over(words, area, corners, opacity, shown, wash);
+                timed(Work::Lay, || picture.lay_over(words, area, corners, opacity, shown, wash));
                 if styled {
-                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false);
+                    timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false));
                 }
                 continue;
             }
-            let readers = &mut self.readers;
-            let reader = match readers.iter().position(|(key, _)| *key == shot.key) {
-                Some(place) => {
-                    let used = readers.remove(place);
-                    readers.push(used);
-                    &mut readers.last_mut().expect("just put back").1
-                }
-                None => {
-                    let reader = ClipReader::open(&(self.locate)(shot)?, self.hardware)
-                        .map_err(|error| format!("{}: {error}", clip.name))?;
-                    readers.push((shot.key.clone(), reader));
-                    while readers.len() > open {
-                        readers.remove(0);
-                    }
-                    &mut readers.last_mut().expect("just opened").1
-                }
-            };
-            let frame = shot.media_frame.max(0) as u64;
-            let larger = if plain { None } else { larger_than_fitted(&shot.framing, film_size, reader.size()) };
-            let spare = match larger {
-                Some(size) => {
-                    if self.large.as_ref().is_none_or(|large| large.size() != size) {
-                        self.large = Some(self.spare.blank_sized(size.0, size.1));
-                    }
-                    self.large.as_mut().expect("just made")
-                }
-                None => &mut self.spare,
-            };
-            let drawn_into = if plain { &mut *picture } else { &mut *spare };
-            // Past the end of its media a clip shows its last picture, which stays drawn.
-            reader
-                .draw_with(frame, drawn_into, shot.framing.2.see_through)
-                .map_err(|error| format!("{}: {error}", clip.name))?;
-            if plain {
-                // Nothing under it but black: what it leaves see-through shows that.
-                drawn_into.flatten();
-            }
-            if !plain && let Some(area) = reader.drawn_area() {
-                // Its colour and filters, worked out here as the viewer works them on the GPU.
-                let grade = shot.framing.1;
-                let only_colors = grade.blur_radius(area[3]) < 0.5 && grade.sharpen <= 0.0 && grade.vignette <= 0.0;
-                let table = if grade.is_neutral() || !only_colors { None } else { self.tables.of(grade) };
-                let recolored = table.is_some_and(|table| spare.recolor(area, table, &grade.coloring()));
-                if !grade.is_neutral() && !recolored {
-                    let sharpen = |y: f32, around: f32| grade.sharpened(y, around);
-                    spare.adjust(
-                        area,
-                        grade.blur_radius(area[3]),
-                        (grade.sharpen > 0.0).then_some(&sharpen as &dyn Fn(f32, f32) -> f32),
-                        &grade.coloring(),
-                        &|x, y| grade.vignette_at(x, y),
-                    );
-                }
+            if let Some(Ready { picture: layer, area: Some(area) }) = ready {
+                let area = *area;
                 let corners = shot.framing.corners(film_size, (area[2], area[3])).0;
                 let opacity = shot.framing.opacity() * shot.reveal.fade;
                 let (mask, wash) = (shot.reveal.mask, shot.reveal.wash);
@@ -517,15 +697,14 @@ impl<'a> Composer<'a> {
                     content: None,
                 };
                 if styled {
-                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true);
+                    timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true));
                 }
-                picture.lay_over(spare, area, corners, opacity, shown, wash);
+                timed(Work::Lay, || picture.lay_over(layer, area, corners, opacity, shown, wash));
                 if styled {
-                    paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false);
+                    timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false));
                 }
             }
         }
-        Ok(())
     }
 }
 

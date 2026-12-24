@@ -10,6 +10,7 @@
 
 mod mixer;
 mod sync;
+mod vocals;
 
 pub use mixer::{Mixer, frame_to_sample};
 pub use sync::{Listener, measure};

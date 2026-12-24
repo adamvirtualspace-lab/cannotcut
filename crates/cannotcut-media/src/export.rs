@@ -1,17 +1,17 @@
 //! Writing a film: full-size pictures read from clips, and an MP4 file they and the sound are
 //! encoded into.
 
+use crate::resize::{Change, Resizer};
 use crate::spread::spread;
 use std::path::Path;
-use std::ptr;
 
 use ffmpeg::format::Pixel;
-use ffmpeg::software::scaling;
 use ffmpeg::{Dictionary, Packet, codec, decoder, encoder, ffi, format, frame, media};
 use ffmpeg_next as ffmpeg;
 
 use crate::session::{DecoderSource, Device, HARDWARE, has_alpha, init, parameters_format, raw_rational, timing, video_stream};
-use crate::{CHANNELS, Colors, Error, Matrix};
+use crate::timing::{Work, timed};
+use crate::{CHANNELS, Colors, Error};
 
 /// Video encoders tried in turn: the graphics card's own first, then the system's, then one
 /// that runs on the processor and is always there.
@@ -120,6 +120,8 @@ pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
 /// What the film is like.
 #[derive(Clone, Copy, Debug)]
 pub struct FilmFormat {
+    /// How many frames it will have, for room to be kept in the file.
+    pub frames: i64,
     pub width: u32,
     pub height: u32,
     /// Frames per second as a fraction: numerator, denominator.
@@ -139,6 +141,10 @@ pub struct FilmPicture {
     /// How much of each pixel is seen when laid over another picture, 0 to 255, row by row
     /// with no padding; None when all of it is.
     alpha: Option<Vec<u8>>,
+    /// Where any of it is seen: the first and last column and row; None when nowhere is.
+    seen: Option<[usize; 4]>,
+    /// Memory for the next `alpha`.
+    alpha_room: Option<Vec<u8>>,
 }
 
 impl FilmPicture {
@@ -146,6 +152,8 @@ impl FilmPicture {
         let mut picture = Self {
             frame: frame::Video::new(format, width, height),
             alpha: None,
+            seen: None,
+            alpha_room: None,
         };
         picture.clear();
         picture
@@ -165,6 +173,11 @@ impl FilmPicture {
     /// A black picture of this one's form, `width` by `height` (each made even).
     pub fn blank_sized(&self, width: u32, height: u32) -> Self {
         Self::new(self.frame.format(), (width & !1).max(2), (height & !1).max(2))
+    }
+
+    /// Whether there is something of what is under it to be seen, when it is laid over.
+    pub fn is_see_through(&self) -> bool {
+        self.alpha.is_some()
     }
 
     /// Its width and height in pixels.
@@ -266,6 +279,11 @@ impl FilmPicture {
                 }
             }
         }
+        self.set_alpha(alpha);
+    }
+
+    fn set_alpha(&mut self, alpha: Vec<u8>) {
+        self.seen = seen_box(&alpha, self.frame.width() as usize);
         self.alpha = Some(alpha);
     }
 
@@ -520,6 +538,22 @@ impl FilmPicture {
         mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
         wash: Option<([f32; 3], f32)>,
     ) {
+        self.lay(layer, area, corners, opacity, mask, wash, false);
+    }
+
+    /// As [`lay_over`](Self::lay_over); `slowly`, each sample on its own whatever the placement,
+    /// for the quicker way to be checked against.
+    #[allow(clippy::too_many_arguments)]
+    fn lay(
+        &mut self,
+        layer: &FilmPicture,
+        area: [u32; 4],
+        corners: [f32; 6],
+        opacity: f32,
+        mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
+        wash: Option<([f32; 3], f32)>,
+        slowly: bool,
+    ) {
         let [column_x0, column_x1, column_y0, column_y1, offset_x, offset_y] = corners;
         let determinant = column_x0 * column_y1 - column_y0 * column_x1;
         if determinant.abs() < 1e-9 || opacity <= 0.0 || area[2] == 0 || area[3] == 0 {
@@ -568,18 +602,10 @@ impl FilmPicture {
         // Where in the layer anything is seen, from -1 to 1 across its area, y up: there is
         // nothing to lay outside it. A few pixels more, for what is read between pixels.
         let mut reach = [-1.0f32, -1.0, 1.0, 1.0];
-        if let Some(alpha) = alpha {
-            let (mut first_x, mut last_x, mut first_y, mut last_y) = (usize::MAX, 0, usize::MAX, 0);
-            for (y, row) in alpha.chunks_exact(row_length.max(1)).enumerate() {
-                if let Some(first) = row.iter().position(|value| *value > 0) {
-                    let last = row.iter().rposition(|value| *value > 0).unwrap_or(first);
-                    (first_x, last_x) = (first_x.min(first), last_x.max(last));
-                    (first_y, last_y) = (first_y.min(y), y);
-                }
-            }
-            if first_x > last_x {
+        if alpha.is_some() {
+            let Some([first_x, last_x, first_y, last_y]) = layer.seen else {
                 return;
-            }
+            };
             let [left, top, across, down] = area.map(|side| side as f32);
             let x = |at: f32| ((at - left) / across * 2.0 - 1.0).clamp(-1.0, 1.0);
             let y = |at: f32| (1.0 - (at - top) / down * 2.0).clamp(-1.0, 1.0);
@@ -639,6 +665,109 @@ impl FilmPicture {
                 return;
             }
             let end = (last_row * stride).min(data.len());
+            // Neither turned nor slanted, all of a row is read from the same rows of the layer, and
+            // all of a column from the same columns: worked out once each. What comes out is the
+            // same as below.
+            if column_x1 == 0.0 && column_y0 == 0.0 && !slowly {
+                let source_at = |local: f32, start: f32, length: f32| start + local * length - 0.5;
+                let across: Vec<(usize, f32, Between, Between)> = (first_column..last_column)
+                    .filter_map(|column| {
+                        let frame_x = (column as f32 + 0.5) * scale / width * 2.0 - 1.0;
+                        let local_x = inverse[0] * (frame_x - offset_x);
+                        if local_x.abs() > 1.0 {
+                            return None;
+                        }
+                        let source_x = source_at((local_x + 1.0) / 2.0, left, area_width);
+                        let alpha_x = (source_x + 0.5) * scale - 0.5;
+                        let (from, to) = (area[0] as f32, area[0] as f32 + area[2] as f32 - 1.0);
+                        Some((
+                            column,
+                            frame_x,
+                            Between::new(source_x, left, left + area_width - 1.0),
+                            Between::new(alpha_x, from, to),
+                        ))
+                    })
+                    .collect();
+                let Some(&(start, ..)) = across.first() else {
+                    return;
+                };
+                let count = across.len();
+                spread(&mut data[first_row * stride..end], stride, |first, band| {
+                    let mut lines = Lines::new(count * values);
+                    let mut alphas = Lines::new(if alpha.is_some() { count } else { 0 });
+                    let mut seen = vec![opacity; count];
+                    for (row_in_band, data) in band.chunks_mut(stride).enumerate() {
+                        let row = first_row + first + row_in_band;
+                        let frame_y = 1.0 - (row as f32 + 0.5) * scale / height * 2.0;
+                        let local_y = inverse[3] * (frame_y - offset_y);
+                        if local_y.abs() > 1.0 {
+                            continue;
+                        }
+                        let source_y = source_at((1.0 - local_y) / 2.0, top, area_height);
+                        if let Some(alpha) = alpha {
+                            let alpha_y = (source_y + 0.5) * scale - 0.5;
+                            let (from, to) = (area[1] as f32, area[1] as f32 + area[3] as f32 - 1.0);
+                            let between = Between::new(alpha_y, from, to);
+                            let [upper, lower] = alphas.hold([between.before, between.after], |row, out| {
+                                let line = &alpha[row * row_length..][..row_length];
+                                for (out, (.., at)) in out.iter_mut().zip(&across) {
+                                    let (before, after) = (f32::from(line[at.before]), f32::from(line[at.after]));
+                                    *out = before * (1.0 - at.along) + after * at.along;
+                                }
+                            });
+                            if !alphas.any[upper] && !alphas.any[lower] {
+                                continue;
+                            }
+                            let rows = alphas.values[upper].iter().zip(&alphas.values[lower]);
+                            for (seen, (upper, lower)) in seen.iter_mut().zip(rows) {
+                                let value = upper * (1.0 - between.along) + lower * between.along;
+                                *seen = opacity * value / 255.0;
+                            }
+                        }
+                        if let Some(mask) = mask {
+                            if alpha.is_none() {
+                                seen.fill(opacity);
+                            }
+                            for (seen, (_, frame_x, ..)) in seen.iter_mut().zip(&across) {
+                                if *seen > 0.0 {
+                                    *seen *= mask(*frame_x, frame_y).max(0.0);
+                                }
+                            }
+                        }
+                        let between = Between::new(source_y, top, top + area_height - 1.0);
+                        let [upper, lower] = lines.hold([between.before, between.after], |row, out| {
+                            let line = &source[row * source_stride..];
+                            for (out, (_, _, at, _)) in out.chunks_exact_mut(values).zip(&across) {
+                                for (value, out) in out.iter_mut().enumerate() {
+                                    let before = f32::from(line[at.before * values + value]);
+                                    let after = f32::from(line[at.after * values + value]);
+                                    *out = before * (1.0 - at.along) + after * at.along;
+                                }
+                            }
+                        });
+                        let out = &mut data[start * values..][..count * values];
+                        let rows = lines.values[upper].iter().zip(&lines.values[lower]);
+                        let lay = |out: &mut u8, (upper, lower): (&f32, &f32), towards: f32, seen: f32| {
+                            let mut sampled = upper * (1.0 - between.along) + lower * between.along;
+                            sampled += (towards - sampled) * wash_amount;
+                            let under = f32::from(*out);
+                            let laid = (under + (sampled - under) * seen + 0.5).clamp(0.0, 255.0);
+                            // Within a byte by now; said so, many are done at once.
+                            *out = unsafe { laid.to_int_unchecked::<i32>() } as u8;
+                        };
+                        if values == 1 {
+                            for ((out, pair), seen) in out.iter_mut().zip(rows).zip(&seen) {
+                                lay(out, pair, towards[0], *seen);
+                            }
+                        } else {
+                            for (at, (out, pair)) in out.iter_mut().zip(rows).enumerate() {
+                                lay(out, pair, towards[at & 1], seen[at >> 1]);
+                            }
+                        }
+                    }
+                });
+                return;
+            }
             spread(&mut data[first_row * stride..end], stride, |first, band| {
             for (row_in_band, data) in band.chunks_mut(stride).enumerate() {
                 let row = first_row + first + row_in_band;
@@ -835,6 +964,82 @@ fn box_blur(values: &mut [f32], width: usize, height: usize, radius: f32) {
     }
 }
 
+/// The first and last column and the first and last row of `alpha`, `width` wide, with anything
+/// in them; None when nothing is.
+fn seen_box(alpha: &[u8], width: usize) -> Option<[usize; 4]> {
+    let width = width.max(1);
+    let mut boxes = vec![None::<[usize; 4]>; alpha.len() / width];
+    spread(&mut boxes, 1, |first, rows| {
+        for (row, out) in rows.iter_mut().enumerate() {
+            let y = first + row;
+            let line = &alpha[y * width..][..width];
+            // Most rows of most layers are empty; told at once, many pixels at a time.
+            if line.iter().fold(0, |any, value| any | value) > 0 {
+                let from = line.iter().position(|value| *value > 0).unwrap_or(0);
+                let to = line.iter().rposition(|value| *value > 0).unwrap_or(from);
+                *out = Some([from, to, y, y]);
+            }
+        }
+    });
+    boxes.into_iter().flatten().reduce(|a, b| {
+        [a[0].min(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].max(b[3])]
+    })
+}
+
+/// Where a sample between others is read: the two next to it, and how far on to the second.
+#[derive(Clone, Copy)]
+struct Between {
+    before: usize,
+    after: usize,
+    along: f32,
+}
+
+impl Between {
+    /// At `at`, nothing read before `first` or after `last`.
+    fn new(at: f32, first: f32, last: f32) -> Self {
+        let base = at.floor();
+        Self {
+            before: base.clamp(first, last) as usize,
+            after: (base + 1.0).clamp(first, last) as usize,
+            along: at - base,
+        }
+    }
+}
+
+/// Two rows of a plane, each read at the same places across, for rows between them to be made
+/// from. Going down a picture most are asked for again.
+struct Lines {
+    rows: [usize; 2],
+    values: [Vec<f32>; 2],
+    /// Whether there is anything but nought in each.
+    any: [bool; 2],
+}
+
+impl Lines {
+    fn new(length: usize) -> Self {
+        Self { rows: [usize::MAX; 2], values: [vec![0.0; length], vec![0.0; length]], any: [false; 2] }
+    }
+
+    /// Which of the two holds each of these rows, read with `read` if neither does.
+    fn hold(&mut self, wanted: [usize; 2], read: impl Fn(usize, &mut [f32])) -> [usize; 2] {
+        let mut held = [0; 2];
+        for (which, row) in wanted.into_iter().enumerate() {
+            held[which] = match self.rows.iter().position(|kept| *kept == row) {
+                Some(place) => place,
+                None => {
+                    // Not over the other one wanted.
+                    let place = usize::from(self.rows[0] == wanted[1 - which] || (which == 1 && held[0] == 0));
+                    read(row, &mut self.values[place]);
+                    self.any[place] = self.values[place].iter().any(|value| *value != 0.0);
+                    self.rows[place] = row;
+                    place
+                }
+            };
+        }
+        held
+    }
+}
+
 fn bilinear(read: impl Fn(f32, f32) -> f32, x: f32, y: f32) -> f32 {
     let (base_x, base_y) = (x.floor(), y.floor());
     let (fraction_x, fraction_y) = (x - base_x, y - base_y);
@@ -857,9 +1062,7 @@ pub struct ClipReader {
     /// Start and end of the frame in `decoded`, in stream time.
     current: Option<(i64, i64)>,
     drained: bool,
-    scaler: *mut ffi::SwsContext,
-    /// What the scaler was made for: source format and size, destination size.
-    scaler_for: Option<(i32, u32, u32, u32, u32)>,
+    resizer: Resizer,
     /// Where the last picture went in the film's frame: left, top, width, height.
     drawn: Option<[u32; 4]>,
     /// The last frame drawn, kept to draw again past the end of the clip.
@@ -868,15 +1071,10 @@ pub struct ClipReader {
     ended_at: Option<i64>,
     /// Its pictures have see-through parts, and they are to be seen through.
     alpha: bool,
-    /// Makes the see-through parts' plane, and what it was made for, as `scaler_for`.
-    alpha_scaler: *mut ffi::SwsContext,
-    alpha_scaler_for: Option<(i32, u32, u32, u32, u32)>,
-    /// Where it is made.
-    alpha_frame: frame::Video,
+    /// Makes the see-through parts' plane, from as much as each pixel is seen in the clip.
+    alpha_resizer: Resizer,
+    alpha_source: frame::Video,
 }
-
-// The scaler is only used by the reader that owns it, on one thread at a time.
-unsafe impl Send for ClipReader {}
 
 impl ClipReader {
     /// Opens a clip's pictures, decoded on the graphics card when `hardware` and it can.
@@ -931,15 +1129,13 @@ impl ClipReader {
             transfer: frame::Video::empty(),
             current: None,
             drained: false,
-            scaler: ptr::null_mut(),
-            scaler_for: None,
+            resizer: Resizer::new(),
             drawn: None,
             last: None,
             ended_at: None,
             alpha,
-            alpha_scaler: ptr::null_mut(),
-            alpha_scaler_for: None,
-            alpha_frame: frame::Video::empty(),
+            alpha_resizer: Resizer::new(),
+            alpha_source: frame::Video::empty(),
         })
     }
 
@@ -975,7 +1171,8 @@ impl ClipReader {
     /// given with it (see `FilmPicture::lay_over`), else all of it is seen.
     pub fn draw_with(&mut self, frame: u64, picture: &mut FilmPicture, transparency: bool) -> Result<bool, Error> {
         let drawn = self.draw_frame(frame, picture)?;
-        picture.alpha = None;
+        // Its memory is kept, for the next.
+        picture.alpha_room = picture.alpha.take().or(picture.alpha_room.take());
         if self.alpha && transparency && self.drawn.is_some() {
             self.convert_alpha(picture)?;
         }
@@ -1043,7 +1240,7 @@ impl ClipReader {
     /// Decodes the next frame. False at the end of the clip.
     fn advance(&mut self) -> Result<bool, Error> {
         loop {
-            match self.decoder.receive_frame(&mut self.decoded) {
+            match timed(Work::Decode, || self.decoder.receive_frame(&mut self.decoded)) {
                 Ok(()) => {
                     let start = self
                         .decoded
@@ -1066,9 +1263,9 @@ impl ClipReader {
                 return Ok(false);
             }
             let mut packet = Packet::empty();
-            match packet.read(&mut self.input) {
+            match timed(Work::Read, || packet.read(&mut self.input)) {
                 Ok(()) if packet.stream() == self.stream => {
-                    match self.decoder.send_packet(&packet) {
+                    match timed(Work::Decode, || self.decoder.send_packet(&packet)) {
                         Ok(()) | Err(ffmpeg::Error::InvalidData) => {}
                         Err(error) => return Err(Error::new("decode", error)),
                     }
@@ -1088,10 +1285,10 @@ impl ClipReader {
         let on_gpu =
             HARDWARE.is_some_and(|hardware| self.decoded.format() == hardware.pixel.into());
         if on_gpu {
-            let result = unsafe {
+            let result = timed(Work::Download, || unsafe {
                 ffi::av_frame_unref(self.transfer.as_mut_ptr());
                 ffi::av_hwframe_transfer_data(self.transfer.as_mut_ptr(), self.decoded.as_ptr(), 0)
-            };
+            });
             if result < 0 {
                 return Err(Error::new("copy frame from the GPU", ffmpeg::Error::from(result)));
             }
@@ -1108,52 +1305,14 @@ impl ClipReader {
         );
         self.drawn = Some([left, top, fit_width, fit_height]);
         let source_format = unsafe { (*source.as_ptr()).format };
-        let wanted = (source_format, width, height, fit_width, fit_height);
         unsafe {
-            if self.scaler_for != Some(wanted) {
-                ffi::sws_freeContext(self.scaler);
-                self.scaler = ffi::sws_getContext(
-                    width as i32,
-                    height as i32,
-                    std::mem::transmute::<i32, ffi::AVPixelFormat>(source_format),
-                    fit_width as i32,
-                    fit_height as i32,
-                    target.format().into(),
-                    (scaling::Flags::BICUBIC | scaling::Flags::ACCURATE_RND).bits(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null(),
-                );
-                if self.scaler.is_null() {
-                    self.scaler_for = None;
-                    return Err(Error("cannot scale the clip's pictures".to_string()));
-                }
-                self.scaler_for = Some(wanted);
-                // The film is BT.709 in limited range, whatever the clip was.
-                let matrix = match colors.matrix {
-                    Matrix::Bt601 => ffi::SWS_CS_ITU601,
-                    Matrix::Bt709 => ffi::SWS_CS_ITU709,
-                    Matrix::Bt2020 => ffi::SWS_CS_BT2020,
-                };
-                ffi::sws_setColorspaceDetails(
-                    self.scaler,
-                    ffi::sws_getCoefficients(matrix),
-                    i32::from(colors.full_range),
-                    ffi::sws_getCoefficients(ffi::SWS_CS_ITU709),
-                    0,
-                    0,
-                    1 << 16,
-                    1 << 16,
-                );
-            }
             if (fit_width, fit_height) != (out_width, out_height) {
                 picture.clear();
             }
             let target = &mut picture.frame;
             // Where the picture goes in each plane of the film's frame.
             let raw = target.as_mut_ptr();
-            let mut destination = [ptr::null_mut::<u8>(); 4];
-            let mut strides = [0i32; 4];
+            let mut offsets = [0usize; 4];
             for plane in 0..target.planes().min(4) {
                 let stride = (*raw).linesize[plane];
                 let (x, y) = match (plane, target.format()) {
@@ -1162,23 +1321,16 @@ impl ClipReader {
                     (_, Pixel::NV12) => (left, top / 2),
                     _ => (left / 2, top / 2),
                 };
-                let offset = y as usize * stride as usize + x as usize;
-                destination[plane] = (*raw).data[plane].add(offset);
-                strides[plane] = stride;
+                offsets[plane] = y as usize * stride as usize + x as usize;
             }
-            let source = source.as_ptr();
-            let scaled = ffi::sws_scale(
-                self.scaler,
-                (*source).data.as_ptr() as *const *const u8,
-                (*source).linesize.as_ptr(),
-                0,
-                height as i32,
-                destination.as_ptr(),
-                strides.as_ptr(),
-            );
-            if scaled < 0 {
-                return Err(Error::new("scale picture", ffmpeg::Error::from(scaled)));
-            }
+            let format: ffi::AVPixelFormat = target.format().into();
+            let change = Change {
+                from: (source_format, width, height),
+                to: (format as i32, fit_width, fit_height),
+            };
+            timed(Work::Scale, || {
+                self.resizer.run(change, Some(colors), source.as_ptr(), raw, offsets)
+            })?;
         }
         Ok(())
     }
@@ -1191,66 +1343,77 @@ impl ClipReader {
         let Some([left, top, fit_width, fit_height]) = self.drawn else {
             return Ok(());
         };
-        let source = &self.decoded;
-        let (width, height) = (source.width(), source.height());
-        let source_format = unsafe { (*source.as_ptr()).format };
-        let wanted = (source_format, width, height, fit_width, fit_height);
-        unsafe {
-            if self.alpha_scaler_for != Some(wanted) {
-                ffi::sws_freeContext(self.alpha_scaler);
-                self.alpha_scaler = ffi::sws_getContext(
-                    width as i32,
-                    height as i32,
-                    std::mem::transmute::<i32, ffi::AVPixelFormat>(source_format),
-                    fit_width as i32,
-                    fit_height as i32,
-                    Pixel::YUVA420P.into(),
-                    (scaling::Flags::BICUBIC | scaling::Flags::ACCURATE_RND).bits(),
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    ptr::null(),
-                );
-                if self.alpha_scaler.is_null() {
-                    self.alpha_scaler_for = None;
-                    return Err(Error("cannot scale the clip's see-through parts".to_string()));
-                }
-                self.alpha_scaler_for = Some(wanted);
-                self.alpha_frame = frame::Video::new(Pixel::YUVA420P, fit_width, fit_height);
-            }
-            let made = self.alpha_frame.as_mut_ptr();
-            let source = source.as_ptr();
-            let scaled = ffi::sws_scale(
-                self.alpha_scaler,
-                (*source).data.as_ptr() as *const *const u8,
-                (*source).linesize.as_ptr(),
-                0,
-                height as i32,
-                (*made).data.as_ptr(),
-                (*made).linesize.as_ptr(),
-            );
-            if scaled < 0 {
-                return Err(Error::new("scale see-through parts", ffmpeg::Error::from(scaled)));
-            }
-        }
-        let (out_width, out_height) = (picture.frame.width() as usize, picture.frame.height() as usize);
-        let mut alpha = vec![0u8; out_width * out_height];
-        let stride = self.alpha_frame.stride(3);
-        let plane = self.alpha_frame.data(3);
-        for row in 0..fit_height as usize {
-            let to = (top as usize + row) * out_width + left as usize;
-            alpha[to..to + fit_width as usize].copy_from_slice(&plane[row * stride..][..fit_width as usize]);
-        }
-        picture.alpha = Some(alpha);
-        Ok(())
+        timed(Work::Alpha, || self.make_alpha(picture, [left, top, fit_width, fit_height]))
     }
-}
 
-impl Drop for ClipReader {
-    fn drop(&mut self) {
-        unsafe {
-            ffi::sws_freeContext(self.scaler);
-            ffi::sws_freeContext(self.alpha_scaler);
+    fn make_alpha(&mut self, picture: &mut FilmPicture, area: [u32; 4]) -> Result<(), Error> {
+        let [left, top, fit_width, fit_height] = area;
+        let (width, height) = (self.decoded.width(), self.decoded.height());
+        // How much each pixel is seen, on its own: a byte each, whatever the clip's format.
+        let part = unsafe {
+            let format = (*self.decoded.as_ptr()).format;
+            let described = ffi::av_pix_fmt_desc_get(std::mem::transmute::<i32, ffi::AVPixelFormat>(format));
+            if described.is_null() || (*described).nb_components < 2 {
+                return Err(Error("cannot tell the clip's see-through parts".to_string()));
+            }
+            // The last of its parts: the second beside grey, the fourth beside colours.
+            (*described).comp[(*described).nb_components as usize - 1]
+        };
+        let (plane, step, offset) = (part.plane as usize, part.step as usize, part.offset as usize);
+        let deep = part.depth > 8;
+        let down = part.shift + part.depth - 8;
+        if (self.alpha_source.width(), self.alpha_source.height()) != (width, height) {
+            self.alpha_source = frame::Video::new(Pixel::GRAY8, width, height);
         }
+        let from_stride = self.decoded.stride(plane);
+        let from = self.decoded.data(plane);
+        let stride = self.alpha_source.stride(0);
+        spread(self.alpha_source.data_mut(0), stride, |first, rows| {
+            for (row, out) in rows.chunks_mut(stride).enumerate().take_while(|(row, _)| first + row < height as usize) {
+                let line = &from[(first + row) * from_stride + offset..];
+                let out = &mut out[..width as usize];
+                if deep {
+                    for (out, value) in out.iter_mut().zip(line.chunks(step)) {
+                        *out = (u16::from_le_bytes([value[0], value[1]]) >> down) as u8;
+                    }
+                } else {
+                    for (out, value) in out.iter_mut().zip(line.iter().step_by(step)) {
+                        *out = *value;
+                    }
+                }
+            }
+        });
+        let grey: ffi::AVPixelFormat = Pixel::GRAY8.into();
+        let change = Change {
+            from: (grey as i32, width, height),
+            to: (grey as i32, fit_width, fit_height),
+        };
+        let same = (width, height) == (fit_width, fit_height);
+        let mut scaled = frame::Video::empty();
+        if !same {
+            scaled = frame::Video::new(Pixel::GRAY8, fit_width, fit_height);
+            unsafe {
+                self.alpha_resizer.run(change, None, self.alpha_source.as_ptr(), scaled.as_ptr(), [0; 4])?;
+            }
+        }
+        let made = if same { &self.alpha_source } else { &scaled };
+        let (out_width, out_height) = (picture.frame.width() as usize, picture.frame.height() as usize);
+        let mut alpha = picture.alpha_room.take().filter(|room| room.len() == out_width * out_height).unwrap_or_default();
+        if alpha.is_empty() {
+            alpha = vec![0u8; out_width * out_height];
+        } else if (fit_width as usize, fit_height as usize) != (out_width, out_height) {
+            alpha.fill(0);
+        }
+        let (stride, data) = (made.stride(0), made.data(0));
+        let (left, top) = (left as usize, top as usize);
+        let (fit_width, fit_height) = (fit_width as usize, fit_height as usize);
+        spread(&mut alpha[top * out_width..][..fit_height * out_width], out_width, |first, rows| {
+            for (row, out) in rows.chunks_exact_mut(out_width).enumerate() {
+                out[left..left + fit_width].copy_from_slice(&data[(first + row) * stride..][..fit_width]);
+            }
+        });
+        picture.set_alpha(alpha);
+        Ok(())
     }
 }
 
@@ -1347,8 +1510,10 @@ impl FilmWriter {
         let audio_frame = audio_frame(audio_samples, film.sample_rate)?;
 
         let mut options = Dictionary::new();
-        // The index goes at the front, so the film plays as soon as it starts loading.
-        options.set("movflags", "+faststart");
+        // The index goes at the front, so the film plays as soon as it starts loading. Room is
+        // kept for it from the start: moving all the film along for it at the end would write a
+        // large one twice, which takes minutes on a hard disk.
+        options.set("moov_size", &index_room(film, audio_samples).to_string());
         output
             .write_header_with(options)
             .map_err(|error| Error::new("write film header", error))?;
@@ -1481,6 +1646,19 @@ impl FilmWriter {
         }
         Ok(())
     }
+}
+
+/// Room for a film's index, in bytes: more than it can take, as a film whose index does not fit
+/// is lost. What is left over is some thousandths of the file.
+fn index_room(film: FilmFormat, audio_samples: usize) -> i64 {
+    // What the format keeps of each packet at most: its size, its place, its times, and the
+    // run it is in.
+    const EACH: i64 = 48;
+    const REST: i64 = 256 * 1024;
+    let frames = film.frames.max(0);
+    let samples = frames as f64 * f64::from(film.rate.1) / f64::from(film.rate.0.max(1)) * f64::from(film.sample_rate);
+    let packets = (samples / audio_samples.max(1) as f64).ceil() as i64;
+    (frames + packets) * EACH + REST
 }
 
 /// Opens a video encoder for the film, in NV12 when it takes that and planar YUV otherwise.
@@ -1635,6 +1813,48 @@ mod tests {
             assert!(samples(&worked_out) == samples(&looked_up), "{area:?}");
         }
         assert!(!FilmPicture::blank(64, 64).recolor([0, 0, 64, 64], &table, &color));
+    }
+
+    #[test]
+    fn upright_pictures_laid_quickly_are_as_laid_slowly() {
+        let layer = |alpha: bool| {
+            let mut layer = noise(640, 360, 3);
+            if alpha {
+                // Nothing at the top and sides, all in the middle, some between.
+                let seen = (0..640 * 360).map(|at: i32| {
+                    let (x, y) = (at % 640, at / 640);
+                    (y - 60).min(x - 40).min(600 - x).clamp(0, 51) as u8 * 5
+                });
+                layer.set_alpha(seen.collect());
+            }
+            layer
+        };
+        let mask = |x: f32, y: f32| (x + y + 0.5).clamp(0.0, 1.0);
+        let placements = [
+            [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
+            [0.42, 0.0, 0.0, 0.37, 0.25, -0.22],
+            [1.7, 0.0, 0.0, 2.3, -0.6, 0.4],
+            [-0.5, 0.0, 0.0, 0.5, 0.0, 0.1],
+        ];
+        for corners in placements {
+            for area in [[0, 0, 640, 360], [80, 20, 480, 320]] {
+                for (alpha, opacity) in [(false, 1.0), (true, 1.0), (true, 0.6), (false, 0.3)] {
+                    for masked in [false, true] {
+                        let mask = masked.then_some(&mask as &(dyn Fn(f32, f32) -> f32 + Sync));
+                        let wash = masked.then_some(([1.0, 0.5, 0.0], 0.4));
+                        let layer = layer(alpha);
+                        let (mut quick, mut slow) = (noise(640, 360, 9), noise(640, 360, 9));
+                        quick.lay(&layer, area, corners, opacity, mask, wash, false);
+                        slow.lay(&layer, area, corners, opacity, mask, wash, true);
+                        let (quick, slow) = (samples(&quick), samples(&slow));
+                        let most = quick.iter().zip(&slow).map(|(a, b)| a.abs_diff(*b)).max();
+                        assert!(most <= Some(1), "{corners:?} {area:?} {alpha} {opacity} {masked}");
+                        let off = quick.iter().zip(&slow).filter(|(a, b)| a != b).count();
+                        assert!(off * 10_000 < quick.len(), "{off} of {}", quick.len());
+                    }
+                }
+            }
+        }
     }
 
     #[test]

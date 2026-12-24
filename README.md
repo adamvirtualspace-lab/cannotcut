@@ -51,6 +51,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Set text in any font installed on your PC; arrows, ticks and other symbols a font lacks come from one that has them
 - Speed clips up or slow them down (0.1× to 10×)
 - Set how loud each clip is, up to 400%, and key it to fade or to dip music under talk
+- Take the vocals out of a stereo song, or keep only them (works best when the singer is in the middle of the mix)
 - Grade colour: exposure, shadows to highlights, hue and vibrance, HSL per colour, lift/gamma/gain wheels and curves, plus blur, sharpen and vignette; every slider keyable
 - Start from a ready-made look: black & white, warm, cool, vivid, faded, film or dream
 
@@ -154,6 +155,7 @@ The first build takes 10–15 minutes. After that it's quick.
 - Changed the icon? Edit and run `python crates/cannotcut-app/assets/make_icon.py` (needs Pillow)
 - Changed dependencies? Update the licence list: `python crates/cannotcut-app/licences/rust_libraries.py`
 - Command-line options: a project or media files to open, `--at=<frame>`, `--play`, `--export=<file.mp4>`, `--no-sound`, `--cpu-viewer`
+- Time an export: `cargo run --release -p cannotcut-export --example export_part -- <project.otio> <film.mp4> <from second> <seconds> 2160`
 - Set `CANNOTCUT_FRAME_LOG=<file>` to log how long each frame takes to draw
 
 | Folder | What's in it |

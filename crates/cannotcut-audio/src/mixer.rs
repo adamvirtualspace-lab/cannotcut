@@ -4,6 +4,8 @@ use cannotcut_media::{AudioReader, CHANNELS};
 pub use cannotcut_timeline::frame_to_sample;
 use cannotcut_timeline::{ClipId, Sound, Timeline};
 
+use crate::vocals::{LEAD, Splitter};
+
 /// Mixes the sound of every clip on a timeline, from a starting frame onwards, in order. Clips
 /// that play other projects are heard through, down to the media files inside them.
 pub struct Mixer {
@@ -31,10 +33,22 @@ struct Voice {
     /// The timeline sample after the clip's last.
     end: i64,
     reader: AudioReader,
+    /// Takes the voice out, or everything else.
+    splitter: Option<Splitter>,
     /// For a sound played faster or slower: media samples read but not yet passed, and how
     /// far past the first of them the next one heard falls.
     held: Vec<f32>,
     phase: f64,
+}
+
+impl Voice {
+    /// The next samples of the media, as they are to be heard.
+    fn read(&mut self, out: &mut [f32]) -> Result<(), cannotcut_media::Error> {
+        match &mut self.splitter {
+            Some(splitter) => splitter.read(out, |fresh| self.reader.read(fresh)),
+            None => self.reader.read(out),
+        }
+    }
 }
 
 impl Mixer {
@@ -96,13 +110,16 @@ impl Mixer {
                     // A sound is joined where it is first heard: at its start, or wherever
                     // the mix began if that was part-way into it.
                     let skipped = ((first - sound.begins) as f64 * sound.speed).round() as i64;
-                    let media_sample = sound.media_sample + skipped;
+                    let splitter = Splitter::new(sound.vocals, self.rate);
+                    let lead = if splitter.is_some() { LEAD as i64 } else { 0 };
+                    let media_sample = sound.media_sample + skipped - lead;
                     match self.open(sound, media_sample) {
                         Ok(Some(reader)) => {
                             self.voices.push(Voice {
                                 sound: sound.key.clone(),
                                 end: sound.ends,
                                 reader,
+                                splitter,
                                 held: Vec::new(),
                                 phase: 0.0,
                             });
@@ -138,7 +155,7 @@ impl Mixer {
             }
             let samples = (last - first) as usize * CHANNELS;
             self.scratch.resize(samples, 0.0);
-            if let Err(problem) = self.voices[voice].reader.read(&mut self.scratch) {
+            if let Err(problem) = self.voices[voice].read(&mut self.scratch) {
                 self.problem = Some(format!("{}: {problem}", sound.name));
                 self.silent.push(sound.key.clone());
                 self.voices.remove(voice);
@@ -186,8 +203,11 @@ fn resampled(
     let held = voice.held.len() / CHANNELS;
     if needed > held {
         let start = voice.held.len();
-        voice.held.resize(needed * CHANNELS, 0.0);
-        voice.reader.read(&mut voice.held[start..])?;
+        let mut held = std::mem::take(&mut voice.held);
+        held.resize(needed * CHANNELS, 0.0);
+        let read = voice.read(&mut held[start..]);
+        voice.held = held;
+        read?;
     }
     for sample in 0..count {
         let at = voice.phase + sample as f64 * speed;

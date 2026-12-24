@@ -13,6 +13,7 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 fn write_clip() -> PathBuf {
     let path = std::env::temp_dir().join(format!("cannotcut-crowd-{}.mp4", std::process::id()));
     let film = FilmFormat {
+        frames: 10_000,
         width: 320,
         height: 240,
         rate: (30, 1),

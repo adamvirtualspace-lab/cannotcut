@@ -10,6 +10,7 @@
 mod audio;
 mod export;
 mod gate;
+mod resize;
 mod session;
 mod spread;
 
@@ -24,7 +25,8 @@ pub use export::{
     AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, fit, picture_size,
     probe,
 };
-pub use spread::spread;
+pub mod timing;
+pub use spread::{give_way, spread};
 use gate::Gate;
 use session::{Converted, Session};
 

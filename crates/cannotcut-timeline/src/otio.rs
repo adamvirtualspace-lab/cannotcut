@@ -17,7 +17,7 @@ use crate::Grade;
 use crate::Error;
 use crate::model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track,
-    TrackKind, new_id, tidy_folder,
+    TrackKind, Vocals, new_id, tidy_folder,
 };
 use crate::animate::{TextAnimation, TextProperty};
 use crate::style::{Aim, Style, StyleProperty};
@@ -298,6 +298,9 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if !clip.volume_keys.is_empty() {
         own.insert("volume_keys".to_string(), clip.volume_keys.value());
     }
+    if clip.vocals != Vocals::Keep {
+        own.insert("vocals".to_string(), json!(clip.vocals.key()));
+    }
     if !clip.transparency {
         own.insert("transparency".to_string(), json!(false));
     }
@@ -394,6 +397,9 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     }
     if clip.volume != 1.0 {
         own["volume"] = json!(clip.volume);
+    }
+    if clip.vocals != Vocals::Keep {
+        own["vocals"] = json!(clip.vocals.key());
     }
     if !clip.volume_keys.is_empty() {
         own["volume_keys"] = clip.volume_keys.value();
@@ -582,6 +588,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         animation,
         animation_keys,
         transparency,
+        vocals: own.as_ref().map(read_vocals).unwrap_or_default(),
         extras,
     })
 }
@@ -766,6 +773,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         animation,
         animation_keys,
         transparency: true,
+        vocals: read_vocals(&own),
         extras,
     })
 }
@@ -782,6 +790,11 @@ fn read_own_rate(own: &Value) -> Option<Rate> {
             .filter(|part| *part > 0)
     };
     Some(Rate::new(part("num")?, part("den")?))
+}
+
+/// What is heard of a clip's sound, from its own metadata.
+fn read_vocals(own: &Value) -> Vocals {
+    own.get("vocals").and_then(Value::as_str).and_then(Vocals::from_key).unwrap_or_default()
 }
 
 /// The canvas kept in a project's own part; one no film can have is ignored.
