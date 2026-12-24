@@ -6507,6 +6507,7 @@ impl App {
             let face = container(icons::icon(Icon::Import, 14.0, theme::TEXT)).center_x(Fill).center_y(Fill);
             let add = button(face)
                 .padding(0)
+                .style(theme::hollow)
                 .width(TRACK_BUTTONS_WIDTH - 8.0)
                 .height(NEW_TRACK_HEIGHT - 6.0)
                 .on_press(Message::AddTrack(under));

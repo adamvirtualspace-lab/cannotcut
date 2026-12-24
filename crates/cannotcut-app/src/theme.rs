@@ -431,6 +431,20 @@ pub fn normal(_: &Theme, status: button::Status) -> button::Style {
     shaded(BUTTON, ON_BUTTON, status)
 }
 
+/// A button that keeps to the background: nearly the panel's own colour, outlined in that of
+/// ordinary buttons.
+pub fn hollow(theme: &Theme, status: button::Status) -> button::Style {
+    let style = quiet(theme, status);
+    match status {
+        button::Status::Active => button::Style {
+            background: Some(Background::Color(mix(PANEL, RAISED, 0.25))),
+            border: outlined(BUTTON),
+            ..style
+        },
+        _ => style,
+    }
+}
+
 /// The main way on: Export, Save in a dialog.
 pub fn primary(_: &Theme, status: button::Status) -> button::Style {
     shaded(accent(), on_accent(), status)
