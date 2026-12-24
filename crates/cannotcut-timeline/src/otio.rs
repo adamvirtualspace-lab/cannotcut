@@ -193,6 +193,9 @@ fn write_track(track: &Track, index: usize, rate: Rate) -> Value {
     if track.muted {
         own.insert("muted".to_string(), json!(true));
     }
+    if track.hidden {
+        own.insert("hidden".to_string(), json!(true));
+    }
     if track.magnetic != (index == 0) {
         own.insert("magnetic".to_string(), json!(track.magnetic));
     }
@@ -510,6 +513,10 @@ fn read_track(
         muted: own
             .as_ref()
             .and_then(|own| own.get("muted")?.as_bool())
+            .unwrap_or(false),
+        hidden: own
+            .as_ref()
+            .and_then(|own| own.get("hidden")?.as_bool())
             .unwrap_or(false),
         magnetic: own
             .as_ref()

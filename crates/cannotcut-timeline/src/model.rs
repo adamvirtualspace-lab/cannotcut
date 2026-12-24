@@ -598,6 +598,8 @@ pub struct Track {
     pub enabled: bool,
     /// Its sound is not heard; its pictures still are.
     pub muted: bool,
+    /// Its pictures are not seen; its sound still is heard.
+    pub hidden: bool,
     /// Its clips keep together: one put in goes in between two, pushing the rest along, and
     /// one taken out or shortened closes the gap. Otherwise clips go where they are put, with
     /// gaps between them. The main track starts so.
@@ -613,10 +615,16 @@ impl Track {
             kind,
             enabled: true,
             muted: false,
+            hidden: false,
             magnetic: false,
             extras: Extras::default(),
             items: Vec::new(),
         }
+    }
+
+    /// Whether its pictures are seen, where it has any.
+    pub fn is_seen(&self) -> bool {
+        self.enabled && !self.hidden
     }
 
     pub fn items(&self) -> &[Item] {
@@ -904,7 +912,7 @@ impl Timeline {
     pub fn picture_at(&self, frame: i64) -> Option<(&Clip, i64)> {
         self.tracks()
             .rev()
-            .filter(|track| track.enabled && track.kind == TrackKind::Video)
+            .filter(|track| track.is_seen() && track.kind == TrackKind::Video)
             .find_map(|track| track.clip_at(frame).filter(|(clip, _)| clip.enabled))
     }
 }
@@ -914,7 +922,7 @@ impl Timeline {
     /// how much of each is seen.
     pub(crate) fn pictures_at(&self, frame: i64) -> Vec<(&Clip, i64, Phase)> {
         self.tracks()
-            .filter(|track| track.enabled && track.kind == TrackKind::Video)
+            .filter(|track| track.is_seen() && track.kind == TrackKind::Video)
             .flat_map(|track| track.pictures_at(frame))
             .collect()
     }

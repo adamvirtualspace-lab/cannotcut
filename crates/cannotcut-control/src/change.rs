@@ -300,10 +300,13 @@ fn set_track(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     if let Some(muted) = args.flag("muted")? {
         edits.push(Edit::SetMuted { track, muted });
     }
+    if let Some(hidden) = args.flag("hidden")? {
+        edits.push(Edit::SetHidden { track, hidden });
+    }
     if let Some(magnetic) = args.flag("magnetic")? {
         edits.push(Edit::SetMagnetic { track, magnetic });
     }
-    one_or_many("Track", edits, "give \"muted\" or \"magnetic\"")
+    one_or_many("Track", edits, "give \"muted\", \"hidden\" or \"magnetic\"")
 }
 
 fn one_or_many(label: &'static str, mut edits: Vec<Edit>, none: &str) -> Result<Edit, String> {

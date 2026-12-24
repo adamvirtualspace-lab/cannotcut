@@ -201,7 +201,7 @@ const MAX_VOLUME: f32 = MOST_VOLUME;
 const VOLUME_LABEL_WIDTH: f32 = 44.0;
 const VOLUME_SPACING: f32 = 8.0;
 /// The column of track buttons left of the timeline panel.
-const HEADER_WIDTH: f32 = 2.0 * ICON_BUTTON_WIDTH + HEADER_SPACING + 12.0;
+const HEADER_WIDTH: f32 = 3.0 * ICON_BUTTON_WIDTH + 2.0 * HEADER_SPACING + 12.0;
 /// Between the buttons beside a lane.
 const HEADER_SPACING: f32 = 4.0;
 /// The rate of a project until its first clip sets it.
@@ -456,6 +456,8 @@ enum Message {
     AddTrack,
     /// Silence a track, or let it be heard again.
     ToggleMute(usize),
+    /// Take a track's pictures out of the film, or show them again.
+    ToggleHidden(usize),
     /// What is heard of the selected clip's sound.
     VocalsChosen(ClipId, Vocals),
     /// A track's clips made to keep together, or to go where they are put.
@@ -3278,6 +3280,12 @@ impl App {
                 let muted = self.history.timeline().track(track).map(|track| !track.muted);
                 if let Some(muted) = muted {
                     return self.sound_edit(&Edit::SetMuted { track, muted });
+                }
+            }
+            Message::ToggleHidden(track) => {
+                let hidden = self.history.timeline().track(track).map(|track| track.is_seen());
+                if let Some(hidden) = hidden {
+                    return self.edit(&Edit::SetHidden { track, hidden });
                 }
             }
             Message::VolumeChanged(volume) => {
@@ -6440,7 +6448,7 @@ impl App {
     }
 
     /// Buttons beside each lane of the timeline panel, lined up with it: whether its clips
-    /// keep together, and whether its sound is heard.
+    /// keep together, whether its sound is heard, and whether its pictures are seen.
     /// Scrolled `down` as the lanes are, out of the `most` they can be.
     fn track_headers(&self, height: f32, down: f32, most: f32) -> Element<'_, Message> {
         let tracks = self.preview.as_ref().map_or(self.history.timeline(), |preview| &preview.timeline).tracks();
@@ -6476,8 +6484,21 @@ impl App {
             let toggle = icon_button(which, ink)
                 .on_press(Message::ToggleMute(index))
                 .style(style);
+            // Only a video track has pictures; the room is kept, so the buttons line up.
+            let eye: Element<'_, Message> = if track.kind == TrackKind::Video {
+                let (which, ink, about, style): (_, _, _, fn(&Theme, button::Status) -> button::Style) =
+                    if track.is_seen() {
+                        (Icon::Seen, theme::TEXT, "Hide the track", theme::quiet)
+                    } else {
+                        (Icon::Hidden, theme::ON_DANGER, "Hidden: tap to show the track", theme::danger)
+                    };
+                let eye = icon_button(which, ink).on_press(Message::ToggleHidden(index)).style(style);
+                hint(eye, about)
+            } else {
+                iced::widget::space().width(ICON_BUTTON_WIDTH).into()
+            };
             container(
-                row![hint(magnet, magnet_about), hint(toggle, about)]
+                row![hint(magnet, magnet_about), hint(toggle, about), eye]
                     .spacing(HEADER_SPACING)
                     .align_y(Center),
             )

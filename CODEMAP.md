@@ -43,7 +43,8 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
   project's own, not folders on disk.
 - **Track 0 is the main track** and starts magnetic (clips keep together).
   Video tracks are stacked bottom first; clips on `TrackKind::Audio` tracks are
-  only heard.
+  only heard. `Track::muted` silences a track; `Track::hidden` leaves its pictures
+  out of the viewer and exports.
 - **Sizes and places are shares of the frame**, so preview and export agree at
   any resolution.
 - **Looks are drawn twice:** on the GPU in `viewer.wgsl` and on the CPU in

@@ -185,6 +185,12 @@ pub enum Edit {
         track: usize,
         muted: bool,
     },
+    /// Takes a track's pictures out of the film, or shows them again, which also switches on a
+    /// track another program switched off. Hiding does not affect its sound.
+    SetHidden {
+        track: usize,
+        hidden: bool,
+    },
     /// Places a clip's picture in the frame (see [`Transform`]); the numbers that have
     /// keyframes go by those instead.
     SetTransform {
@@ -320,6 +326,8 @@ impl Edit {
             Self::SetTransparency { on: false, .. } => "Ignore transparency",
             Self::SetMuted { muted: true, .. } => "Mute",
             Self::SetMuted { muted: false, .. } => "Unmute",
+            Self::SetHidden { hidden: true, .. } => "Hide track",
+            Self::SetHidden { hidden: false, .. } => "Show track",
             Self::SetTransform { .. } => "Transform",
             Self::SetKeyframes { .. } => "Keyframes",
             Self::SetStyle { .. } => "Shadow and lines",
@@ -868,6 +876,16 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::SetHidden { track, hidden } => {
+                let track = self
+                    .tracks
+                    .get_mut(*track)
+                    .ok_or(EditError::NoSuchTrack(*track))?;
+                let track = Arc::make_mut(track);
+                track.hidden = *hidden;
+                track.enabled |= !*hidden;
+                Ok(None)
+            }
             Edit::SetMagnetic { track, magnetic } => {
                 let track = self
                     .tracks
@@ -977,6 +995,7 @@ impl Timeline {
             let mut copy = Track::new(track.kind, track.name.clone());
             copy.enabled = track.enabled;
             copy.muted = track.muted;
+            copy.hidden = track.hidden;
             copy.magnetic = track.magnetic;
             let mut end = 0;
             for (at, clip) in chosen {
@@ -2046,6 +2065,36 @@ mod tests {
             muted: true,
         });
         assert_eq!(missing, Err(EditError::NoSuchTrack(3)));
+    }
+
+    #[test]
+    fn hiding_a_track_takes_its_pictures_and_leaves_its_sound() {
+        let mut timeline = Timeline::new("t", RATE);
+        let add = Edit::AddTrack { index: 1, kind: TrackKind::Video, name: "Over".to_string() };
+        timeline.apply(&add).unwrap();
+        let below = place(&mut timeline, 0, clip(0, 30), Placement::Insert);
+        let over = Edit::Place { track: 1, at: 0, clip: clip(0, 30), mode: Placement::Overwrite };
+        let above = timeline.apply(&over).unwrap().unwrap();
+        let mut history = History::new(timeline);
+        let seen = |timeline: &Timeline| -> Vec<ClipId> {
+            timeline.shots_at(5).iter().map(|shot| shot.key[0]).collect()
+        };
+        let heard = history.timeline().sounds(48_000).len();
+        assert_eq!(seen(history.timeline()), [below, above]);
+
+        history.apply(&Edit::SetHidden { track: 1, hidden: true }).unwrap();
+        assert_eq!(seen(history.timeline()), [below]);
+        assert_eq!(history.timeline().picture_at(5).unwrap().0.id, below);
+        assert_eq!(history.timeline().sounds(48_000).len(), heard);
+        assert_eq!(history.undo_label(), Some("Hide track"));
+        let back = Timeline::from_otio(&history.timeline().to_otio()).unwrap();
+        assert!(back.track(1).unwrap().hidden && !back.track(0).unwrap().hidden);
+
+        history.apply(&Edit::SetHidden { track: 1, hidden: false }).unwrap();
+        assert_eq!(seen(history.timeline()), [below, above]);
+        assert!(!history.timeline().to_otio().contains("hidden"));
+        let missing = history.apply(&Edit::SetHidden { track: 9, hidden: true });
+        assert_eq!(missing, Err(EditError::NoSuchTrack(9)));
     }
 
     #[test]

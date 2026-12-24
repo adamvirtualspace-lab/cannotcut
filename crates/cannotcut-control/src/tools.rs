@@ -174,10 +174,11 @@ fn build() -> Value {
         ),
         tool(
             "set_track",
-            "Mutes a track's sound or lets it be heard, or makes it magnetic (clips close up around edits) or free.",
+            "Mutes a track's sound or lets it be heard, hides its pictures or shows them, or makes it magnetic (clips close up around edits) or free.",
             json!({
                 "track": int("The track's index"),
                 "muted": flag("Silence its sound"),
+                "hidden": flag("Leave its pictures out of the film; its sound stays"),
                 "magnetic": flag("Clips keep together"),
             }),
             &["track"],

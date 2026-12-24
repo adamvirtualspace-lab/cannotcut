@@ -1376,7 +1376,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         Point::new(bounds.x + left, y),
                         Size::new(width, LANE_HEIGHT),
                     );
-                    let dimmed = if track.enabled && clip.enabled { 1.0 } else { 0.4 };
+                    let shown = match track.kind {
+                        TrackKind::Video => track.is_seen(),
+                        TrackKind::Audio => track.enabled,
+                    };
+                    let dimmed = if shown && clip.enabled { 1.0 } else { 0.4 };
                     let selected = chosen.contains(&clip.id);
                     // A clip that plays another project stands out; one whose project could not
                     // be loaded is marked as a problem.

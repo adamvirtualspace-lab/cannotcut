@@ -46,6 +46,7 @@ pub fn project(host: &dyn Host) -> Value {
                 "name": track.name,
                 "magnetic": track.magnetic,
                 "muted": track.muted,
+                "hidden": !track.is_seen(),
                 "end": track.duration(),
                 "clips": clips,
             })
