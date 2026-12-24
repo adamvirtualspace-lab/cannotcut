@@ -53,6 +53,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Add text titles that wrap by themselves, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
 - Set text in any font installed on your PC; arrows, ticks and other symbols a font lacks come from one that has them
 - Speed clips up or slow them down (0.1× to 10×)
+- See how loud it plays on a level meter beside the timeline; a red light says when it gets too loud
 - Set how loud each clip is, up to 400%, and key it to fade or to dip music under talk
 - Take the vocals out of a stereo song, or keep only them (works best when the singer is in the middle of the mix)
 - Grade colour: exposure, shadows to highlights, hue and vibrance, HSL per colour, lift/gamma/gain wheels and curves, plus blur, sharpen and vignette; every slider keyable

@@ -16,6 +16,7 @@ pub use mixer::{Mixer, frame_to_sample};
 pub use sync::{Listener, measure};
 use sync::Tone;
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, TryRecvError};
@@ -46,6 +47,9 @@ const HANDOVER: Duration = Duration::from_millis(5);
 /// How long to wait before trying again when no output could be opened, as while the system
 /// is still switching from one to another.
 const RETRY: Duration = Duration::from_secs(1);
+
+/// Levels kept until they are heard and asked for: several seconds of callbacks.
+const LEVELS: usize = 1024;
 
 /// A sound output the system offers.
 #[derive(Clone, Debug, PartialEq)]
@@ -202,8 +206,18 @@ struct Anchors {
     previous: Option<Anchor>,
 }
 
+/// How loud what one callback handed over was: its largest sample, left and right.
+#[derive(Clone, Copy)]
+struct Level {
+    play: u64,
+    heard_at: Instant,
+    peaks: [f32; 2],
+}
+
 #[derive(Default)]
 struct Shared {
+    /// What was handed over and not yet taken by [`Player::levels`], in order.
+    levels: Mutex<VecDeque<Level>>,
     status: Mutex<Option<Status>>,
     anchors: Mutex<Anchors>,
     problem: Mutex<Option<String>>,
@@ -235,6 +249,8 @@ impl Player {
     pub fn start(device: Option<String>) -> Self {
         let (commands, received) = mpsc::channel();
         let shared = Arc::new(Shared::default());
+        // All the room it takes, so that the callback never has to ask for any.
+        lock(&shared.levels).reserve(LEVELS);
         let started = thread::Builder::new().name("cannotcut-sound".to_string()).spawn({
             let shared = shared.clone();
             let commands = commands.clone();
@@ -374,6 +390,14 @@ impl Player {
         anchor.position(now, self.delay)
     }
 
+    /// The largest samples, left and right, of what was heard up to `now` since this was last
+    /// asked; 1 is the loudest a file can hold, and more than that is cut off.
+    pub fn levels(&self, now: Instant) -> [f32; 2] {
+        take_levels(&mut lock(&self.shared.levels), now, self.delay, |play| {
+            Some(play) == self.playing || Some(play) == self.replaced
+        })
+    }
+
     /// What went wrong most recently, if anything: a clip whose sound could not be read, or
     /// trouble with the sound card.
     pub fn problem(&self) -> Option<String> {
@@ -386,6 +410,28 @@ impl Drop for Player {
         // The sound thread ends when it finds the other end of its commands gone.
         self.stop();
     }
+}
+
+/// The largest of the `levels` heard by `now`, which are taken out; of the plays `counts` holds
+/// for.
+fn take_levels(
+    levels: &mut VecDeque<Level>,
+    now: Instant,
+    delay: Duration,
+    counts: impl Fn(u64) -> bool,
+) -> [f32; 2] {
+    let mut peaks = [0.0f32; 2];
+    while let Some(level) = levels.front().copied() {
+        let counted = counts(level.play);
+        if counted && level.heard_at + delay > now {
+            break;
+        }
+        levels.pop_front();
+        if counted {
+            peaks = [peaks[0].max(level.peaks[0]), peaks[1].max(level.peaks[1])];
+        }
+    }
+    peaks
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
@@ -478,6 +524,7 @@ where
     let channels = usize::from(config.channels);
     let rate = config.sample_rate;
     let mut playing: Option<Playing> = None;
+    let mut unsaid = [0.0f32; 2];
     let callback_shared = shared.clone();
     let error_shared = shared.clone();
     let reopen = commands.clone();
@@ -504,12 +551,14 @@ where
             };
             let count = frames.min(play.samples.slots() / CHANNELS);
             let mut outputs = data.chunks_exact_mut(channels);
+            let mut peaks = [0.0f32; 2];
             if let Ok(chunk) = play.samples.read_chunk(count * CHANNELS) {
                 let (first, second) = chunk.as_slices();
                 let mut samples = first.iter().chain(second).copied();
                 for output in outputs.by_ref().take(count) {
                     let left = samples.next().unwrap_or(0.0);
                     let right = samples.next().unwrap_or(0.0);
+                    peaks = [peaks[0].max(left.abs()), peaks[1].max(right.abs())];
                     if channels == 1 {
                         output[0] = T::from_sample((left + right) * 0.5);
                     } else {
@@ -545,6 +594,16 @@ where
                     anchors.previous = anchors.latest;
                 }
                 anchors.latest = Some(anchor);
+            }
+            // Nor for this: the peaks go along with the next ones then.
+            unsaid = [unsaid[0].max(peaks[0]), unsaid[1].max(peaks[1])];
+            if let Ok(mut levels) = callback_shared.levels.try_lock() {
+                if levels.len() >= LEVELS {
+                    levels.pop_front();
+                }
+                let heard_at = Instant::now() + delay;
+                levels.push_back(Level { play: play.id, heard_at, peaks: unsaid });
+                unsaid = [0.0; 2];
             }
             play.handed += count as u64;
         },
@@ -768,5 +827,26 @@ fn consumer_len(samples: &rtrb::Producer<f32>, capacity: usize) -> usize {
 fn note_problem(shared: &Shared, mixer: &mut Mixer) {
     if let Some(problem) = mixer.problem.take() {
         *lock(&shared.problem) = Some(problem);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn levels_come_when_they_are_heard() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let level = |play, ms, left, right| Level { play, heard_at: at(ms), peaks: [left, right] };
+        // The first is of a play that was stopped.
+        let mut levels =
+            VecDeque::from([level(1, 0, 1.0, 1.0), level(2, 10, 0.5, 0.1), level(2, 20, 0.2, 0.3), level(2, 90, 0.9, 0.9)]);
+        let delay = Duration::from_millis(50);
+        let mut take = |ms| take_levels(&mut levels, at(ms), delay, |play| play == 2);
+        assert_eq!(take(55), [0.0, 0.0]);
+        assert_eq!(take(75), [0.5, 0.3]);
+        assert_eq!(take(75), [0.0, 0.0]);
+        assert_eq!(take(140), [0.9, 0.9]);
     }
 }

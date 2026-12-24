@@ -144,6 +144,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | `appearance.rs`, `about.rs`, `sound_output.rs` | 203, 158, 312 | Those dialogs. |
 | `settings.rs` | 380 | `settings.json`: sound, look, layout, export, media view, recent projects (`remember_project` when one is opened or saved; listed by `recent_menu` in `panels.rs`). |
 | `icons.rs` | 108 | `Icon`: Tabler SVGs in `icons/`. |
+| `level_meter.rs` | 215 | The level meter right of the lanes: `Levels` fed each play tick from `Player::levels` (peaks noted by the sound callback, taken when heard). |
 | `frame_meter.rs` | 180 | How smoothly the window draws (`CANNOTCUT_FRAME_LOG`). |
 | `web_search.rs` | 142 | Opens a web search, for missing fonts. |
 

@@ -667,7 +667,7 @@ impl App {
             return None;
         }
         // The lanes alone, beside the tracks' buttons.
-        let lanes = width - crate::lane_bar::LANE_BAR_WIDTH - HEADER_WIDTH;
+        let lanes = width - crate::lane_bar::LANE_BAR_WIDTH - HEADER_WIDTH - crate::level_meter::meter_width(width);
         let level = zoom_level(self.timeline_view, self.history.timeline(), lanes);
         let to = move |level: f32| {
             let timeline = self.history.timeline();
@@ -720,7 +720,13 @@ impl App {
         let bar = canvas(crate::lane_bar::LaneBar { scrolled: down, most })
             .width(crate::lane_bar::LANE_BAR_WIDTH)
             .height(height);
-        row![bar, self.track_headers(height, down, most, width - crate::lane_bar::LANE_BAR_WIDTH), panel.scrolled(down)].into()
+        let meter_width = crate::level_meter::meter_width(width);
+        let reach = width - crate::lane_bar::LANE_BAR_WIDTH - meter_width;
+        let meter = (meter_width > 0.0).then(|| {
+            let meter = canvas(crate::level_meter::LevelMeter(self.levels)).width(meter_width).height(height);
+            hint(meter, "How loud it is, in decibels. A red light on top: too loud, tap to clear")
+        });
+        row![bar, self.track_headers(height, down, most, reach), panel.scrolled(down)].push(meter).into()
     }
 
     /// The button that hides or shows a side panel, at the end of the top bar on its side:

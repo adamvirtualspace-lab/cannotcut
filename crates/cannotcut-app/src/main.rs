@@ -18,6 +18,7 @@ mod motion;
 mod number_box;
 mod icons;
 mod lane_bar;
+mod level_meter;
 mod panels;
 mod placement;
 mod title_bar;
@@ -489,6 +490,8 @@ enum Message {
     ScaleLinkToggled,
     /// A shape's corners to be as round as each other, or each its own.
     CornerLinkToggled,
+    /// The marks and lights of the level meter put out.
+    LevelsCleared,
     /// The selected clip's picture put back as it comes: fitted, centred, covering.
     TransformReset,
     /// The selected clip to come in this way over the one before it.
@@ -1172,6 +1175,8 @@ struct App {
     scale_linked: bool,
     /// Changing how round one corner of a shape is changes them all.
     corners_linked: bool,
+    /// How loud what is heard is, for the meter.
+    levels: level_meter::Levels,
     /// The selected clip's shadows and lines being dragged, and the edit they make.
     style_drag: Option<(Style, Edit)>,
     /// The project's light being dragged.
@@ -1457,6 +1462,7 @@ impl App {
             transform_drag: None,
             scale_linked: true,
             corners_linked: true,
+            levels: level_meter::Levels::SILENT,
             style_drag: None,
             light_drag: None,
             animator_shown: Slot::In,
@@ -2292,6 +2298,7 @@ impl App {
         // frames after that, and which of the two changes from run to run, which would move
         // the pictures against the sound by as much. What is drawn now goes up next.
         let now = playback.ticks.steady(Instant::now());
+        self.levels.hear(self.sound.levels(now), now);
         let frame = match playback.clock {
             Clock::Sound { asked_at } => match self.sound.position(now) {
                 Some(seconds) => playback.frame_at(seconds * rate),
@@ -3166,6 +3173,7 @@ impl App {
                     }
                     self.preview = None;
                     self.sound_opened = self.sound.opened();
+                    self.levels = level_meter::Levels::SILENT;
                     let clock = match self.sound.status() {
                         SoundStatus::Ready { .. } if !self.silent => {
                             let delay = self.output_delay().unwrap_or(0);
@@ -3385,6 +3393,7 @@ impl App {
                 return self.show_frame(self.playhead);
             }
             Message::ScaleLinkToggled => self.scale_linked = !self.scale_linked,
+            Message::LevelsCleared => self.levels = level_meter::Levels::SILENT,
             Message::CornerLinkToggled => self.corners_linked = !self.corners_linked,
             Message::StyleChanged(style) => {
                 // Shown in the viewer while dragging; made an edit once let go.
@@ -5384,6 +5393,7 @@ impl App {
     fn stop_playing(&mut self) {
         self.playback = None;
         self.sound.stop();
+        self.levels.stop();
     }
 
     /// Puts the playhead where the user wants it, which ends playback.
