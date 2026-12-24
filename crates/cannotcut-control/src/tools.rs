@@ -173,6 +173,15 @@ fn build() -> Value {
             &["track"],
         ),
         tool(
+            "move_track",
+            "Moves a track with its clips up or down the stack. Higher tracks cover lower ones.",
+            json!({
+                "track": int("The track's index"),
+                "to": int("The index it is to have, 0 the bottom"),
+            }),
+            &["track", "to"],
+        ),
+        tool(
             "set_track",
             "Mutes a track's sound or lets it be heard, hides its pictures or shows them, or makes it magnetic (clips close up around edits) or free.",
             json!({

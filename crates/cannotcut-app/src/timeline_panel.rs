@@ -47,6 +47,8 @@ const CUT_REACH: f32 = 14.0;
 /// How long a transition dropped on a cut lasts, in seconds.
 const DROPPED_TRANSITION: f64 = 0.5;
 pub const LANE_GAP: f32 = 4.0;
+/// Under the lowest lane, room for the button that adds a track there.
+pub const NEW_TRACK_HEIGHT: f32 = 24.0;
 /// The part of a lane, from its bottom, that a clip's waveform takes up.
 const WAVEFORM_HEIGHT: f32 = 16.0;
 /// How far below full scale, in decibels, the quietest sound drawn is.
@@ -82,9 +84,9 @@ const WHEEL_LINE: f32 = 60.0;
 const LANE_STEP: f32 = LANE_HEIGHT + LANE_GAP;
 
 /// How far down `tracks` lanes can be scrolled in a panel `height` tall, in logical pixels:
-/// enough to bring the bottom lane in, no more.
+/// enough to bring in the bottom lane and the button under it, no more.
 pub fn most_scrolled(tracks: usize, height: f32) -> f32 {
-    (RULER_HEIGHT + LANE_GAP + tracks as f32 * LANE_STEP - height).max(0.0)
+    (RULER_HEIGHT + LANE_GAP + tracks as f32 * LANE_STEP + NEW_TRACK_HEIGHT - height).max(0.0)
 }
 
 /// How far down a turn of the wheel scrolls the lanes, in logical pixels: a lane for each
@@ -1867,7 +1869,7 @@ mod tests {
     fn scrolled_down_the_lanes_in_sight_are_the_lower_tracks() {
         let (timeline, ids) = project();
         // Room for one lane: the top track (the overlay) is in it until scrolled past.
-        let height = RULER_HEIGHT + LANE_GAP + LANE_STEP;
+        let height = RULER_HEIGHT + LANE_GAP + LANE_STEP + NEW_TRACK_HEIGHT;
         assert_eq!(most_scrolled(2, height), LANE_STEP);
         assert_eq!(most_scrolled(1, height), 0.0);
         let top_lane = RULER_HEIGHT + LANE_GAP + LANE_HEIGHT / 2.0;
@@ -1882,7 +1884,7 @@ mod tests {
         // Part of the way: some of both lanes, and none of either over the ruler.
         let part = panel(&timeline, 0).height(height).scrolled(LANE_STEP / 2.0);
         assert_eq!(part.track_at(RULER_HEIGHT + 4.0), Some(1));
-        assert_eq!(part.track_at(height - 4.0), Some(MAIN_TRACK));
+        assert_eq!(part.track_at(height - NEW_TRACK_HEIGHT - 4.0), Some(MAIN_TRACK));
         assert_eq!(part.track_at(RULER_HEIGHT - 1.0), None);
     }
 

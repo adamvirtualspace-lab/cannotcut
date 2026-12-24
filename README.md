@@ -40,6 +40,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Type exact values into any number in *Details*, sums too: `120*2` gives 240
 - Push one clip into another to crossfade them, picture and sound; drag a transition onto it to change how
 - Hide a whole track with its eye button, or mute it with the speaker
+- Add tracks above or below the others with the + buttons beside them; drag a track by the dots at its left to move it up or down
 - Undo and redo (up to 500 steps)
 
 **Make it look good**

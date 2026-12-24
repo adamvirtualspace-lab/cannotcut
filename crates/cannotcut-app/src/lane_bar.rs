@@ -2,14 +2,16 @@
 //! more tracks than room: drag its thumb, press above or below it, or turn the wheel over it,
 //! to bring other tracks in. And [`Scrolled`], which moves the buttons along with the lanes.
 
+use cannotcut_timeline::Edit;
 use iced::advanced::widget::{Operation, Tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer};
+use iced::keyboard::{self, key};
 use iced::mouse;
 use iced::widget::canvas::{self, Frame, Path};
-use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector};
+use iced::{Color, Element, Event, Length, Point, Rectangle, Renderer, Size, Theme, Vector, window};
 
 use crate::Message;
-use crate::timeline_panel::{LANE_GAP, RULER_HEIGHT};
+use crate::timeline_panel::{Action, LANE_GAP, LANE_HEIGHT, RULER_HEIGHT};
 
 /// How wide the bar is.
 pub const LANE_BAR_WIDTH: f32 = 12.0;
@@ -156,6 +158,172 @@ impl canvas::Program<Message> for LaneBar {
             mouse::Interaction::Pointer
         } else {
             mouse::Interaction::None
+        }
+    }
+}
+
+/// How wide the column of handles that move tracks is.
+pub const TRACK_GRIP_WIDTH: f32 = 18.0;
+/// A dot of a handle, and from one to the next.
+const DOT: f32 = 3.0;
+const DOT_STEP: f32 = 6.0;
+/// A track dragged this near the top or bottom scrolls the lanes, this many pixels a frame.
+const SCROLL_ZONE: f32 = 14.0;
+const SCROLL_STEP: f32 = 5.0;
+
+/// The handles left of the tracks' buttons: one shows on the track the pointer is on, to drag
+/// it up or down among the others. The timeline shows the new order as it goes; Esc gives up.
+pub struct TrackGrips {
+    pub tracks: usize,
+    /// As in [`LaneBar`].
+    pub scrolled: f32,
+    pub most: f32,
+    /// How far the lanes go on from this column's left edge.
+    pub reach: f32,
+}
+
+#[derive(Default)]
+pub struct GripState {
+    /// The lane the pointer is on, 0 the top one.
+    hover: Option<usize>,
+    /// The track being moved, and where to: as they are counted from the bottom.
+    drag: Option<(usize, usize)>,
+}
+
+impl TrackGrips {
+    fn lane_top(&self, lane: usize) -> f32 {
+        RULER_HEIGHT + LANE_GAP + lane as f32 * (LANE_HEIGHT + LANE_GAP) - self.scrolled
+    }
+
+    /// The lane at height `y`, if one shows there.
+    fn lane_at(&self, y: f32) -> Option<usize> {
+        let lane = ((y - self.lane_top(0)) / (LANE_HEIGHT + LANE_GAP)).floor();
+        (y >= RULER_HEIGHT && lane >= 0.0 && (lane as usize) < self.tracks).then_some(lane as usize)
+    }
+
+    /// The lane nearest to height `y`.
+    fn lane_near(&self, y: f32) -> usize {
+        let lane = ((y - self.lane_top(0)) / (LANE_HEIGHT + LANE_GAP)).floor().max(0.0);
+        (lane as usize).min(self.tracks.saturating_sub(1))
+    }
+
+    /// The top of the stack is the top lane.
+    fn track_of(&self, lane: usize) -> usize {
+        self.tracks.saturating_sub(1).saturating_sub(lane)
+    }
+
+    /// Takes the track held to height `y`: what to tell when that changes the order.
+    fn drag_to(&self, state: &mut GripState, y: f32) -> Option<Action> {
+        let (from, to) = state.drag.as_mut()?;
+        let now = self.track_of(self.lane_near(y));
+        (now != *to).then(|| {
+            *to = now;
+            if now == *from { Action::Cancel } else { Action::Preview(Edit::MoveTrack { from: *from, to: now }) }
+        })
+    }
+}
+
+impl canvas::Program<Message> for TrackGrips {
+    type State = GripState;
+
+    fn update(
+        &self,
+        state: &mut GripState,
+        event: &Event,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Option<canvas::Action<Message>> {
+        let tell = |action| canvas::Action::publish(Message::Timeline(action));
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
+                let track = self.track_of(self.lane_at(cursor.position_in(bounds)?.y)?);
+                state.drag = Some((track, track));
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.drag.is_some() => {
+                let y = cursor.land().position()?.y - bounds.y;
+                let told = self.drag_to(state, y).map_or_else(canvas::Action::request_redraw, tell);
+                Some(told.and_capture())
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. } | mouse::Event::CursorLeft) => {
+                let lanes = Rectangle { width: self.reach, ..bounds };
+                let hover = cursor.position_in(lanes).and_then(|at| self.lane_at(at.y));
+                (hover != state.hover).then(|| {
+                    state.hover = hover;
+                    canvas::Action::request_redraw()
+                })
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)) => {
+                let (from, to) = state.drag.take()?;
+                state.hover = Some(self.track_of(to));
+                let ended = if from == to {
+                    canvas::Action::request_redraw()
+                } else {
+                    tell(Action::Commit(Edit::MoveTrack { from, to }))
+                };
+                Some(ended.and_capture())
+            }
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(key::Named::Escape),
+                ..
+            }) if state.drag.take().is_some() => Some(tell(Action::Cancel).and_capture()),
+            // Held near the top or bottom, the lanes scroll under it.
+            Event::Window(window::Event::RedrawRequested(_)) if state.drag.is_some() => {
+                let y = cursor.land().position()?.y - bounds.y;
+                if let Some(action) = self.drag_to(state, y) {
+                    return Some(tell(action));
+                }
+                let by = if y < RULER_HEIGHT + SCROLL_ZONE && self.scrolled > 0.0 {
+                    -SCROLL_STEP
+                } else if y > bounds.height - SCROLL_ZONE && self.scrolled < self.most {
+                    SCROLL_STEP
+                } else {
+                    return None;
+                };
+                let down = (self.scrolled + by).clamp(0.0, self.most);
+                Some(canvas::Action::publish(Message::TracksScrolled(down)))
+            }
+            _ => None,
+        }
+    }
+
+    fn draw(
+        &self,
+        state: &GripState,
+        renderer: &Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = Frame::new(renderer, bounds.size());
+        let held = state.drag.map(|(_, to)| self.track_of(to));
+        if let Some(lane) = held.or(state.hover).filter(|lane| *lane < self.tracks) {
+            let color = if held.is_some() { crate::theme::accent() } else { crate::theme::TEXT_DIM };
+            let left = (bounds.width - DOT_STEP - DOT) / 2.0;
+            let top = self.lane_top(lane) + (LANE_HEIGHT - 2.0 * DOT_STEP - DOT) / 2.0;
+            for (column, row) in (0..2).flat_map(|column| (0..3).map(move |row| (column, row))) {
+                let at = Point::new(left + column as f32 * DOT_STEP, top + row as f32 * DOT_STEP);
+                // None over the ruler, which lanes scrolled up go under.
+                if at.y >= RULER_HEIGHT {
+                    frame.fill_rectangle(at, Size::new(DOT, DOT), color);
+                }
+            }
+        }
+        vec![frame.into_geometry()]
+    }
+
+    fn mouse_interaction(
+        &self,
+        state: &GripState,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> mouse::Interaction {
+        if state.drag.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
+        match cursor.position_in(bounds).and_then(|at| self.lane_at(at.y)) {
+            Some(_) => mouse::Interaction::Grab,
+            None => mouse::Interaction::None,
         }
     }
 }
@@ -332,6 +500,42 @@ mod tests {
             _ => None,
         };
         assert_eq!(down, Some(0.0));
+    }
+
+    #[test]
+    fn a_track_dragged_by_its_handle_goes_among_the_others() {
+        use canvas::Program;
+        let grips = TrackGrips { tracks: 3, scrolled: 0.0, most: 0.0, reach: 800.0 };
+        let bounds = Rectangle::new(Point::new(100.0, 400.0), Size::new(TRACK_GRIP_WIDTH, 200.0));
+        let mut state = GripState::default();
+        let mut send = |event: mouse::Event, x: f32, lane: usize| {
+            let at = Point::new(x, bounds.y + grips.lane_top(lane) + LANE_HEIGHT / 2.0);
+            let action = grips.update(&mut state, &Event::Mouse(event), bounds, mouse::Cursor::Available(at));
+            let told = action.and_then(|action| action.into_inner().0);
+            let told = told.map(|message| match message {
+                Message::Timeline(Action::Preview(edit)) => ("shown", Some(edit)),
+                Message::Timeline(Action::Commit(edit)) => ("made", Some(edit)),
+                Message::Timeline(Action::Cancel) => ("back", None),
+                _ => panic!("something else"),
+            });
+            (told, state.hover)
+        };
+        let moved = mouse::Event::CursorMoved { position: Point::ORIGIN };
+        let (press, release) = (
+            mouse::Event::ButtonPressed(mouse::Button::Left),
+            mouse::Event::ButtonReleased(mouse::Button::Left),
+        );
+        // It shows with the pointer anywhere along the track; a press there is not on it.
+        assert_eq!(send(moved, 500.0, 1), (None, Some(1)));
+        assert_eq!(send(press, 500.0, 1).0, None);
+        assert_eq!(send(moved, 500.0, 2), (None, Some(2)));
+        // Held at the bottom track and taken to the top one, and past one on the way.
+        send(press, 105.0, 2);
+        let edit = |to| Some(Edit::MoveTrack { from: 0, to });
+        assert_eq!(send(moved, 105.0, 1).0, Some(("shown", edit(1))));
+        assert_eq!(send(moved, 105.0, 2).0, Some(("back", None)));
+        assert_eq!(send(moved, 105.0, 0).0, Some(("shown", edit(2))));
+        assert_eq!(send(release, 105.0, 0), (Some(("made", edit(2))), Some(0)));
     }
 
     #[test]

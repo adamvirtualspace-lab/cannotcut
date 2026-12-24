@@ -99,6 +99,11 @@ pub enum Edit {
     RemoveTrack {
         index: usize,
     },
+    /// Moves a track up or down the stack, to be number `to`; those between make room.
+    MoveTrack {
+        from: usize,
+        to: usize,
+    },
     /// Puts a new clip on a track, starting at frame `at`.
     Place {
         track: usize,
@@ -312,6 +317,7 @@ impl Edit {
         match self {
             Self::AddTrack { .. } => "Add track",
             Self::RemoveTrack { .. } => "Remove track",
+            Self::MoveTrack { .. } => "Move track",
             Self::Place { .. } => "Add clip",
             Self::PlaceCopy { .. } => "Paste",
             Self::Split { .. } => "Split",
@@ -503,6 +509,14 @@ impl Timeline {
                     return Err(EditError::NoSuchTrack(*index));
                 }
                 self.tracks.remove(*index);
+                Ok(None)
+            }
+            Edit::MoveTrack { from, to } => {
+                if let Some(missing) = [*from, *to].into_iter().find(|index| *index >= self.tracks.len()) {
+                    return Err(EditError::NoSuchTrack(missing));
+                }
+                let track = self.tracks.remove(*from);
+                self.tracks.insert(*to, track);
                 Ok(None)
             }
             Edit::Place {
@@ -1047,13 +1061,22 @@ impl Timeline {
         if self.has_no_clips() && !asset.sound { asset.media.rate } else { self.rate }
     }
 
+    /// The main track, which clips go on by themselves: the lowest magnetic video track, so that
+    /// it stays the same one with others put under it; else the lowest video track.
+    pub fn main_track(&self) -> Option<usize> {
+        let video = |track: &Track| track.kind == TrackKind::Video;
+        self.tracks()
+            .position(|track| video(track) && track.magnetic)
+            .or_else(|| self.tracks().position(video))
+    }
+
     /// The track an asset goes on unless told otherwise, with the edit that adds it if need be:
-    /// for one with pictures the lowest video track, which is the main track.
+    /// for one with pictures the main track.
     pub fn track_for(&self, asset: &Asset) -> (usize, Option<Edit>) {
         if asset.sound {
             return self.sound_track();
         }
-        match self.tracks().position(|track| track.kind == TrackKind::Video) {
+        match self.main_track() {
             Some(index) => (index, None),
             None => {
                 let name = "Main".to_string();
@@ -1103,8 +1126,7 @@ impl Timeline {
     /// track, so that words and what else is laid over the picture stay over it; on a new track
     /// there when that place is taken.
     pub fn add_shape(&self, shape: Title, at: i64, duration: i64) -> Edit {
-        const TRACK: usize = 1;
-        let track = TRACK.min(self.tracks.len());
+        let track = self.main_track().map_or(1, |main| main + 1).min(self.tracks.len());
         let clip = NewClip::title(shape, duration, self.rate);
         let free = self.track(track).is_some_and(|track| {
             track.kind == TrackKind::Video
@@ -2065,6 +2087,30 @@ mod tests {
             muted: true,
         });
         assert_eq!(missing, Err(EditError::NoSuchTrack(3)));
+    }
+
+    #[test]
+    fn a_track_can_be_moved_and_the_main_one_stays_the_main_one() {
+        let mut timeline = Timeline::new("t", RATE);
+        let add = |index, name: &str| Edit::AddTrack { index, kind: TrackKind::Video, name: name.to_string() };
+        timeline.apply(&add(1, "Over")).unwrap();
+        timeline.apply(&add(0, "Under")).unwrap();
+        let names = |timeline: &Timeline| -> Vec<String> { timeline.tracks().map(|track| track.name.clone()).collect() };
+        let main = names(&timeline)[1].clone();
+        assert_eq!(timeline.main_track(), Some(1));
+        let mut history = History::new(timeline);
+        history.apply(&Edit::MoveTrack { from: 0, to: 2 }).unwrap();
+        assert_eq!(names(history.timeline()), [main.as_str(), "Over", "Under"]);
+        assert_eq!(history.timeline().main_track(), Some(0));
+        history.apply(&Edit::MoveTrack { from: 0, to: 1 }).unwrap();
+        assert_eq!(names(history.timeline()), ["Over", main.as_str(), "Under"]);
+        // Which one is magnetic goes along, into the file too.
+        assert_eq!(history.timeline().main_track(), Some(1));
+        let back = Timeline::from_otio(&history.timeline().to_otio()).unwrap();
+        assert_eq!(back.main_track(), Some(1));
+        history.undo();
+        assert_eq!(names(history.timeline()), [main.as_str(), "Over", "Under"]);
+        assert_eq!(history.apply(&Edit::MoveTrack { from: 0, to: 3 }), Err(EditError::NoSuchTrack(3)));
     }
 
     #[test]

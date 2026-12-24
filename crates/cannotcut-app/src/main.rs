@@ -67,7 +67,7 @@ use settings::Settings;
 use sound_output::{Outputs, SyncTest};
 use theme::{button, ui_text};
 use timeline_panel::{
-    Action, Carried, LANE_GAP, LANE_HEIGHT, PANEL_HEIGHT, RULER_HEIGHT, View, Waveforms,
+    Action, Carried, LANE_GAP, LANE_HEIGHT, NEW_TRACK_HEIGHT, PANEL_HEIGHT, RULER_HEIGHT, View, Waveforms,
     timecode_base, timeline_panel,
 };
 use viewer::{Composite, YuvPicture, renderer_probe};
@@ -200,8 +200,10 @@ const MAX_VOLUME: f32 = MOST_VOLUME;
 /// Wide enough for "200%", so the slider beside it stays put.
 const VOLUME_LABEL_WIDTH: f32 = 44.0;
 const VOLUME_SPACING: f32 = 8.0;
-/// The column of track buttons left of the timeline panel.
-const HEADER_WIDTH: f32 = 3.0 * ICON_BUTTON_WIDTH + 2.0 * HEADER_SPACING + 12.0;
+/// The track buttons left of the timeline panel.
+const TRACK_BUTTONS_WIDTH: f32 = 3.0 * ICON_BUTTON_WIDTH + 2.0 * HEADER_SPACING + 8.0;
+/// The column they are in, with the handles that move tracks before them.
+const HEADER_WIDTH: f32 = lane_bar::TRACK_GRIP_WIDTH + TRACK_BUTTONS_WIDTH;
 /// Between the buttons beside a lane.
 const HEADER_SPACING: f32 = 4.0;
 /// The rate of a project until its first clip sets it.
@@ -453,7 +455,8 @@ enum Message {
     TracksScrolled(f32),
     /// The wheel turned to go up or down through the tracks, which can be scrolled this far.
     TracksWheel(iced::mouse::ScrollDelta, f32),
-    AddTrack,
+    /// A new track, on top of the others or, with true, under them.
+    AddTrack(bool),
     /// Silence a track, or let it be heard again.
     ToggleMute(usize),
     /// Take a track's pictures out of the film, or show them again.
@@ -3264,10 +3267,12 @@ impl App {
                     return self.timeline_changed();
                 }
             }
-            Message::AddTrack => {
+            Message::AddTrack(under) => {
                 let tracks = self.history.timeline().tracks().len();
+                // Scrolled to where it goes: no further than there is to scroll.
+                self.tracks_scrolled = motion::Glide::at(if under { f32::MAX } else { 0.0 });
                 return self.edit(&Edit::AddTrack {
-                    index: tracks,
+                    index: if under { 0 } else { tracks },
                     kind: TrackKind::Video,
                     name: format!("Video {}", tracks + 1),
                 });
@@ -5013,7 +5018,7 @@ impl App {
         let found = timeline
             .tracks()
             .enumerate()
-            .skip(1)
+            .skip(timeline.main_track().map_or(1, |main| main + 1))
             .find(|(_, track)| free(track))
             .map(|(index, _)| index);
         let clip = NewClip::title(Title::new("Text"), duration, rate);
@@ -6484,8 +6489,19 @@ impl App {
 
     /// Buttons beside each lane of the timeline panel, lined up with it: whether its clips
     /// keep together, whether its sound is heard, and whether its pictures are seen.
-    /// Scrolled `down` as the lanes are, out of the `most` they can be.
-    fn track_headers(&self, height: f32, down: f32, most: f32) -> Element<'_, Message> {
+    /// Over and under them, buttons for a new track there; before them, the handles tracks are
+    /// moved by. Scrolled `down` as the lanes are, out of the `most` they can be; the lanes go
+    /// on for `reach` from the column's left edge.
+    fn track_headers(&self, height: f32, down: f32, most: f32, reach: f32) -> Element<'_, Message> {
+        let new_track = |under: bool, about: &'static str| {
+            let face = container(icons::icon(Icon::Import, 14.0, theme::TEXT)).center_x(Fill).center_y(Fill);
+            let add = button(face)
+                .padding(0)
+                .width(TRACK_BUTTONS_WIDTH - 8.0)
+                .height(NEW_TRACK_HEIGHT - 6.0)
+                .on_press(Message::AddTrack(under));
+            container(hint(add, about)).center_x(TRACK_BUTTONS_WIDTH).center_y(NEW_TRACK_HEIGHT)
+        };
         let tracks = self.preview.as_ref().map_or(self.history.timeline(), |preview| &preview.timeline).tracks();
         // The top of the stack is the top lane.
         let buttons = tracks.enumerate().rev().map(|(index, track)| {
@@ -6541,7 +6557,8 @@ impl App {
             .center_y(LANE_HEIGHT)
             .into()
         });
-        let column = Column::with_children(buttons)
+        let under = new_track(true, "New track below the others").into();
+        let column = Column::with_children(buttons.chain([under]))
             .spacing(LANE_GAP)
             .padding(iced::Padding {
                 top: LANE_GAP,
@@ -6550,10 +6567,15 @@ impl App {
         // Cut off beside the ruler's bottom, as the lanes are.
         let lanes = (height - RULER_HEIGHT).max(0.0);
         let headers = column![
-            iced::widget::space().height(RULER_HEIGHT),
-            lane_bar::Scrolled::new(column, down, HEADER_WIDTH, lanes),
+            container(new_track(false, "New track on top")).center_y(RULER_HEIGHT),
+            lane_bar::Scrolled::new(column, down, TRACK_BUTTONS_WIDTH, lanes),
         ]
-        .width(HEADER_WIDTH);
+        .width(TRACK_BUTTONS_WIDTH);
+        let tracks = self.history.timeline().tracks().len();
+        let grips = iced::widget::canvas(lane_bar::TrackGrips { tracks, scrolled: down, most, reach })
+            .width(lane_bar::TRACK_GRIP_WIDTH)
+            .height(height);
+        let headers = row![grips, headers];
         // The wheel over the buttons goes up and down through the tracks.
         iced::widget::mouse_area(headers)
             .on_scroll(move |delta| Message::TracksWheel(delta, most))

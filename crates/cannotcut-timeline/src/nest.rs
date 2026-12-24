@@ -431,10 +431,12 @@ impl Timeline {
         shots
     }
 
-    /// The first clip with a media file, in track order and looking into nested projects: the
-    /// one a film takes its shape from.
+    /// The first clip with a media file, the main track's first, then in track order, looking
+    /// into nested projects: the one a film takes its shape from.
     pub fn first_shot(&self) -> Option<Shot<'_>> {
-        self.tracks()
+        let main = self.main_track().and_then(|main| self.track(main));
+        main.into_iter()
+            .chain(self.tracks())
             // A clip on an audio track is heard, not seen.
             .filter(|track| track.kind == TrackKind::Video)
             .flat_map(|track| track.clips())

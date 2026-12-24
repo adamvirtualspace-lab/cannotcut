@@ -549,7 +549,7 @@ impl App {
                 Part::Timeline => {
                     let tools = tools_row.take().unwrap_or_else(|| space().into());
                     let height = (size.height - TOOLS_HEIGHT).max(0.0);
-                    (tools_strip(tools), self.timeline_body(height))
+                    (tools_strip(tools), self.timeline_body(height, size.width))
                 }
             };
             // The title bar is taken up wherever its content is not.
@@ -621,7 +621,7 @@ impl App {
             };
             let lower = container(column![
                 across(bar.into()),
-                self.timeline_body(height),
+                self.timeline_body(height, room),
             ])
             .style(theme::panel);
             return Middle {
@@ -642,7 +642,7 @@ impl App {
         };
         let lower = container(column![
             across(bar.into()),
-            self.timeline_body(heights.timeline),
+            self.timeline_body(heights.timeline, room),
         ])
         .style(theme::panel);
         let panels = column![
@@ -691,8 +691,8 @@ impl App {
         Some(container(control).padding(Padding { right: BAR_PADDING, ..Padding::ZERO }).center_y(TOOLS_HEIGHT).into())
     }
 
-    /// The tracks under the ruler, `height` tall, with their buttons beside them.
-    fn timeline_body(&self, height: f32) -> Element<'_, Message> {
+    /// The tracks under the ruler, `height` tall and `width` wide, with their buttons beside them.
+    fn timeline_body(&self, height: f32, width: f32) -> Element<'_, Message> {
         let timeline = self.history.timeline();
         let shown = self
             .preview
@@ -720,7 +720,7 @@ impl App {
         let bar = canvas(crate::lane_bar::LaneBar { scrolled: down, most })
             .width(crate::lane_bar::LANE_BAR_WIDTH)
             .height(height);
-        row![bar, self.track_headers(height, down, most), panel.scrolled(down)].into()
+        row![bar, self.track_headers(height, down, most, width - crate::lane_bar::LANE_BAR_WIDTH), panel.scrolled(down)].into()
     }
 
     /// The button that hides or shows a side panel, at the end of the top bar on its side:
@@ -2680,7 +2680,7 @@ impl App {
             Icon::AddTrack,
             "Add track",
             "Add track",
-            Some(Message::AddTrack),
+            Some(Message::AddTrack(false)),
             2,
         ));
         let menu_after = controls.len();

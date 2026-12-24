@@ -41,7 +41,9 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
   timeline or not. Saved under `metadata.cannotcut.assets`; the Media panel lists it.
   Its `folder` is a path (`Music/Intro`) in `Timeline::folders`, which are the
   project's own, not folders on disk.
-- **Track 0 is the main track** and starts magnetic (clips keep together).
+- **The main track** (`Timeline::main_track`) is the lowest magnetic video track, else the
+  lowest video track. A new project's is track 0; others can go under it, and
+  `Edit::MoveTrack` reorders them. Magnetic means clips keep together.
   Video tracks are stacked bottom first; clips on `TrackKind::Audio` tracks are
   only heard. `Track::muted` silences a track; `Track::hidden` leaves its pictures
   out of the viewer and exports.
@@ -127,6 +129,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | `media_panel.rs` | 1170 | The Media tab: `media_list` as `media_rows`, `media_table` or `media_grid` (`MediaLook`: view, `SortBy`, direction, zoom; kept in the settings), `sort`. Folders: `shown_folder`, `folder_path`, `FolderAction` → `folder_action`, `drop_in_folder`, `pick_media` (Ctrl/Shift), `files_in` (a folder on disk). `look_into_media` reads file dates, sizes and grid pictures in the background into `MediaFacts`. |
 | `timeline_panel.rs` | 1670 | `TimelinePanel`: draws ruler, lanes, clips and waveforms; turns the pointer into `Action`s (`Gesture`, `Hit`, `snap`, `trim`, `relocate`, `relocate_all` for a selection (`Edit::MoveTogether`), `bring` for media dragged in, `pan` when a drag reaches an edge). `View` is the zoom; `zoom_level` / `at_zoom_level` tie it to the slider (`zoom_control` in `panels.rs`). |
 | `lane_bar.rs` | 346 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. |
+| `lane_bar.rs` | 346 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. `TrackGrips`: the handles that move tracks. |
 | `viewer.rs` / `viewer.wgsl` | 755 / 445 | The GPU viewer: `YuvPicture`, `Composite` (all layers), `Pipeline`; `renderer_probe` tells if the GPU path works. |
 | `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. `Gizmo::apart`: a shape's corners resize freely, and in proportion with Shift; other pictures the other way round. |
 | `number_box.rs` | 297 | Typed values with sums; `NumberKey` names each value (set in `App::number_set`). |

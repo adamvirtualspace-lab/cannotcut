@@ -30,6 +30,10 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String
         "add_text" => add_text(timeline, host.state().playhead, args)?,
         "add_track" => add_track(timeline, args)?,
         "remove_track" => Edit::RemoveTrack { index: need_track(timeline, args)?.0 },
+        "move_track" => {
+            let to = args.index("to")?.ok_or("\"to\" is needed")?;
+            Edit::MoveTrack { from: need_track(timeline, args)?.0, to: track_at(timeline, to)?.0 }
+        }
         "set_track" => set_track(timeline, args)?,
         "move_clip" => move_clip(timeline, args)?,
         "trim_clip" => trim_clip(timeline, args)?,
@@ -260,7 +264,7 @@ fn add_text(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<E
     let (track, mut edits) = match args.index("track")? {
         Some(index) => (track_at(timeline, index)?.0, Vec::new()),
         // Above the main track, on the first video track with room, as in the editor.
-        None => match timeline.tracks().enumerate().skip(1).find(|(_, track)| free(track)) {
+        None => match timeline.tracks().enumerate().skip(timeline.main_track().map_or(1, |main| main + 1)).find(|(_, track)| free(track)) {
             Some((index, _)) => (index, Vec::new()),
             None => {
                 let index = timeline.tracks().len().max(1);
