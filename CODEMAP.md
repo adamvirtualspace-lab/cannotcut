@@ -163,6 +163,13 @@ Edits to sound alone go through `sound_edit`, which keeps playing with
 `Player::replace`. While dragging, `Preview` or a `…_drag` field shows the
 result; the `Edit` is made on release.
 
+**Crossfades.** Dragging a clip into the one it touches: `relocate` → `cross` in the
+timeline panel (holds for `CROSS_RESISTANCE`, then follows) → `Edit::Cross`. The
+clip before is shortened by the overlap and the next gets a `Transition` with
+`overlap`; `Timeline::lift` gives the frames back when either is moved or deleted.
+`Timeline::sounds` fades the two (`with_crossfades`, `fade`). A transition dragged
+from its list (`Carried::Transition`) lands through `dress` → `Edit::SetTransition`.
+
 **Showing a frame.** `show_frame(at)` → `Timeline::shots_at` → a `Layer` per
 shot. Titles are drawn by `title_shown`; files get a `Source` (a `Scrubber`,
 at most `MAX_OPEN_SOURCES` idle ones kept) and a request → `media_event` →

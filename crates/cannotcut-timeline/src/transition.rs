@@ -687,6 +687,10 @@ fn built_in() -> Vec<Preset> {
 pub struct Transition {
     pub recipe: Recipe,
     pub duration: i64,
+    /// A crossfade: the two clips were pushed into each other this far. The clip before ends
+    /// where this one starts, but gave up as many frames of its own to the way in, which it gets
+    /// back once they are pulled apart; and their sound fades from one to the other.
+    pub overlap: bool,
 }
 
 /// How one of the two clips of a way in is seen at a frame of it, beyond its own transform.
@@ -835,6 +839,7 @@ mod tests {
         let transition = Transition {
             recipe: Recipe::DISSOLVE,
             duration: 3,
+            overlap: false,
         };
         assert_eq!(progress(&transition, 0), 0.25);
         assert_eq!(progress(&transition, 2), 0.75);

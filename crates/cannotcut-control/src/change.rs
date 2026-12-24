@@ -651,13 +651,14 @@ fn set_transition(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         merge(&mut value, patch, "a recipe")?;
     }
     let recipe = Recipe::from_value(&value);
+    let overlap = existing.is_some_and(|transition| transition.overlap);
     let duration = duration
         .or(existing.map(|transition| transition.duration))
         .unwrap_or_else(|| (TRANSITION_SECONDS * timeline.rate().as_f64()).round() as i64);
     if duration < 1 {
         return Err("\"duration\" must be at least 1 frame".to_string());
     }
-    Ok(Edit::SetTransition { clip: clip.id, transition: Some(Transition { recipe, duration }) })
+    Ok(Edit::SetTransition { clip: clip.id, transition: Some(Transition { recipe, duration, overlap }) })
 }
 
 /// One of a clip's numbers that can have keyframes.

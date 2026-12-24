@@ -60,6 +60,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let transition = Transition {
         recipe,
         duration: i64::from(fps),
+        overlap: false,
     };
     timeline.apply(&Edit::SetTransition {
         clip: placed[1],

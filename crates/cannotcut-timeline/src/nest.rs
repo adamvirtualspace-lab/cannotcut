@@ -494,11 +494,21 @@ impl Timeline {
         let sounding = self
             .tracks()
             .filter(|track| track.enabled && !track.muted);
-        for (start, clip) in sounding
-            .flat_map(|track| track.clips())
-            .filter(|(_, clip)| clip.enabled)
+        for (start, clip, crossed) in sounding
+            .flat_map(with_crossfades)
+            .filter(|(_, clip, _)| clip.enabled)
         {
-            let (begins, ends) = (to_sample(start), to_sample(start + clip.duration));
+            // Into a crossfade it carries on past its end, fading.
+            let end = start + clip.duration;
+            let (begins, ends) = (to_sample(start), to_sample(end + crossed.1));
+            let fades = [
+                (crossed.0 > 0).then(|| fade(begins, to_sample(start + crossed.0), true)),
+                (crossed.1 > 0).then(|| fade(to_sample(end), ends, false)),
+            ];
+            let own_swells = || {
+                let keyed = swell(clip, start, self.rate, sample_rate);
+                keyed.into_iter().chain(fades.iter().flatten().cloned())
+            };
             // The sample of the media, or of the nested project, heard at `begins`.
             let from = to_sample(clip.source_start);
             let speed = clip.speed;
@@ -514,7 +524,7 @@ impl Timeline {
                     ends,
                     media_sample: from,
                     gain: if clip.volume_keys.is_empty() { clip.volume } else { 1.0 },
-                    swells: swell(clip, start, self.rate, sample_rate).into_iter().collect(),
+                    swells: own_swells().collect(),
                     speed,
                 }),
                 Some(nested) => {
@@ -535,7 +545,7 @@ impl Timeline {
                         for (at, _) in swells.iter_mut().flat_map(|swell| &mut swell.0) {
                             *at = begins as f64 + (*at - from as f64) / speed;
                         }
-                        swells.extend(swell(clip, start, self.rate, sample_rate));
+                        swells.extend(own_swells());
                         let own = if clip.volume_keys.is_empty() { clip.volume } else { 1.0 };
                         sounds.push(Sound {
                             key,
@@ -555,6 +565,35 @@ impl Timeline {
         }
         sounds
     }
+}
+
+/// The clips of a track with where each starts, and for how many frames it fades in from the
+/// clip before and goes on past its end, fading out under the next: its crossfades.
+fn with_crossfades(track: &Track) -> impl Iterator<Item = (i64, &Clip, (i64, i64))> {
+    let clips: Vec<(i64, &Clip)> = track.clips().collect();
+    let into = |index: usize| {
+        let (start, clip) = *clips.get(index)?;
+        let (before, last) = clips[index.checked_sub(1)?];
+        let way = clip.transition_in.filter(|way| way.overlap)?;
+        (before + last.duration == start && clip.enabled).then_some(way.duration.min(clip.duration))
+    };
+    let crossed: Vec<(i64, i64)> = (0..clips.len())
+        .map(|index| (into(index).unwrap_or(0), into(index + 1).unwrap_or(0)))
+        .collect();
+    clips.into_iter().zip(crossed).map(|((start, clip), crossed)| (start, clip, crossed))
+}
+
+/// A fade between two samples, in or out: along a quarter of a circle, so that two different
+/// sounds fading across each other stay about as loud together.
+fn fade(from: i64, to: i64, comes_in: bool) -> Swell {
+    const STEPS: i32 = 12;
+    let points = (0..=STEPS).map(|step| {
+        let along = f64::from(step) / f64::from(STEPS);
+        let turn = along * std::f64::consts::FRAC_PI_2;
+        let loud = if comes_in { turn.sin() } else { turn.cos() };
+        (from as f64 + (to - from) as f64 * along, loud as f32)
+    });
+    Swell(points.collect())
 }
 
 /// How loud `clip`, starting on frame `start` of a timeline at `rate`, is by its keyframes; None
@@ -846,6 +885,24 @@ mod tests {
     }
 
     #[test]
+    fn a_crossfade_is_heard_from_one_clip_to_the_other() {
+        let mut timeline = Timeline::new("songs", OUTER_RATE);
+        let a = place(&mut timeline, 0, 0, part("a", file("a.mp3", OUTER_RATE, 900), 0, 90));
+        let b = place(&mut timeline, 0, 90, part("b", file("b.mp3", OUTER_RATE, 900), 0, 90));
+        let cross = Edit::Cross { clip: b, track: 0, at: 90, ripple: true, before: 30, after: 0 };
+        timeline.apply(&cross).unwrap();
+        let sounds = timeline.sounds(SAMPLE_RATE);
+        let of = |clip: ClipId| sounds.iter().find(|sound| sound.key == [clip]).unwrap();
+        // Both from two seconds in to three, the first to where it ended before.
+        assert_eq!((of(a).begins, of(a).ends), (0, 3 * 48_000));
+        assert_eq!((of(b).begins, of(b).ends), (2 * 48_000, 5 * 48_000));
+        let loud = |clip, seconds: f64| of(clip).gain_at((seconds * 48_000.0) as i64);
+        assert!((loud(a, 1.0) - 1.0).abs() < 0.01 && loud(b, 2.0) < 0.01);
+        assert!((loud(a, 2.5) - 0.707).abs() < 0.01 && (loud(b, 2.5) - 0.707).abs() < 0.01);
+        assert!(loud(a, 3.0) < 0.01 && (loud(b, 4.0) - 1.0).abs() < 0.01);
+    }
+
+    #[test]
     fn pictures_come_from_inside_nested_projects() {
         let folder = Folder::new("pictures");
         let (a, b) = save_inner(&folder);
@@ -1100,6 +1157,7 @@ mod tests {
                 ..crate::Recipe::DISSOLVE
             },
             duration: 9,
+            overlap: false,
         };
         timeline.apply(&Edit::SetTransition { clip: b, transition: Some(push) }).unwrap();
         // Halfway, more or less: the clip going out is moving left, still half its size, and
@@ -1129,6 +1187,7 @@ mod tests {
         let way = crate::Transition {
             recipe: crate::Recipe::DISSOLVE,
             duration: 9,
+            overlap: false,
         };
         timeline.apply(&Edit::SetTransition { clip: b, transition: Some(way) }).unwrap();
         // Older files named the way in where its recipe is kept now.
@@ -1161,6 +1220,7 @@ mod tests {
         let wipe = crate::Transition {
             recipe: crate::Recipe::from_old_key("wipe_left").unwrap(),
             duration: 9,
+            overlap: false,
         };
         let set = Edit::SetTransition {
             clip: b,
@@ -1200,6 +1260,7 @@ mod tests {
         let fade = crate::Transition {
             recipe: crate::Recipe::DISSOLVE,
             duration: 3,
+            overlap: false,
         };
         alone.apply(&Edit::SetTransition { clip: c, transition: Some(fade) }).unwrap();
         let shots = alone.shots_at(10);

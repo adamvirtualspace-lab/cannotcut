@@ -155,6 +155,7 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
         value["transition"] = json!({
             "name": transition.recipe.name(),
             "duration": transition.duration,
+            "crossfade": transition.overlap,
             "recipe": transition.recipe.value(),
         });
     }

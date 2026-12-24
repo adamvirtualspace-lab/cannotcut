@@ -1770,7 +1770,8 @@ impl App {
             "Pick how the selected clip comes in over the clip before it. Change it, and keep \
              your own, in Details."
         } else {
-            "Select a clip, then pick how it comes in over the clip before it."
+            "Drag one onto a crossfade or a cut in the timeline. Push two clips into each other \
+             there to crossfade them."
         };
         let mut list = column![
             ui_text(about)

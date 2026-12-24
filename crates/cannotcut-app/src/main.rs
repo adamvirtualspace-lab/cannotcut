@@ -3443,6 +3443,7 @@ impl App {
                 let transition = Some(Transition {
                     recipe,
                     duration: length,
+                    overlap: clip.transition_in.is_some_and(|way| way.overlap),
                 });
                 let edit = Edit::SetTransition {
                     clip: clip.id,

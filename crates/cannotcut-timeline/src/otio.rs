@@ -344,7 +344,7 @@ fn write_transition(transition: &Transition, rate: Rate) -> Value {
     json!({
         "OTIO_SCHEMA": "Transition.1",
         "name": transition.recipe.name(),
-        "metadata": { OWN_METADATA: { "recipe": transition.recipe.value() } },
+        "metadata": { OWN_METADATA: { "recipe": transition.recipe.value(), "overlap": transition.overlap } },
         "transition_type": transition.recipe.otio_type(),
         "in_offset": time(0, rate),
         "out_offset": time(transition.duration, rate),
@@ -374,6 +374,7 @@ fn read_transition(transition: &Object, rate: Rate) -> Result<Transition, Error>
     Ok(Transition {
         recipe,
         duration: offset("in_offset")?.max(0) + offset("out_offset")?.max(0),
+        overlap: own.and_then(|own| own.get("overlap")?.as_bool()).unwrap_or(false),
     })
 }
 

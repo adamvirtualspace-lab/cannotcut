@@ -34,6 +34,8 @@ pub const LANE_HEIGHT: f32 = 40.0;
 const KEYFRAME_MARK: f32 = 7.0;
 /// The band over a clip's start where it comes in by a transition.
 const TRANSITION_BAND: f32 = 6.0;
+/// How far a clip has to be pushed against the one it touches before they start to crossfade.
+const CROSS_RESISTANCE: f32 = 26.0;
 pub const LANE_GAP: f32 = 4.0;
 /// The part of a lane, from its bottom, that a clip's waveform takes up.
 const WAVEFORM_HEIGHT: f32 = 16.0;
@@ -532,11 +534,18 @@ impl<Message> TimelinePanel<'_, Message> {
         let mut wanted = (view.frame(point.x) - grab).round() as i64;
         let ripple = self.magnetic(from);
 
-        // Where it can go is judged without it: on a magnetic track the others have closed up.
-        let mut rest = self.timeline.clone();
-        if rest.apply(&Edit::Remove { clip: id, ripple }).is_err() {
+        // Where it can go is judged without it, whole again if it was in a crossfade: on a
+        // magnetic track the others have closed up.
+        let crossed = |clip: &Clip| clip.transition_in.is_some_and(|way| way.overlap);
+        let neighbours = self.neighbours(from, start, clip);
+        let was_crossed = [
+            neighbours.0.filter(|_| crossed(clip)).map(|before| before.id),
+            neighbours.1.filter(|after| crossed(after)).map(|after| after.id),
+        ];
+        let Some((rest, clip)) = self.timeline.without(id, ripple) else {
             return (None, None);
-        }
+        };
+        let clip = &clip;
         let Some(target) = rest.track(to) else {
             return (None, None);
         };
@@ -554,10 +563,23 @@ impl<Message> TimelinePanel<'_, Message> {
             };
             let before = clips_before(self.timeline.track(from), start);
             if from == to && clips_before(Some(target), at) == before {
-                return (None, None);
+                // Pushed against the clip before or after, though, it goes into it.
+                if let Some(edit) = self.cross(view, target, clip, (to, at), wanted, ripple, was_crossed) {
+                    return (Some(edit), None);
+                }
+                if was_crossed == [None, None] {
+                    return (None, None);
+                }
             }
             (at, Placement::Insert, None)
         } else {
+            // Pushed far enough against the clip it touches, it goes into it.
+            let touch = target.free_start(wanted, clip.duration);
+            if let Some(edit) = self.cross(view, target, clip, (to, touch), wanted, ripple, was_crossed) {
+                let mut moved = self.timeline.clone();
+                let changes = moved.apply(&edit).is_ok() && moved != *self.timeline;
+                return (changes.then_some(edit), None);
+            }
             // Either end may line up with something.
             let snap = |frame| self.snap(view, &rest, frame, |_, clip| clip == id);
             let mut snapped = snap(wanted);
@@ -622,6 +644,53 @@ impl<Message> TimelinePanel<'_, Message> {
         };
         let at = self.timeline.rate().rescale(at, rate);
         (self.timeline.place_asset(asset, track, at, mode), snapped)
+    }
+
+    /// The clips touching one that starts at `start` of a track, before and after it.
+    fn neighbours(&self, track: usize, start: i64, clip: &Clip) -> (Option<&Clip>, Option<&Clip>) {
+        let Some(track) = self.timeline.track(track) else {
+            return (None, None);
+        };
+        let find = |wanted: &dyn Fn(i64, &Clip) -> bool| {
+            track.clips().find(|(at, other)| wanted(*at, other)).map(|(_, other)| other)
+        };
+        let end = start + clip.duration;
+        (find(&|at, other| at + other.duration == start), find(&|at, _| at == end))
+    }
+
+    /// The crossfade `clip` makes when it touches others of the track `target` starting at `at`
+    /// (track `to`), but is dragged to start at `wanted`: into the one before or after. It holds
+    /// at the touch at first, and gives when pushed on; a crossfade there already gives at once.
+    #[allow(clippy::too_many_arguments)]
+    fn cross(
+        &self,
+        view: View,
+        target: &Track,
+        clip: &Clip,
+        (to, at): (usize, i64),
+        wanted: i64,
+        ripple: bool,
+        was_crossed: [Option<ClipId>; 2],
+    ) -> Option<Edit> {
+        let pushed = |by: i64, other: &Clip, most: i64| {
+            let held = if was_crossed.contains(&Some(other.id)) { 3.0 } else { CROSS_RESISTANCE };
+            // Past the hold it follows the pointer, that far behind it.
+            let behind = if held < CROSS_RESISTANCE { 0.0 } else { held };
+            let give = by as f32 * view.scale;
+            let frames = ((give - behind) / view.scale).round() as i64;
+            (give > held).then(|| frames.clamp(0, most)).filter(|frames| *frames > 0)
+        };
+        let edit = |before, after| {
+            Some(Edit::Cross { clip: clip.id, track: to, at, ripple, before, after })
+        };
+        if wanted < at {
+            let (_, last) = target.clips().find(|(start, last)| start + last.duration == at)?;
+            return edit(pushed(at - wanted, last, most_crossed(last, clip))?, 0);
+        }
+        // On a magnetic track it goes in where the next one starts now.
+        let meets = if target.magnetic { at } else { at + clip.duration };
+        let (_, first) = target.clips().find(|(start, _)| *start == meets)?;
+        edit(0, pushed(wanted - at, first, most_crossed(clip, first))?)
     }
 
     /// Takes the drag to `point`: works out the edit it stands for and has it shown.
@@ -1114,7 +1183,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                             x += WAVEFORM_STEP;
                         }
                     }
-                    if let Some(visible) = area
+                    // Its name starts clear of a crossfade, which has marks of its own.
+                    let taken = clip.transition_in.filter(|way| way.overlap).map_or(0.0, |way| {
+                        view.x((start + way.duration) as f32) - left
+                    });
+                    let named = Rectangle {
+                        x: area.x + taken,
+                        width: (area.width - taken).max(0.0),
+                        ..area
+                    };
+                    if let Some(visible) = named
                         .intersection(&bounds)
                         .filter(|_| width >= MIN_LABELLED_WIDTH)
                     {
@@ -1162,8 +1240,44 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         let shaping = text::Shaping::Advanced;
                         fill_label(renderer, name, position, color, visible, shaping);
                     }
-                    // Its way in, as a light band over the frames it takes.
-                    if let Some(way) = clip.transition_in {
+                    // A crossfade, as the two clips' ways across each other.
+                    let crossfade = clip.transition_in.filter(|way| way.overlap);
+                    if let Some(way) = crossfade {
+                        let end = view.x((start + way.duration.min(clip.duration)) as f32);
+                        let zone = Rectangle::new(
+                            Point::new(bounds.x + left, y),
+                            Size::new((end - left).max(2.0), LANE_HEIGHT),
+                        );
+                        let line = Color { a: 0.85, ..Color::WHITE };
+                        renderer.fill_quad(
+                            renderer::Quad {
+                                bounds: zone,
+                                border: Border { color: line, width: 1.0, radius: 0.0.into() },
+                                ..renderer::Quad::default()
+                            },
+                            Color { a: 0.35, ..Color::BLACK },
+                        );
+                        // Drawn as steps, finer than can be told apart.
+                        let steps = zone.width.clamp(1.0, 160.0).ceil();
+                        let (wide, tall) = (zone.width / steps, zone.height / steps);
+                        for step in 0..steps as i32 {
+                            let (x, down) = (zone.x + step as f32 * wide, step as f32 * tall);
+                            for top in [zone.y + down, zone.y + zone.height - down - tall] {
+                                renderer.fill_quad(
+                                    renderer::Quad {
+                                        bounds: Rectangle::new(
+                                            Point::new(x, top),
+                                            Size::new(wide.max(1.0), tall.max(1.0)),
+                                        ),
+                                        ..renderer::Quad::default()
+                                    },
+                                    line,
+                                );
+                            }
+                        }
+                    }
+                    // Any other way in, as a light band over the frames it takes.
+                    if let Some(way) = clip.transition_in.filter(|way| !way.overlap) {
                         let end = view.x((start + way.duration.min(clip.duration)) as f32);
                         let band = Rectangle::new(
                             Point::new(bounds.x + left, y),
@@ -1619,8 +1733,10 @@ mod tests {
         assert_eq!(order, [second, first, third]);
         assert_eq!(moved.duration(), timeline.duration());
 
-        // A small drag leaves it where it is: no edit.
-        assert_eq!(panel.relocate(PLAIN, first, 10.0, Point::new(40.0, main)).0, None);
+        // A small drag leaves it where it is: no edit. Pushed on, it goes into the next clip.
+        assert_eq!(panel.relocate(PLAIN, first, 10.0, Point::new(34.0, main)).0, None);
+        let (edit, _) = panel.relocate(PLAIN, first, 10.0, Point::new(50.0, main));
+        assert!(matches!(edit, Some(Edit::Cross { after: 14, .. })));
     }
 
     #[test]
@@ -1669,9 +1785,9 @@ mod tests {
         let (timeline, [first, _, _, overlay]) = project();
         let panel = panel(&timeline, 0);
         let upper = lane_y(&timeline, 1);
-        // The first clip, 100 frames, dropped so that it would cover the overlay at 400..450:
-        // it lands right before it instead, and the main track closes up.
-        let (edit, _) = panel.relocate(PLAIN, first, 0.0, Point::new(360.0, upper));
+        // The first clip, 100 frames, dropped so that it would cover some of the overlay at
+        // 400..450: it lands right before it instead, and the main track closes up.
+        let (edit, _) = panel.relocate(PLAIN, first, 0.0, Point::new(320.0, upper));
         let mut moved = timeline.clone();
         moved.apply(&edit.unwrap()).unwrap();
         let (track, _, start) = moved.clip(first).unwrap();
@@ -1702,6 +1818,38 @@ mod tests {
         assert_eq!(at_zoom_level(1.0, None, &timeline, 0, width).unwrap().scale.round(), MAX_SCALE);
     }
 
+    #[test]
+    fn clips_pushed_together_hold_then_crossfade() {
+        // One pixel a frame. The second clip, 200 long from 100, held at its frame 50.
+        let (timeline, ids) = project();
+        for magnetic in [true, false] {
+            let mut timeline = timeline.clone();
+            timeline.apply(&Edit::SetMagnetic { track: MAIN_TRACK, magnetic }).unwrap();
+            let at = |x: f32| {
+                let point = Point::new(x, lane_y(&timeline, MAIN_TRACK));
+                panel(&timeline, 0).relocate(PLAIN, ids[1], 50.0, point).0
+            };
+            let crossed = |edit: Option<Edit>| match edit {
+                Some(Edit::Cross { before, after, .. }) => (before, after),
+                _ => (0, 0),
+            };
+            // It holds at first, either way, then follows.
+            assert_eq!(crossed(at(150.0 - CROSS_RESISTANCE)), (0, 0));
+            assert_eq!(crossed(at(150.0 - CROSS_RESISTANCE - 10.0)), (10, 0));
+            assert_eq!(crossed(at(150.0 + CROSS_RESISTANCE + 10.0)), (0, 10));
+            // A crossfade there already gives at once, and comes apart when pulled out.
+            timeline.apply(&at(150.0 - CROSS_RESISTANCE - 20.0).unwrap()).unwrap();
+            let start = timeline.clip(ids[1]).unwrap().2;
+            assert_eq!(start, 80);
+            let at = |x: f32| {
+                let point = Point::new(x, lane_y(&timeline, MAIN_TRACK));
+                panel(&timeline, 0).relocate(PLAIN, ids[1], 50.0, point).0
+            };
+            assert_eq!(at(130.0).filter(|_| !magnetic), None);
+            assert_eq!(crossed(at(125.0)), (25, 0));
+            assert!(matches!(at(152.0), Some(Edit::Move { at: 100 | 102, .. })));
+        }
+    }
     #[test]
     fn media_dragged_in_goes_on_a_track_of_its_kind() {
         use std::path::Path;

@@ -15,7 +15,14 @@ use crate::grade::GradeProperty;
 use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
-use crate::transition::Transition;
+use crate::transition::{Recipe, Transition};
+
+/// The most frames two clips can be pushed into each other for a crossfade: something of the
+/// first stays before it, besides its own way in, and it is over by the end of the second.
+pub fn most_crossed(first: &Clip, second: &Clip) -> i64 {
+    let way_in = first.transition_in.map_or(0, |way| way.duration);
+    (first.duration - way_in.max(1)).min(second.duration).max(0)
+}
 
 /// How many edits can be undone; older ones are forgotten.
 const MAX_UNDO_STEPS: usize = 500;
@@ -76,6 +83,18 @@ pub enum Edit {
         at: i64,
         mode: Placement,
         ripple: bool,
+    },
+    /// Moves a clip as [`Edit::Move`] does and pushes it into the one it comes to touch, for a
+    /// crossfade (see `Transition::overlap`). `at` is where it starts when they only touch;
+    /// from there it goes `before` frames into the clip that ends there, or `after` frames
+    /// into the one that starts where it ends.
+    Cross {
+        clip: ClipId,
+        track: usize,
+        at: i64,
+        ripple: bool,
+        before: i64,
+        after: i64,
     },
     /// Lets what a clip's media leaves see-through be seen through, or makes its pictures
     /// cover whole (see [`Clip::transparency`]).
@@ -220,6 +239,7 @@ impl Edit {
             Self::Trim { .. } => "Trim",
             Self::Remove { .. } => "Delete",
             Self::Move { .. } => "Move",
+            Self::Cross { .. } => "Crossfade",
             Self::SetVolume { .. } => "Volume",
             Self::SetTransparency { on: true, .. } => "Use transparency",
             Self::SetTransparency { on: false, .. } => "Ignore transparency",
@@ -489,7 +509,7 @@ impl Timeline {
                 Ok(None)
             }
             Edit::Remove { clip, ripple } => {
-                self.take(*clip, *ripple)?;
+                self.lift(*clip, *ripple)?;
                 Ok(None)
             }
             Edit::Move {
@@ -502,9 +522,13 @@ impl Timeline {
                 if *track >= self.tracks.len() {
                     return Err(EditError::NoSuchTrack(*track));
                 }
-                let moved = self.take(*clip, *ripple)?;
+                let moved = self.lift(*clip, *ripple)?;
                 check_span(*at, moved.duration)?;
                 self.place(*track, *at, moved, *mode)?;
+                Ok(None)
+            }
+            Edit::Cross { clip, track, at, ripple, before, after } => {
+                self.cross(*clip, *track, *at, *ripple, (*before, *after))?;
                 Ok(None)
             }
             Edit::SetVolume { clip, volume } => {
@@ -1007,6 +1031,126 @@ impl Timeline {
                 -shorter..=later
             }
         })
+    }
+
+    /// The clip right after the one at `index` of a track, touching it, and its own index.
+    fn touching(&self, track: usize, index: usize) -> Option<&Clip> {
+        match self.tracks[track].items.get(index)? {
+            Item::Clip(clip) => Some(clip),
+            Item::Gap(_) => None,
+        }
+    }
+
+    /// Takes a clip off its track as `take` does, out of its crossfades first: the clip before
+    /// gets back what it gave up to come together with this one, and this one what it gave up
+    /// to the next.
+    fn lift(&mut self, id: ClipId, ripple: bool) -> Result<Clip, EditError> {
+        let (track, index) = self.locate(id)?;
+        let rate = self.rate;
+        let crossed = |clip: &Clip| {
+            clip.transition_in.filter(|way| way.overlap).map(|way| way.duration)
+        };
+        let before = index.checked_sub(1).and_then(|index| self.touching(track, index));
+        let before = before.map(|clip| clip.id);
+        let into = self.touching(track, index).and_then(crossed);
+        let next = self.touching(track, index + 1).and_then(|next| Some((next.id, crossed(next)?)));
+        let mut clip = self.take(id, ripple)?;
+        if let Some((next, given)) = next {
+            let left = clip.media_left(rate).unwrap_or(given);
+            clip.duration += given.min(left);
+            let (track, index) = self.locate(next)?;
+            if let Item::Clip(next) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                next.transition_in = None;
+            }
+        }
+        if let Some(given) = into {
+            clip.transition_in = None;
+            if let Some(before) = before
+                && let Some(range) = self.trim_range(before, Edge::End, ripple)
+            {
+                let (track, index) = self.locate(before)?;
+                let back = given.min(*range.end());
+                Arc::make_mut(&mut self.tracks[track]).trim(index, Edge::End, back, ripple);
+            }
+        }
+        Ok(clip)
+    }
+
+    /// The timeline without a clip, and the clip, as moving it starts from: both out of any
+    /// crossfade the clip was in.
+    pub fn without(&self, id: ClipId, ripple: bool) -> Option<(Timeline, Clip)> {
+        let mut rest = self.clone();
+        let clip = rest.lift(id, ripple).ok()?;
+        Some((rest, clip))
+    }
+
+    /// See [`Edit::Cross`].
+    fn cross(
+        &mut self,
+        id: ClipId,
+        track: usize,
+        at: i64,
+        ripple: bool,
+        (before, after): (i64, i64),
+    ) -> Result<(), EditError> {
+        if track >= self.tracks.len() {
+            return Err(EditError::NoSuchTrack(track));
+        }
+        // Pushed further in or pulled some way out, a crossfade keeps the look it was given.
+        let (from, index) = self.locate(id)?;
+        let look = |clip: Option<&Clip>| clip.and_then(|clip| Some((clip.id, clip.transition_in?.recipe)));
+        let looks = [look(self.touching(from, index)), look(self.touching(from, index + 1))];
+        let recipe = |id: ClipId| {
+            let kept = looks.into_iter().flatten().find(|(clip, _)| *clip == id);
+            kept.map_or(Recipe::DISSOLVE, |(_, recipe)| recipe)
+        };
+        let mut moved = self.lift(id, ripple)?;
+        let magnetic = self.tracks[track].magnetic;
+        let mut start = at;
+        if before > 0 {
+            let last = self.tracks[track]
+                .clips()
+                .find(|(start, clip)| start + clip.duration == at)
+                .map(|(_, clip)| clip)
+                .ok_or(EditError::OutOfBounds)?;
+            if before > most_crossed(last, &moved) {
+                return Err(EditError::OutOfBounds);
+            }
+            let (track, index) = self.locate(last.id)?;
+            Arc::make_mut(&mut self.tracks[track]).trim(index, Edge::End, -before, magnetic);
+            start -= before;
+            moved.transition_in =
+                Some(Transition { recipe: recipe(id), duration: before, overlap: true });
+        }
+        let mut next = None;
+        if after > 0 {
+            // Where the one after starts: on a magnetic track, where this one goes in.
+            let meets = if magnetic { at } else { at + moved.duration };
+            let first = self.tracks[track]
+                .clips()
+                .find(|(start, _)| *start == meets)
+                .map(|(_, clip)| clip)
+                .ok_or(EditError::OutOfBounds)?;
+            if after > most_crossed(&moved, first) {
+                return Err(EditError::OutOfBounds);
+            }
+            next = Some(first.id);
+            moved.duration -= after;
+            if !magnetic {
+                start += after;
+            }
+        }
+        let mode = if magnetic { Placement::Insert } else { Placement::Overwrite };
+        check_span(start, moved.duration)?;
+        self.place(track, start, moved, mode)?;
+        if let Some(next) = next {
+            let (track, index) = self.locate(next)?;
+            if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+                clip.transition_in =
+                    Some(Transition { recipe: recipe(next), duration: after, overlap: true });
+            }
+        }
+        Ok(())
     }
 
     /// Track and item index of a clip.
@@ -1788,5 +1932,67 @@ mod tests {
         assert!(history.apply(&Edit::SetRate { rate: Rate::new(24, 1) }).is_err());
         history.undo();
         assert_eq!(history.timeline().rate(), Rate::new(30, 1));
+    }
+
+    /// Three clips of 100 frames from the middle of long files, touching, on a track that is
+    /// magnetic or not.
+    fn touching_clips(magnetic: bool) -> (Timeline, [ClipId; 3]) {
+        let mut timeline = Timeline::new("Film", Rate::new(30, 1));
+        timeline.apply(&Edit::SetMagnetic { track: 0, magnetic }).unwrap();
+        let ids = [0, 100, 200].map(|at| {
+            let media = Arc::new(Media::from_path(Path::new("a.mp4"), Rate::new(30, 1), 900));
+            let clip = NewClip { name: at.to_string(), media, source_start: 300, duration: 100 };
+            let place = Edit::Place { track: 0, at, clip, mode: Placement::Overwrite };
+            timeline.apply(&place).unwrap().unwrap()
+        });
+        (timeline, ids)
+    }
+
+    fn spans(timeline: &Timeline) -> Vec<(i64, i64, i64)> {
+        let crossed = |clip: &Clip| clip.transition_in.filter(|way| way.overlap).map_or(0, |way| way.duration);
+        let clips = timeline.track(0).unwrap().clips();
+        clips.map(|(start, clip)| (start, clip.duration, crossed(clip))).collect()
+    }
+
+    #[test]
+    fn clips_pushed_together_crossfade_and_come_apart_whole() {
+        for magnetic in [false, true] {
+            let (mut timeline, [_, b, _]) = touching_clips(magnetic);
+            let whole = timeline.clone();
+            // The middle one, back into the first.
+            let cross = |before, after| Edit::Cross {
+                clip: b, track: 0, at: 100, ripple: magnetic, before, after,
+            };
+            timeline.apply(&cross(20, 0)).unwrap();
+            let third = if magnetic { 180 } else { 200 };
+            assert_eq!(spans(&timeline), [(0, 80, 0), (80, 100, 20), (third, 100, 0)]);
+            // Given another look, and pushed further: it keeps the look.
+            let recipe = Recipe { blur: 0.5, ..Recipe::DISSOLVE };
+            let way = Transition { recipe, duration: 20, overlap: true };
+            timeline.apply(&Edit::SetTransition { clip: b, transition: Some(way) }).unwrap();
+            timeline.apply(&cross(30, 0)).unwrap();
+            assert_eq!(spans(&timeline)[..2], [(0, 70, 0), (70, 100, 30)]);
+            assert_eq!(timeline.clip(b).unwrap().1.transition_in.unwrap().recipe, recipe);
+            // Kept in the file.
+            let read = Timeline::from_otio(&timeline.to_otio()).unwrap();
+            assert_eq!(spans(&read), spans(&timeline));
+            // Pulled out again, all is as it was.
+            let mode = if magnetic { Placement::Insert } else { Placement::Overwrite };
+            let back = Edit::Move { clip: b, track: 0, at: 100, mode, ripple: magnetic };
+            timeline.apply(&back).unwrap();
+            assert_eq!(spans(&timeline), spans(&whole));
+            // On into the third.
+            timeline.apply(&cross(0, 25)).unwrap();
+            let start = if magnetic { 100 } else { 125 };
+            assert_eq!(spans(&timeline)[1..], [(start, 75, 0), (start + 75, 100, 25)]);
+            timeline.apply(&back).unwrap();
+            assert_eq!(spans(&timeline), spans(&whole));
+            // Never all the way through.
+            assert!(timeline.apply(&cross(100, 0)).is_err());
+            // Deleted, the first has its end back.
+            timeline.apply(&cross(20, 0)).unwrap();
+            timeline.apply(&Edit::Remove { clip: b, ripple: magnetic }).unwrap();
+            assert_eq!(spans(&timeline)[0], (0, 100, 0));
+        }
     }
 }
