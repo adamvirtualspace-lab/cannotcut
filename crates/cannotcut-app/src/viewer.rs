@@ -33,10 +33,14 @@ struct Planes {
     /// A (Cb, Cr) pair per sample, half as wide and high as `luma`.
     chroma: Vec<u8>,
     /// How much of each pixel is seen, as big as `luma`; None when all of it is.
-    alpha: Option<Vec<u8>>,
+    alpha: Option<Arc<Vec<u8>>>,
+    /// Tells `alpha` and `field` apart from others: words in another colour have the same.
+    cover: u64,
+    /// All in one colour, held as a shape's is.
+    plain: bool,
     /// How far each pixel is from the edge of what it shows, in pixels, negative inside (see
     /// `signed_distances`): for the shadows and lines of words.
-    field: Option<Vec<f32>>,
+    field: Option<Arc<Vec<f32>>>,
     /// A shape the shader draws itself, and how opaque its colour is: `luma` and `chroma` are
     /// then its colour alone, two by two pixels, whatever `width` and `height` say.
     plate: Option<(Plate, f32)>,
@@ -46,13 +50,19 @@ struct Planes {
 impl Planes {
     /// The size of its luma as held.
     fn held(&self) -> (u32, u32) {
-        if self.plate.is_some() { (2, 2) } else { (self.width, self.height) }
+        if self.plain { (2, 2) } else { (self.width, self.height) }
     }
 }
 
 fn next_serial() -> u64 {
     static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
     NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
+}
+
+/// The luma and chroma of two by two pixels of a colour.
+fn one_color([red, green, blue, _]: [u8; 4]) -> (Vec<u8>, Vec<u8>) {
+    let (y, cb, cr) = cannotcut_export::to_yuv([red, green, blue]);
+    (vec![y; 4], vec![cb, cr])
 }
 
 impl YuvPicture {
@@ -66,31 +76,71 @@ impl YuvPicture {
         field: Option<Vec<f32>>,
         colors: Colors,
     ) -> Self {
+        let serial = next_serial();
         Self(Arc::new(Planes {
-            serial: next_serial(),
+            serial,
             width,
             height,
             luma,
             chroma,
-            alpha,
-            field,
+            alpha: alpha.map(Arc::new),
+            cover: serial,
+            plain: false,
+            field: field.map(Arc::new),
             plate: None,
             colors,
+        }))
+    }
+
+    /// Words, all in one colour (gamma-encoded RGB): how much of each pixel they cover, and how
+    /// far each is from their edge.
+    pub fn words((width, height): (u32, u32), color: [u8; 4], alpha: Vec<u8>, field: Option<Vec<f32>>) -> Self {
+        let serial = next_serial();
+        let (luma, chroma) = one_color(color);
+        Self(Arc::new(Planes {
+            serial,
+            width,
+            height,
+            luma,
+            chroma,
+            alpha: Some(Arc::new(alpha)),
+            cover: serial,
+            plain: true,
+            field: field.map(Arc::new),
+            plate: None,
+            colors: Colors { matrix: Matrix::Bt709, full_range: false },
+        }))
+    }
+
+    /// The same words in another colour, as opaque: next to nothing to draw or upload.
+    pub fn recolored(&self, color: [u8; 4]) -> Self {
+        let (luma, chroma) = one_color(color);
+        let planes = &self.0;
+        Self(Arc::new(Planes {
+            serial: next_serial(),
+            luma,
+            chroma,
+            alpha: planes.alpha.clone(),
+            field: planes.field.clone(),
+            ..**planes
         }))
     }
 
     /// A shape on a see-through picture of `width` by `height`, in one colour (gamma-encoded RGB
     /// and opacity). The shader draws it, so one of another size costs next to nothing.
     pub fn shape((width, height): (u32, u32), color: [u8; 4], plate: Plate) -> Self {
-        let [red, green, blue, opacity] = color;
-        let (y, cb, cr) = cannotcut_export::to_yuv([red, green, blue]);
+        let opacity = color[3];
+        let (luma, chroma) = one_color(color);
+        let serial = next_serial();
         Self(Arc::new(Planes {
-            serial: next_serial(),
+            serial,
             width,
             height,
-            luma: vec![y; 4],
-            chroma: vec![cb, cr],
+            luma,
+            chroma,
             alpha: None,
+            cover: serial,
+            plain: true,
             field: None,
             plate: Some((plate, f32::from(opacity) / 255.0)),
             colors: Colors { matrix: Matrix::Bt709, full_range: false },
@@ -250,11 +300,14 @@ struct Slot {
     chroma: wgpu::Texture,
     /// The picture's size when it has see-through parts, else a single texel, always white.
     alpha: wgpu::Texture,
+    alpha_size: (u32, u32),
     see_through: bool,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     /// Serial of the picture the textures hold.
     holds: Option<u64>,
+    /// And of what covers how much of it.
+    holds_cover: Option<u64>,
 }
 
 impl shader::Pipeline for Pipeline {
@@ -362,12 +415,14 @@ impl Pipeline {
         let size = picture.held();
         let chroma_size = (size.0 / 2, size.1 / 2);
         let see_through = picture.alpha.is_some();
-        let fits = |held: &Slot| held.size == size && held.see_through == see_through;
+        // How much is seen, and how far from the edge of what is seen.
+        let alpha_size = if see_through { (picture.width, picture.height) } else { (1, 1) };
+        let fits = |held: &Slot| {
+            held.size == size && held.see_through == see_through && held.alpha_size == alpha_size
+        };
         if self.slots.get(slot).is_none_or(|held| !fits(held)) {
             let luma = plane_texture(device, wgpu::TextureFormat::R8Unorm, size);
             let chroma = plane_texture(device, wgpu::TextureFormat::Rg8Unorm, chroma_size);
-            // How much is seen, and how far from the edge of what is seen.
-            let alpha_size = if see_through { size } else { (1, 1) };
             let alpha = plane_texture(device, wgpu::TextureFormat::Rg16Float, alpha_size);
             if !see_through {
                 upload(queue, &alpha, &halves([(u8::MAX, 0.0)].into_iter()), 4, (1, 1));
@@ -412,10 +467,12 @@ impl Pipeline {
                 luma,
                 chroma,
                 alpha,
+                alpha_size,
                 see_through,
                 uniforms,
                 bind_group,
                 holds: None,
+                holds_cover: None,
             };
             if slot < self.slots.len() {
                 self.slots[slot] = made;
@@ -428,14 +485,15 @@ impl Pipeline {
             upload(queue, &held.luma, &picture.luma, size.0, size);
             // Two bytes per chroma sample, so a row is as long as a luma row.
             upload(queue, &held.chroma, &picture.chroma, size.0, chroma_size);
-            if let Some(alpha) = &picture.alpha {
+            if let Some(alpha) = picture.alpha.as_ref().filter(|_| held.holds_cover != Some(picture.cover)) {
                 let seen = alpha.iter().copied();
                 let pairs = match &picture.field {
                     Some(field) => halves(seen.zip(field.iter().copied())),
                     None => halves(seen.map(|seen| (seen, 0.0))),
                 };
-                upload(queue, &held.alpha, &pairs, size.0 * 4, size);
+                upload(queue, &held.alpha, &pairs, alpha_size.0 * 4, alpha_size);
             }
+            held.holds_cover = Some(picture.cover);
             held.holds = Some(picture.serial);
         }
 
@@ -832,6 +890,35 @@ mod drawing_tests {
                 let off = i32::from(drawn[at * 4]) - i32::from(*wanted);
                 let (x, y) = (at as u32 % SIZE.0, at as u32 / SIZE.0);
                 assert!(off.abs() <= 6, "{plate:?} at {x}, {y}: {} not {wanted}", drawn[at * 4]);
+            }
+        }
+    }
+
+    /// Words, and the same in another colour without their cover sent again.
+    #[test]
+    fn words_drawn_and_recoloured_cover_what_they_do_in_a_film() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU to try it on");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
+        let title = Title::new("HI");
+        let mut timeline = Timeline::new("t", Rate::new(30, 1));
+        let clip = NewClip::title(title.clone(), 30, Rate::new(30, 1));
+        timeline.apply(&Edit::Place { track: 0, at: 0, clip, mode: Placement::Insert }).unwrap();
+        let shot = timeline.shot_at(0).unwrap();
+        let wanted = cannotcut_export::draw_title(&title, SIZE).alpha;
+        let white = YuvPicture::words(SIZE, title.color, wanted.clone(), None);
+        for (picture, ink) in [(white.clone(), [1.0, 1.0, 1.0]), (white.recolored([255, 0, 0, 255]), [1.0, 0.0, 0.0])] {
+            let layers = vec![(picture, shot.framing.clone(), shot.reveal)];
+            let drawn = draw(&Composite { frame: SIZE, layers }, &mut pipeline, &device, &queue, format);
+            for (pixel, wanted) in drawn.chunks_exact(4).zip(&wanted) {
+                for (channel, ink) in pixel.iter().zip(ink) {
+                    assert!((f32::from(*channel) - f32::from(*wanted) * ink).abs() <= 6.0, "{pixel:?} {wanted}");
+                }
             }
         }
     }

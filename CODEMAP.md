@@ -132,6 +132,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | `viewer.rs` / `viewer.wgsl` | 755 / 445 | The GPU viewer: `YuvPicture`, `Composite` (all layers), `Pipeline`; `renderer_probe` tells if the GPU path works. |
 | `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. `Gizmo::apart`: a shape's corners resize freely, and in proportion with Shift; other pictures the other way round. |
 | `number_box.rs` | 297 | Typed values with sums; `NumberKey` names each value (set in `App::number_set`). |
+| `color_wheel.rs` | 235 | `ColorWheel` (`color_controls` in `panels.rs`), `Ink`: which of a clip's colours it is for (words or shape, shadows, lines), HSV and back, and the eyedropper (`under_pointer`). |
 | `grade_widgets.rs` | 349 | Curve editor and colour wheels. |
 | `copies.rs` | 253 | Copy, cut and paste of clips. |
 | `control.rs` | 327 | Serves agents: a local listener, and `Live`, the editor as a `Host`. |

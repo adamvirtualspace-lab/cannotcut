@@ -85,6 +85,8 @@ icons! {
     Redo = "arrow-forward-up",
     Select = "select-all",
     Circle = "circle",
+    ColorPicker = "color-picker",
+    ColorWheel = "palette",
     Shape = "square-rounded",
     Split = "scissors",
     StepInside = "login-2",

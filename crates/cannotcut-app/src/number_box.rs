@@ -14,6 +14,7 @@ use iced::keyboard::{self, key};
 use iced::widget::text_input;
 use iced::{Background, Border, Color, Element, Event, Length, Rectangle, Size, Theme, mouse};
 
+use crate::color_wheel::Ink;
 use crate::{Message, theme};
 
 /// One of the values that can be typed in.
@@ -29,6 +30,10 @@ pub enum NumberKey {
     PlateHeight,
     /// How round one of a shape's corners is, or with none, all of them.
     PlateRound(Option<usize>),
+    /// A channel of one of the clip's colours: red, green or blue, 0 to 255.
+    Channel(Ink, usize),
+    Saturation(Ink),
+    Brightness(Ink),
     Volume,
     CanvasWidth,
     CanvasHeight,
@@ -57,7 +62,8 @@ impl NumberKey {
                 _ => 100.0,
             },
             Self::TitleSize | Self::TitleWrap | Self::Volume | Self::Softness | Self::Flash => 100.0,
-            Self::PlateWidth | Self::PlateHeight | Self::PlateRound(_) => 100.0,
+            Self::PlateWidth | Self::PlateHeight | Self::PlateRound(_) | Self::Saturation(_) | Self::Brightness(_) => 100.0,
+            Self::Channel(..) => 1.0,
             Self::TransitionBlur => 100.0 / MOST_BLUR,
             Self::Speed | Self::TransitionLength | Self::Light | Self::CanvasWidth | Self::CanvasHeight => 1.0,
         }

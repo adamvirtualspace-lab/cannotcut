@@ -6,6 +6,7 @@
 
 mod about;
 mod appearance;
+mod color_wheel;
 mod control;
 mod copies;
 mod dock;
@@ -37,7 +38,7 @@ use std::time::{Duration, Instant, SystemTime};
 use cannotcut_audio::{Player, Status as SoundStatus};
 use cannotcut_export::{Event as ExportEvent, Export, Quality, Resolution, draw_title};
 use cannotcut_media::{
-    ClipInfo, Colors, Event, Matrix, Options, Output, Pixels, Scrubber, Waveform, picture_size,
+    ClipInfo, Event, Options, Output, Pixels, Scrubber, Waveform, picture_size,
 };
 use cannotcut_timeline::{
     Affine, Asset, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
@@ -57,6 +58,7 @@ use iced::{
 };
 use iced::widget::button::{self};
 use iced_runtime::image::{Allocation, allocate};
+use color_wheel::Ink;
 use about::{ABOUT_SCROLL, AboutPage};
 use dock::Part;
 use fit::{Control, Fitted, button_width, fit, text_width};
@@ -519,7 +521,7 @@ enum Message {
     /// The selected shape, while one of its sliders is dragged: shown, not yet an edit.
     PlateChanged(Plate),
     /// The colour typed for the selected shape, as far as it is.
-    PlateColorTyped(ClipId, String),
+    ColorTyped(ClipId, Ink, String),
     /// The selected clip's colour, while one of its sliders is dragged: shown, not yet an edit.
     GradeChanged(cannotcut_timeline::Grade),
     GradeReleased,
@@ -560,7 +562,15 @@ enum Message {
     TitleWrapChanged(f32),
     /// Whether they wrap at all.
     TitleWrapSet(bool),
-    TitleColorChosen([u8; 4]),
+    ColorChosen(Ink, [u8; 3]),
+    /// The hue, saturation and brightness of a colour as they are being dragged, and let go.
+    ColorChanged(Ink, [f32; 3]),
+    ColorReleased(Ink),
+    /// The colour wheel in Details opened or closed.
+    ColorWheelToggled(Ink),
+    /// The next press takes the colour on the screen there, for this; or no more.
+    ColorPicking(Option<Ink>),
+    ColorPicked,
     /// The selected clip's shadows and lines, while one of their sliders is dragged: shown,
     /// not yet an edit.
     StyleChanged(Style),
@@ -1060,7 +1070,7 @@ struct App {
     asset_drag: Option<AssetDrag>,
     media_facts: MediaFacts,
     /// The colour being typed for a shape, until it is one.
-    color_typed: Option<(ClipId, String)>,
+    color_typed: Option<(ClipId, Ink, String)>,
     /// The open menu lists the recent projects.
     menu_recent: bool,
     recent_wanted: Option<PathBuf>,
@@ -1175,6 +1185,11 @@ struct App {
     scale_linked: bool,
     /// Changing how round one corner of a shape is changes them all.
     corners_linked: bool,
+    /// Which colour the wheel is open for in Details, and the colour last chosen with it.
+    wheel_open: Option<Ink>,
+    wheel_color: [f32; 3],
+    /// The next press takes a colour from the screen, for this.
+    color_picking: Option<Ink>,
     /// How loud what is heard is, for the meter.
     levels: level_meter::Levels,
     /// The selected clip's shadows and lines being dragged, and the edit they make.
@@ -1462,6 +1477,9 @@ impl App {
             transform_drag: None,
             scale_linked: true,
             corners_linked: true,
+            wheel_open: None,
+            wheel_color: [0.0, 0.0, 1.0],
+            color_picking: None,
             levels: level_meter::Levels::SILENT,
             style_drag: None,
             light_drag: None,
@@ -3361,7 +3379,7 @@ impl App {
                 if timeline.apply(&edit).is_ok() {
                     self.transform_drag = Some((transform, edit));
                     self.preview = Some(Preview { timeline, look_at: None });
-                    return self.shape_again();
+                    return self.title_again();
                 }
             }
             Message::TransformChanged(transform) => {
@@ -3613,19 +3631,17 @@ impl App {
                     if timeline.apply(&edit).is_ok() {
                         self.title_drag = Some(edit);
                         self.preview = Some(Preview { timeline, look_at: None });
-                        return self.shape_again();
+                        return self.title_again();
                     }
                 }
             }
-            Message::PlateColorTyped(clip, typed) => {
+            Message::ColorTyped(clip, ink, typed) => {
                 let digits = typed.trim().trim_start_matches('#').len();
                 let color = theme::from_hex(&typed).filter(|_| digits == 6);
-                self.color_typed = color.is_none().then_some((clip, typed));
+                self.color_typed = color.is_none().then_some((clip, ink, typed));
                 if let Some(color) = color {
                     let [red, green, blue, _] = color.into_rgba8();
-                    if let Some(edit) = self.title_edit(|title| title.color = [red, green, blue, 255]) {
-                        return self.edit(&edit);
-                    }
+                    return self.color_set(ink, [red, green, blue]);
                 }
             }
             Message::GradeChanged(grade) => {
@@ -3761,10 +3777,43 @@ impl App {
                 return iced::clipboard::write(name);
             }
             Message::FontSearched(name) => web_search::search(format!("\"{name}\" font")),
-            Message::TitleColorChosen(color) => {
+            Message::ColorChosen(ink, color) => {
                 self.color_typed = None;
-                if let Some(edit) = self.title_edit(|title| title.color = color) {
-                    return self.edit(&edit);
+                return self.color_set(ink, color);
+            }
+            Message::ColorChanged(ink, hsv) => {
+                self.wheel_color = hsv;
+                self.color_typed = None;
+                let [red, green, blue] = color_wheel::from_hsv(hsv);
+                if ink != Ink::Fill {
+                    return match self.style_inked(ink, [red, green, blue]) {
+                        Some(style) => self.update(Message::StyleChanged(style)),
+                        None => Task::none(),
+                    };
+                }
+                if let Some(edit) = self.title_edit(|title| title.color = [red, green, blue, title.color[3]]) {
+                    let mut timeline = self.history.timeline().clone();
+                    if timeline.apply(&edit).is_ok() {
+                        self.title_drag = Some(edit);
+                        self.preview = Some(Preview { timeline, look_at: None });
+                        return self.title_again();
+                    }
+                }
+            }
+            Message::ColorReleased(Ink::Fill) => return self.update(Message::TitleSizeReleased),
+            Message::ColorReleased(_) => return self.update(Message::StyleReleased),
+            // One at a time: opening it for a colour closes it for another.
+            Message::ColorWheelToggled(ink) => {
+                self.wheel_open = (self.wheel_open != Some(ink)).then_some(ink);
+            }
+            Message::ColorPicking(ink) => self.color_picking = ink,
+            Message::ColorPicked => {
+                let Some(ink) = self.color_picking.take() else {
+                    return Task::none();
+                };
+                match color_wheel::under_pointer() {
+                    Some(color) => return self.update(Message::ColorChosen(ink, color)),
+                    None => self.notice = Some("the colour there could not be read".to_string()),
                 }
             }
             Message::TitleSizeChanged(size) => {
@@ -4063,6 +4112,7 @@ impl App {
                     Some(key::Named::Escape) if self.compound_dialog => {
                         Some(Message::CompoundClosed)
                     }
+                    Some(key::Named::Escape) if self.color_picking.is_some() => Some(Message::ColorPicking(None)),
                     Some(key::Named::Escape) if self.selecting => Some(Message::SelectToggled),
                     // Back out of a nested project, one level at a time.
                     Some(key::Named::Escape) if !self.parents.is_empty() => {
@@ -4298,18 +4348,19 @@ impl App {
         }
     }
 
-    /// Shows the selected shape as it is in the preview, the other pictures left alone: asking
+    /// Shows the selected words or shape as they are in the preview, the other pictures left alone: asking
     /// for them again at every step of a drag would make it stutter.
-    fn shape_again(&mut self) -> Task<Message> {
+    fn title_again(&mut self) -> Task<Message> {
         let found = self.selected_clip().and_then(|id| {
-            let (_, clip, _) = self.preview.as_ref()?.timeline.clip(id)?;
             let place = self.layers.iter().position(|layer| layer.key == [id])?;
-            Some((place, clip.media.title.clone().filter(|title| title.plate.is_some())?))
+            let shots = self.preview.as_ref()?.timeline.shots_at(self.playhead);
+            let shot = shots.into_iter().find(|shot| shot.key == [id])?;
+            Some((place, shot.clip.media.title.clone()?, shot.pose, shot.framing.2.is_on()))
         });
-        let Some((place, title)) = found else {
+        let Some((place, title, pose, styled)) = found else {
             return self.show_frame(self.playhead);
         };
-        let shown = self.title_shown(&title, None, false);
+        let shown = self.title_shown(&title, pose.as_ref(), styled);
         self.layers[place].shown = Some(shown);
         self.place_again();
         Task::none()
@@ -4406,6 +4457,37 @@ impl App {
         } else {
             frames.filter(|frame| *frame < self.playhead).max()
         }
+    }
+
+    /// The selected clip's style at the playhead with the colour of `ink` there `color`; none for
+    /// words' and shapes' own.
+    fn style_inked(&self, ink: Ink, color: [u8; 3]) -> Option<Style> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        let mut style = clip.style_at(offset);
+        *ink.in_style(&mut style)? = color;
+        Some(style)
+    }
+
+    /// Gives one of the selected clip's colours `color`: one step to undo.
+    fn color_set(&mut self, ink: Ink, color: [u8; 3]) -> Task<Message> {
+        if let Some(style) = self.style_inked(ink, color) {
+            return self.update(Message::StyleSet(style));
+        }
+        let [red, green, blue] = color;
+        match self.title_edit(|title| title.color = [red, green, blue, 255]) {
+            Some(edit) => self.edit(&edit),
+            None => Task::none(),
+        }
+    }
+
+    /// One of the selected clip's colours as it is.
+    fn color_of(&self, ink: Ink) -> Option<[u8; 3]> {
+        let (clip, _, offset) = self.clip_at_playhead()?;
+        if ink == Ink::Fill {
+            let [red, green, blue, _] = clip.media.title.as_ref()?.color;
+            return Some([red, green, blue]);
+        }
+        ink.in_style(&mut clip.style_at(offset)).copied()
     }
 
     /// The edit that gives the selected clip `style` at the playhead. Each number that changes
@@ -4832,6 +4914,21 @@ impl App {
                 }
                 then(self, Message::PlateChanged(plate), Message::TitleSizeReleased)
             }
+            NumberKey::Channel(ink, channel) => {
+                let Some(mut color) = self.color_of(ink) else {
+                    return Task::none();
+                };
+                color[channel] = value.round().clamp(0.0, 255.0) as u8;
+                self.update(Message::ColorChosen(ink, color))
+            }
+            NumberKey::Saturation(ink) | NumberKey::Brightness(ink) => {
+                let Some(color) = self.color_of(ink) else {
+                    return Task::none();
+                };
+                let mut hsv = color_wheel::chosen(color, self.wheel_color);
+                hsv[if key == NumberKey::Saturation(ink) { 1 } else { 2 }] = value.clamp(0.0, 1.0);
+                then(self, Message::ColorChanged(ink, hsv), Message::ColorReleased(ink))
+            }
             NumberKey::Volume => {
                 then(self, Message::VolumeChanged(value.clamp(0.0, MAX_VOLUME)), Message::VolumeReleased)
             }
@@ -5094,16 +5191,21 @@ impl App {
                 hardware: false,
             };
         }
-        let colors = Colors {
-            matrix: Matrix::Bt709,
-            full_range: false,
+        // The same words in another colour are drawn already.
+        let recolored = |drawn: &Title| {
+            drawn.color[3] == title.color[3] && Title { color: title.color, ..drawn.clone() } == *title
         };
         if let Some(pose) = pose.filter(|pose| !pose.is_rest()) {
             let kept = self.posed_title.as_ref().filter(|(kept, kept_size, kept_pose, kept_styled, _)| {
-                kept == title && *kept_size == size && kept_pose == pose && *kept_styled == styled
+                recolored(kept) && *kept_size == size && kept_pose == pose && *kept_styled == styled
             });
             let picture = match kept {
-                Some((.., picture)) => picture.clone(),
+                Some((kept, .., picture)) if kept == title => picture.clone(),
+                Some((.., picture)) => {
+                    let picture = picture.recolored(title.color);
+                    self.posed_title = Some((title.clone(), size, pose.clone(), styled, picture.clone()));
+                    picture
+                }
                 None => {
                     let drawn = cannotcut_export::draw_posed_title(title, size, Some(pose));
                     let field = styled.then(|| {
@@ -5114,15 +5216,7 @@ impl App {
                             drawn.height as usize,
                         )
                     });
-                    let picture = YuvPicture::with_alpha(
-                        drawn.width,
-                        drawn.height,
-                        drawn.luma,
-                        drawn.chroma,
-                        Some(drawn.alpha),
-                        field,
-                        colors,
-                    );
+                    let picture = YuvPicture::words((drawn.width, drawn.height), title.color, drawn.alpha, field);
                     self.posed_title = Some((title.clone(), size, pose.clone(), styled, picture.clone()));
                     picture
                 }
@@ -5135,6 +5229,7 @@ impl App {
                 hardware: false,
             };
         }
+        let near = self.titles.iter().position(|(drawn, drawn_size, _)| recolored(drawn) && *drawn_size == size);
         let picture = match self
             .titles
             .iter()
@@ -5146,12 +5241,14 @@ impl App {
                 self.titles.push(used);
                 picture
             }
+            None if let Some(place) = near => {
+                let (.., picture) = self.titles.remove(place);
+                let picture = picture.recolored(title.color);
+                self.titles.push((title.clone(), size, picture.clone()));
+                picture
+            }
             None => {
                 let drawn = draw_title(title, size);
-                let colors = Colors {
-                    matrix: Matrix::Bt709,
-                    full_range: false,
-                };
                 // How far each pixel is from the letters' edge, for their shadows and lines.
                 let field = cannotcut_export::title_distances(
                     title,
@@ -5159,15 +5256,8 @@ impl App {
                     drawn.width as usize,
                     drawn.height as usize,
                 );
-                let picture = YuvPicture::with_alpha(
-                    drawn.width,
-                    drawn.height,
-                    drawn.luma,
-                    drawn.chroma,
-                    Some(drawn.alpha),
-                    Some(field),
-                    colors,
-                );
+                let picture =
+                    YuvPicture::words((drawn.width, drawn.height), title.color, drawn.alpha, Some(field));
                 self.titles.push((title.clone(), size, picture.clone()));
                 if self.titles.len() > DRAWN_TITLES {
                     self.titles.remove(0);
@@ -5708,13 +5798,21 @@ impl App {
     }
 
     fn view(&self, window: window::Id) -> Element<'_, Message> {
-        match self.away.iter().find(|away| away.window == window) {
+        let content: Element<'_, Message> = match self.away.iter().find(|away| away.window == window) {
             Some(away) => {
                 let (part, full_screen) = (away.part, away.full_screen);
                 responsive(move |size| self.panel_window(part, window, full_screen, size)).into()
             }
             None => responsive(move |size| self.layout(size)).into(),
-        }
+        };
+        // Over everything while a colour is to be taken from the screen: the press is for that.
+        let picking = self.color_picking.map(|_| {
+            mouse_area(space().width(Fill).height(Fill))
+                .interaction(iced::mouse::Interaction::Crosshair)
+                .on_press(Message::ColorPicked)
+                .on_right_press(Message::ColorPicking(None))
+        });
+        Stack::new().push(content).push(picking).width(Fill).height(Fill).into()
     }
 
     /// What is open over the window now.

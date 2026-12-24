@@ -10,6 +10,7 @@
 use std::cell::Cell;
 
 use super::*;
+use crate::color_wheel::Ink;
 use crate::dock::Part;
 use crate::timeline_panel::Bringing;
 use crate::number_box::{NumberKey, number_box};
@@ -1628,6 +1629,87 @@ impl App {
         .into()
     }
 
+    /// One of a clip's colours, `color` now: the wheel's button, the eyedropper, ready colours and one
+    /// typed; and with the wheel open, that, its sliders and the colour's red, green and blue.
+    fn color_controls(&self, clip: ClipId, ink: Ink, color: [u8; 3]) -> Element<'_, Message> {
+        let [red, green, blue] = color;
+        let (open, picking) = (self.wheel_open == Some(ink), self.color_picking == Some(ink));
+        let small = |words: &'static str| {
+            ui_text(words)
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+        };
+        let tool = |which: Icon, on: bool, message: Message| {
+            let ink = if on { theme::on_accent() } else { theme::TEXT };
+            button(icon(which, 16.0, ink))
+                .padding(3)
+                .style(if on { theme::on } else { theme::quiet })
+                .on_press(message)
+        };
+        let wheel = tool(Icon::ColorWheel, open, Message::ColorWheelToggled(ink));
+        let pick = tool(Icon::ColorPicker, picking, Message::ColorPicking((!picking).then_some(ink)));
+        let typed = self.color_typed.as_ref().filter(|(typing, typed, _)| (*typing, *typed) == (clip, ink));
+        let hex = typed.map_or_else(|| format!("#{red:02x}{green:02x}{blue:02x}"), |(.., typed)| typed.clone());
+        let own = iced::widget::text_input("#rrggbb", &hex)
+            .on_input(move |typed| Message::ColorTyped(clip, ink, typed))
+            .font(theme::body_font())
+            .size(theme::text_size(DETAIL_TEXT_SIZE))
+            .padding([3, 6])
+            .width(84);
+        let mut choices: Vec<Element<'_, Message>> = vec![
+            hint(wheel, "Colour wheel"),
+            hint(pick, "Eyedropper: press anywhere in the window to take the colour there (Esc to stop)"),
+        ];
+        choices.extend(color_swatches(ink, color));
+        choices.push(hint(own, "Any colour, as #rrggbb"));
+        let choices = Row::with_children(choices).spacing(6).align_y(Center).wrap().vertical_spacing(6);
+        let mut all = column![row![small("Colour").width(DETAIL_LABEL_WIDTH), choices].spacing(8)].spacing(10);
+        if open {
+            let hsv = crate::color_wheel::chosen([red, green, blue], self.wheel_color);
+            let value = |key: NumberKey, shown: String| {
+                number_box(key, shown, self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH)
+            };
+            let line = |words: &'static str, at: usize, key: NumberKey| {
+                let slider = iced::widget::slider(0.0..=1.0, hsv[at], move |value| {
+                    let mut made = hsv;
+                    made[at] = value;
+                    Message::ColorChanged(ink, made)
+                })
+                .step(0.005_f32)
+                .on_release(Message::ColorReleased(ink));
+                row![small(words).width(DETAIL_LABEL_WIDTH), slider, value(key, format!("{:.0}%", hsv[at] * 100.0))]
+                    .spacing(8)
+                    .align_y(Center)
+            };
+            let channel = |words: &'static str, key: NumberKey, now: u8| {
+                row![small(words), value(key, now.to_string())].spacing(6).align_y(Center)
+            };
+            let wheel = canvas(crate::color_wheel::ColorWheel { ink, hsv }).width(COLOR_WHEEL).height(COLOR_WHEEL);
+            let channels = column![
+                channel("R", NumberKey::Channel(ink, 0), red),
+                channel("G", NumberKey::Channel(ink, 1), green),
+                channel("B", NumberKey::Channel(ink, 2), blue),
+            ]
+            .spacing(8)
+            .align_x(iced::alignment::Horizontal::Right);
+            all = all
+                .push(row![space().width(DETAIL_LABEL_WIDTH), wheel, channels].spacing(12).align_y(Center))
+                .push(line("Saturation", 1, NumberKey::Saturation(ink)))
+                .push(line("Brightness", 2, NumberKey::Brightness(ink)));
+        }
+        all.into()
+    }
+
+    /// The colour of words or a shape.
+    fn fill_controls(&self, clip: ClipId, title: &Title) -> Element<'_, Message> {
+        // As it is dragged, before that is an edit.
+        let [red, green, blue, _] = (self.title_drag.as_ref().and(self.preview.as_ref()))
+            .and_then(|preview| Some(preview.timeline.clip(clip)?.1.media.title.as_ref()?.color))
+            .unwrap_or(title.color);
+        self.color_controls(clip, Ink::Fill, [red, green, blue])
+    }
+
     /// A shape's size, colour and corners.
     fn shape_controls(&self, clip: ClipId, title: &Title, plate: Plate) -> Element<'_, Message> {
         // As its slider is dragged, before that is an edit.
@@ -1676,30 +1758,11 @@ impl App {
         } else {
             "Not linked: each corner on its own. Tap to change them together"
         });
-        let typed = self.color_typed.as_ref().filter(|(typing, _)| *typing == clip);
-        let [red, green, blue, _] = title.color;
-        let hex = typed.map_or_else(|| format!("#{red:02x}{green:02x}{blue:02x}"), |(_, typed)| typed.clone());
-        let own = iced::widget::text_input("#rrggbb", &hex)
-            .on_input(move |typed| Message::PlateColorTyped(clip, typed))
-            .font(theme::body_font())
-            .size(theme::text_size(DETAIL_TEXT_SIZE))
-            .padding([3, 6])
-            .width(84);
         column![
             section("Shape".to_string()),
             line("Width", plate.width, NumberKey::PlateWidth, Box::new(move |width| Plate { width, ..plate })),
             line("Height", plate.height, NumberKey::PlateHeight, Box::new(move |height| Plate { height, ..plate })),
-            row![
-                ui_text("Colour")
-                    .size(theme::text_size(DETAIL_TEXT_SIZE))
-                    .font(theme::small_font())
-                    .color(theme::TEXT_DIM)
-                    .width(DETAIL_LABEL_WIDTH),
-                Row::with_children(color_swatches(title.color)).spacing(6),
-                hint(own, "Any colour, as #rrggbb"),
-            ]
-            .spacing(8)
-            .align_y(Center),
+            self.fill_controls(clip, title),
             rule(),
             row![section("Round corners".to_string()), link].spacing(6).align_y(Center),
             line("All", mean, NumberKey::PlateRound(None), Box::new(move |value| Plate { round: [value; 4], ..plate })),
@@ -1830,7 +1893,7 @@ impl App {
                 .push(number_box(NumberKey::TitleWrap, format!("{:.0}%", width * 100.0), self.number_draft.as_ref(), TRANSFORM_VALUE_WIDTH));
         }
         let wrap = wrap_row;
-        let swatches = color_swatches(title.color);
+        let color = self.selected_clip().map(|clip| self.fill_controls(clip, title));
         column![
             section("Text".to_string()),
             row![label("Words"), words].spacing(8),
@@ -1844,10 +1907,8 @@ impl App {
             .spacing(8)
             .align_y(Center),
             wrap,
-            row![label("Colour"), Row::with_children(swatches).spacing(6)]
-                .spacing(8)
-                .align_y(Center),
         ]
+        .push(color)
         .spacing(8)
         .into()
     }
@@ -2199,27 +2260,7 @@ impl App {
                 .on_press(Message::StyleSet(make(now, !on)))
                 .into()
         };
-        let swatches = |chosen: [u8; 3], make: fn(Style, [u8; 3]) -> Style| -> Element<'_, Message> {
-            let swatches = TITLE_COLORS.map(|[red, green, blue, _]| {
-                let color = [red, green, blue];
-                let face = Color::from_rgb8(red, green, blue);
-                let ring = if chosen == color { theme::TEXT } else { theme::TEXT_DIM };
-                button(space().width(SWATCH).height(SWATCH))
-                    .padding(0)
-                    .style(move |_, _| button::Style {
-                        background: Some(face.into()),
-                        border: iced::Border {
-                            color: ring,
-                            width: if chosen == color { 2.0 } else { 1.0 },
-                            radius: 4.0.into(),
-                        },
-                        ..button::Style::default()
-                    })
-                    .on_press(Message::StyleSet(make(now, color)))
-                    .into()
-            });
-            Row::with_children(swatches).spacing(6).into()
-        };
+        let swatches = |ink: Ink, color: [u8; 3]| self.color_controls(clip.id, ink, color);
         let heading = |words: &'static str, on: Element<'static, Message>| -> Element<'static, Message> {
             row![section(words.to_string()), space().width(Fill), on]
                 .align_y(Center)
@@ -2267,10 +2308,7 @@ impl App {
         ));
         if shadow.on {
             rows = rows
-                .push(swatches(shadow.color, |mut style, color| {
-                    style.shadow.color = color;
-                    style
-                }))
+                .push(swatches(Ink::Shadow, shadow.color))
                 .push(line(StyleProperty::ShadowOpacity, "Opacity", percent(shadow.opacity)))
                 .push(line(StyleProperty::ShadowDistance, "Distance", size(shadow.distance)))
                 .push(line(StyleProperty::ShadowRadius, "Radius", size(shadow.radius)))
@@ -2295,10 +2333,7 @@ impl App {
         ));
         if outline.on {
             rows = rows
-                .push(swatches(outline.color, |mut style, color| {
-                    style.outline.color = color;
-                    style
-                }))
+                .push(swatches(Ink::Outline, outline.color))
                 .push(line(StyleProperty::OutlineOpacity, "Opacity", percent(outline.opacity)))
                 .push(line(StyleProperty::OutlineWidth, "Width", size(outline.width)));
         }
@@ -2314,10 +2349,7 @@ impl App {
         ));
         if inner_line.on {
             rows = rows
-                .push(swatches(inner_line.color, |mut style, color| {
-                    style.inner_line.color = color;
-                    style
-                }))
+                .push(swatches(Ink::InnerLine, inner_line.color))
                 .push(line(StyleProperty::InnerLineOpacity, "Opacity", percent(inner_line.opacity)))
                 .push(line(StyleProperty::InnerLineWidth, "Width", size(inner_line.width)));
         }
@@ -2333,10 +2365,7 @@ impl App {
         ));
         if inner.on {
             rows = rows
-                .push(swatches(inner.color, |mut style, color| {
-                    style.inner_shadow.color = color;
-                    style
-                }))
+                .push(swatches(Ink::InnerShadow, inner.color))
                 .push(line(StyleProperty::InnerShadowOpacity, "Opacity", percent(inner.opacity)))
                 .push(line(StyleProperty::InnerShadowDistance, "Distance", size(inner.distance)))
                 .push(line(StyleProperty::InnerShadowRadius, "Radius", size(inner.radius)))
@@ -2895,9 +2924,10 @@ const TITLE_COLORS: [[u8; 4]; 8] = [
     [255, 128, 200, 255],
 ];
 /// A button for each of those, the one in use ringed.
-fn color_swatches<'a>(chosen: [u8; 4]) -> [Element<'a, Message>; TITLE_COLORS.len()] {
+fn color_swatches<'a>(ink: Ink, chosen: [u8; 3]) -> [Element<'a, Message>; TITLE_COLORS.len()] {
     TITLE_COLORS.map(|color| {
         let [red, green, blue, _] = color;
+        let color = [red, green, blue];
         let face = Color::from_rgb8(red, green, blue);
         let ring = if chosen == color { theme::TEXT } else { Color::TRANSPARENT };
         button(space().width(SWATCH).height(SWATCH))
@@ -2907,13 +2937,15 @@ fn color_swatches<'a>(chosen: [u8; 4]) -> [Element<'a, Message>; TITLE_COLORS.le
                 border: iced::Border { color: ring, width: 2.0, radius: 4.0.into() },
                 ..button::Style::default()
             })
-            .on_press(Message::TitleColorChosen(color))
+            .on_press(Message::ColorChosen(ink, color))
             .into()
     })
 }
 
 /// Speeds a clip can be given with one press.
 const SPEED_PRESETS: [f64; 7] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
+/// The colour wheel, across.
+const COLOR_WHEEL: f32 = 136.0;
 /// The side of a colour swatch.
 const SWATCH: f32 = 22.0;
 /// The longest a transition's slider goes, in seconds.
