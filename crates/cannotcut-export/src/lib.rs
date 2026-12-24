@@ -10,7 +10,7 @@ mod title;
 pub use choices::{Options, Quality, Resolution};
 pub use fonts::{font_file, installed_font, installed_fonts, warm_fonts};
 pub use shape::{Shape, content_box, signed_distances};
-pub use title::{TitlePicture, draw_posed_title, draw_title, title_distances};
+pub use title::{TitlePicture, draw_posed_title, draw_title, title_distances, to_yuv};
 
 use std::fs;
 use std::path::{Path, PathBuf};

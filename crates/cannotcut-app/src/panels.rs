@@ -1603,6 +1603,7 @@ impl App {
         let plate = |width: f32, height: f32| Plate { width, height, round: [0.0; 4] }.within();
         let shapes = Row::with_children([
             shape(Icon::Shape, "Box", plate(square, 0.4)),
+            shape(Icon::Circle, "Circle", Plate { round: [1.0; 4], ..plate(square, 0.4) }),
             shape(Icon::Shape, "Rectangle", plate(0.5, 0.3)),
             shape(Icon::Shape, "Background", plate(1.0, 1.0)),
         ])
@@ -1610,8 +1611,8 @@ impl App {
         .wrap()
         .vertical_spacing(8);
         let about = "Covers something in the picture, or goes behind text. Its size, colour \
-            and the roundness of each corner are in Details; drag it into place in the viewer. It \
-            goes right above the main track: move it up to cover more.";
+            and the roundness of each corner are in Details; drag it into place in the viewer, \
+            holding Shift at a corner to keep its proportions. It goes right above the main track: move it up to cover more.";
         column![
             shapes,
             ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
@@ -1644,13 +1645,31 @@ impl App {
             .align_y(Center)
         };
         let mean = plate.round.iter().sum::<f32>() / 4.0;
+        let linked = self.corners_linked;
         let corner = |words, at: usize| {
             line(words, plate.round[at], NumberKey::PlateRound(Some(at)), Box::new(move |value| {
                 let mut made = plate;
-                made.round[at] = value;
+                if linked {
+                    made.round = [value; 4];
+                } else {
+                    made.round[at] = value;
+                }
                 made
             }))
         };
+        let link = button(icon(
+            if linked { Icon::Linked } else { Icon::Unlinked },
+            KEY_ICON_SIZE,
+            if linked { theme::accent() } else { theme::TEXT_DIM },
+        ))
+        .padding([2, 3])
+        .style(theme::quiet)
+        .on_press(Message::CornerLinkToggled);
+        let link = hint(link, if linked {
+            "Linked: all corners change together. Tap to change each on its own"
+        } else {
+            "Not linked: each corner on its own. Tap to change them together"
+        });
         let typed = self.color_typed.as_ref().filter(|(typing, _)| *typing == clip);
         let [red, green, blue, _] = title.color;
         let hex = typed.map_or_else(|| format!("#{red:02x}{green:02x}{blue:02x}"), |(_, typed)| typed.clone());
@@ -1676,7 +1695,7 @@ impl App {
             .spacing(8)
             .align_y(Center),
             rule(),
-            section("Round corners".to_string()),
+            row![section("Round corners".to_string()), link].spacing(6).align_y(Center),
             line("All", mean, NumberKey::PlateRound(None), Box::new(move |value| Plate { round: [value; 4], ..plate })),
             corner("Top left", 0),
             corner("Top right", 1),

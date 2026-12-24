@@ -63,7 +63,7 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `transition.rs` | 966 | `Transition`, `Recipe` (motion, shape, ease, dip…), `presets`, and what a frame of one looks like: `Phase`, `Reveal`, `Mask`, `Wash`. |
 | `grade.rs` | 988 | `Grade` (sliders, `Curve`, `Wheel`, colour bands, filters), `SETTINGS`, `LOOKS`, `GradeProperty`. The colour maths of the CPU side. |
 | `style.rs` | 441 | `Style`: `Shadow` and `Line`, outside and inside; `StyleProperty`. |
-| `title.rs` | 191 | `Title` (words, `TitleFont`, size, colour, wrap); with a `Plate` it is a shape instead: a box with a roundness for each corner. Shapes go wherever text does (drawing, shadows, transitions); `Edit::SetMedia` changes them. |
+| `title.rs` | 191 | `Title` (words, `TitleFont`, size, colour, wrap); with a `Plate` it is a shape instead: a box with a roundness for each corner. Shapes go wherever text does (drawing, shadows, transitions); the viewer's shader draws them itself (`YuvPicture::shape`, `plate_distance`), a film `draw_plate`; `Edit::SetMedia` changes them. |
 | `animate.rs` | 801 | Text animation: `Animator` in three `Slot`s (`TextAnimation`), `Pose` (each letter's place at a frame), `text_presets`. |
 
 ## cannotcut-media/src
@@ -128,7 +128,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | `timeline_panel.rs` | 1670 | `TimelinePanel`: draws ruler, lanes, clips and waveforms; turns the pointer into `Action`s (`Gesture`, `Hit`, `snap`, `trim`, `relocate`, `relocate_all` for a selection (`Edit::MoveTogether`), `bring` for media dragged in, `pan` when a drag reaches an edge). `View` is the zoom; `zoom_level` / `at_zoom_level` tie it to the slider (`zoom_control` in `panels.rs`). |
 | `lane_bar.rs` | 346 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. |
 | `viewer.rs` / `viewer.wgsl` | 755 / 445 | The GPU viewer: `YuvPicture`, `Composite` (all layers), `Pipeline`; `renderer_probe` tells if the GPU path works. |
-| `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. |
+| `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. `Gizmo::apart`: a shape's corners resize freely, and in proportion with Shift; other pictures the other way round. |
 | `number_box.rs` | 297 | Typed values with sums; `NumberKey` names each value (set in `App::number_set`). |
 | `grade_widgets.rs` | 349 | Curve editor and colour wheels. |
 | `copies.rs` | 253 | Copy, cut and paste of clips. |

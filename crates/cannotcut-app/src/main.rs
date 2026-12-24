@@ -484,6 +484,8 @@ enum Message {
     TransformCancelled,
     /// Scale X and Scale Y to keep together, or not.
     ScaleLinkToggled,
+    /// A shape's corners to be as round as each other, or each its own.
+    CornerLinkToggled,
     /// The selected clip's picture put back as it comes: fitted, centred, covering.
     TransformReset,
     /// The selected clip to come in this way over the one before it.
@@ -1165,6 +1167,8 @@ struct App {
     transform_drag: Option<(Transform, Edit)>,
     /// Scale X and Scale Y go together in Details, keeping the picture's shape.
     scale_linked: bool,
+    /// Changing how round one corner of a shape is changes them all.
+    corners_linked: bool,
     /// The selected clip's shadows and lines being dragged, and the edit they make.
     style_drag: Option<(Style, Edit)>,
     /// The project's light being dragged.
@@ -1449,6 +1453,7 @@ impl App {
             band_shown: 0,
             transform_drag: None,
             scale_linked: true,
+            corners_linked: true,
             style_drag: None,
             light_drag: None,
             animator_shown: Slot::In,
@@ -3343,7 +3348,7 @@ impl App {
                 if timeline.apply(&edit).is_ok() {
                     self.transform_drag = Some((transform, edit));
                     self.preview = Some(Preview { timeline, look_at: None });
-                    return self.show_frame(self.playhead);
+                    return self.shape_again();
                 }
             }
             Message::TransformChanged(transform) => {
@@ -3375,6 +3380,7 @@ impl App {
                 return self.show_frame(self.playhead);
             }
             Message::ScaleLinkToggled => self.scale_linked = !self.scale_linked,
+            Message::CornerLinkToggled => self.corners_linked = !self.corners_linked,
             Message::StyleChanged(style) => {
                 // Shown in the viewer while dragging; made an edit once let go.
                 if let Some(edit) = self.style_edit(style) {
@@ -3593,7 +3599,7 @@ impl App {
                     if timeline.apply(&edit).is_ok() {
                         self.title_drag = Some(edit);
                         self.preview = Some(Preview { timeline, look_at: None });
-                        return self.show_frame(self.playhead);
+                        return self.shape_again();
                     }
                 }
             }
@@ -4278,6 +4284,23 @@ impl App {
         }
     }
 
+    /// Shows the selected shape as it is in the preview, the other pictures left alone: asking
+    /// for them again at every step of a drag would make it stutter.
+    fn shape_again(&mut self) -> Task<Message> {
+        let found = self.selected_clip().and_then(|id| {
+            let (_, clip, _) = self.preview.as_ref()?.timeline.clip(id)?;
+            let place = self.layers.iter().position(|layer| layer.key == [id])?;
+            Some((place, clip.media.title.clone().filter(|title| title.plate.is_some())?))
+        });
+        let Some((place, title)) = found else {
+            return self.show_frame(self.playhead);
+        };
+        let shown = self.title_shown(&title, None, false);
+        self.layers[place].shown = Some(shown);
+        self.place_again();
+        Task::none()
+    }
+
     /// The selected clip, where it starts, and how far into it the playhead is (inside it).
     fn clip_at_playhead(&self) -> Option<(&cannotcut_timeline::Clip, i64, i64)> {
         let (_, clip, start) = self.history.timeline().clip(self.selected_clip()?)?;
@@ -4684,6 +4707,7 @@ impl App {
             picture: self.frame_shape(),
             transform: Transform::IDENTITY,
             content: [1.0, 1.0],
+            apart: false,
             handles: false,
             above: Vec::new(),
         };
@@ -4789,7 +4813,7 @@ impl App {
                 match key {
                     NumberKey::PlateWidth => plate.width = value,
                     NumberKey::PlateHeight => plate.height = value,
-                    NumberKey::PlateRound(Some(corner)) => plate.round[corner] = value,
+                    NumberKey::PlateRound(Some(corner)) if !self.corners_linked => plate.round[corner] = value,
                     _ => plate.round = [value; 4],
                 }
                 then(self, Message::PlateChanged(plate), Message::TitleSizeReleased)
@@ -4863,6 +4887,7 @@ impl App {
             picture,
             transform,
             content: self.content_of(clip.id),
+            apart: clip.media.title.as_ref().is_some_and(|title| title.plate.is_some()),
             handles: true,
             above,
         })
@@ -5045,6 +5070,16 @@ impl App {
         let width = (f64::from(height) * f64::from(frame_width) / f64::from(frame_height.max(1)))
             .round() as u32;
         let size = (width.max(2) & !1, height & !1);
+        if let Some(plate) = title.plate {
+            // The shader draws it, animators or not: they move words.
+            return Shown {
+                size,
+                picture: Displayed::Yuv(YuvPicture::shape(size, title.color, plate)),
+                order: 0,
+                exact: true,
+                hardware: false,
+            };
+        }
         let colors = Colors {
             matrix: Matrix::Bt709,
             full_range: false,

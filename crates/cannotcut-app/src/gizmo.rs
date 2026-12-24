@@ -1,5 +1,6 @@
 //! The handles drawn over the viewer on the selected clip's picture, to place it by hand: drag
-//! inside it to move it, a corner to scale it (Shift: width and height apart), a side to
+//! inside it to move it, a corner to scale it (Shift: width and height apart; for a shape the
+//! other way round, Shift keeping its proportions), a side to
 //! stretch it one way (Ctrl: slant it instead), and just outside a corner to turn it (Shift: in
 //! steps of 15 degrees). Esc gives a drag up.
 //!
@@ -41,6 +42,9 @@ pub struct Gizmo {
     /// How much of the picture, from its middle, there is something in, each way: a shape's own
     /// box, which the handles go round; all of any other.
     pub content: [f32; 2],
+    /// Whether a corner changes width and height apart, and together with Shift held, as for
+    /// shapes; a picture is the other way round, so that it is not squashed by accident.
+    pub apart: bool,
     /// Whether the handles are there: not while no selected clip is on screen, or while
     /// playing; a press still picks a picture then.
     pub handles: bool,
@@ -103,6 +107,7 @@ impl Gizmo {
             self.frame,
             self.picture,
             self.content,
+            self.apart,
             modifiers,
         )
     }
@@ -496,6 +501,7 @@ pub fn dragged(
     frame: (u32, u32),
     picture: (u32, u32),
     content: [f32; 2],
+    apart: bool,
     modifiers: keyboard::Modifiers,
 ) -> Transform {
     let placement = part_of(from.corners(frame, picture), content);
@@ -567,7 +573,7 @@ pub fn dragged(
             };
             let (mut wide, mut high) = (ratio(now[0], start[0]), ratio(now[1], start[1]));
             match grip {
-                Grip::Corner(_) if !modifiers.shift() => {
+                Grip::Corner(_) if modifiers.shift() == apart => {
                     // Along the line from the middle through the corner: keeps its shape.
                     let along = |at: [f32; 2]| at[0] * point[0] + at[1] * point[1];
                     let both = ratio(along(now), along(start));
@@ -609,11 +615,11 @@ mod tests {
     }
 
     fn drag(from: Transform, grip: Grip, start: [f32; 2], now: [f32; 2]) -> Transform {
-        dragged(from, grip, start, now, FRAME, FRAME, [1.0, 1.0], keyboard::Modifiers::empty())
+        dragged(from, grip, start, now, FRAME, FRAME, [1.0, 1.0], false, keyboard::Modifiers::empty())
     }
 
     fn with(modifiers: keyboard::Modifiers) -> impl Fn(Transform, Grip, [f32; 2], [f32; 2]) -> Transform {
-        move |from, grip, start, now| dragged(from, grip, start, now, FRAME, FRAME, [1.0, 1.0], modifiers)
+        move |from, grip, start, now| dragged(from, grip, start, now, FRAME, FRAME, [1.0, 1.0], false, modifiers)
     }
 
     #[test]
@@ -682,6 +688,15 @@ mod tests {
             [2.0, 1.0],
         );
         assert!(near(free.scale_x, 2.0) && near(free.scale_y, 1.0));
+        // A shape is the other way round: free, and kept in proportion with Shift.
+        let shape = |modifiers| {
+            let (grip, to) = (Grip::Corner(start), [2.0, 1.0]);
+            dragged(Transform::IDENTITY, grip, start, to, FRAME, FRAME, [1.0, 1.0], true, modifiers)
+        };
+        let free = shape(keyboard::Modifiers::empty());
+        assert!(near(free.scale_x, 2.0) && near(free.scale_y, 1.0));
+        let even = shape(keyboard::Modifiers::SHIFT);
+        assert!(near(even.scale_x, 1.5) && near(even.scale_y, 1.5));
         let wide = drag(Transform::IDENTITY, Grip::Side([1.0, 0.0]), [1.0, 0.0], [0.5, 0.3]);
         assert!(near(wide.scale_x, 0.5) && near(wide.scale_y, 1.0));
         // Through the middle and out the other side, it stays the smallest it can be.
@@ -732,6 +747,7 @@ mod tests {
                 frame,
                 frame,
                 [1.0, 1.0],
+                false,
                 keyboard::Modifiers::CTRL,
             )
         };
@@ -755,7 +771,7 @@ mod tests {
         // out again.
         let content = [0.25, 0.5];
         let drag = |grip, start, now| {
-            dragged(Transform::IDENTITY, grip, start, now, FRAME, FRAME, content, keyboard::Modifiers::empty())
+            dragged(Transform::IDENTITY, grip, start, now, FRAME, FRAME, content, false, keyboard::Modifiers::empty())
         };
         let made = drag(Grip::Corner([1.0, 1.0]), [0.25, 0.5], [0.375, 0.75]);
         assert!(near(made.scale_x, 1.5) && near(made.scale_y, 1.5));

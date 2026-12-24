@@ -7,14 +7,14 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cannotcut_media::{Colors, Matrix};
-use cannotcut_timeline::{Drawn, Framing, RGB_UNIFORMS, Reveal, shadow_offset};
+use cannotcut_timeline::{Drawn, Framing, Plate, RGB_UNIFORMS, Reveal, shadow_offset};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Rectangle, Size, mouse, wgpu};
 
 /// A 4x4 matrix and four vectors of four; see `Uniforms` in the shader.
-const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS;
+const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS + 8;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * size_of::<f32>();
 /// The value 8-bit chroma samples take for "no colour", as sampled from a texture.
 const NEUTRAL_CHROMA: f32 = 128.0 / 255.0;
@@ -37,7 +37,22 @@ struct Planes {
     /// How far each pixel is from the edge of what it shows, in pixels, negative inside (see
     /// `signed_distances`): for the shadows and lines of words.
     field: Option<Vec<f32>>,
+    /// A shape the shader draws itself, and how opaque its colour is: `luma` and `chroma` are
+    /// then its colour alone, two by two pixels, whatever `width` and `height` say.
+    plate: Option<(Plate, f32)>,
     colors: Colors,
+}
+
+impl Planes {
+    /// The size of its luma as held.
+    fn held(&self) -> (u32, u32) {
+        if self.plate.is_some() { (2, 2) } else { (self.width, self.height) }
+    }
+}
+
+fn next_serial() -> u64 {
+    static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
+    NEXT_SERIAL.fetch_add(1, Ordering::Relaxed)
 }
 
 impl YuvPicture {
@@ -51,16 +66,34 @@ impl YuvPicture {
         field: Option<Vec<f32>>,
         colors: Colors,
     ) -> Self {
-        static NEXT_SERIAL: AtomicU64 = AtomicU64::new(0);
         Self(Arc::new(Planes {
-            serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
+            serial: next_serial(),
             width,
             height,
             luma,
             chroma,
             alpha,
             field,
+            plate: None,
             colors,
+        }))
+    }
+
+    /// A shape on a see-through picture of `width` by `height`, in one colour (gamma-encoded RGB
+    /// and opacity). The shader draws it, so one of another size costs next to nothing.
+    pub fn shape((width, height): (u32, u32), color: [u8; 4], plate: Plate) -> Self {
+        let [red, green, blue, opacity] = color;
+        let (y, cb, cr) = cannotcut_export::to_yuv([red, green, blue]);
+        Self(Arc::new(Planes {
+            serial: next_serial(),
+            width,
+            height,
+            luma: vec![y; 4],
+            chroma: vec![cb, cr],
+            alpha: None,
+            field: None,
+            plate: Some((plate, f32::from(opacity) / 255.0)),
+            colors: Colors { matrix: Matrix::Bt709, full_range: false },
         }))
     }
 
@@ -116,7 +149,7 @@ impl shader::Primitive for Composite {
         for (slot, (picture, framing, reveal)) in self.layers.iter().enumerate() {
             let corners = framing.corners(self.frame, (picture.0.width, picture.0.height)).0;
             let size = (picture.0.width, picture.0.height);
-            let field = picture.0.field.is_some();
+            let field = picture.0.field.is_some() || picture.0.plate.is_some();
             let placed = Placed {
                 frame_share,
                 corners,
@@ -326,7 +359,7 @@ impl Pipeline {
         picture: &Planes,
         placed: Placed,
     ) {
-        let size = (picture.width, picture.height);
+        let size = picture.held();
         let chroma_size = (size.0 / 2, size.1 / 2);
         let see_through = picture.alpha.is_some();
         let fits = |held: &Slot| held.size == size && held.see_through == see_through;
@@ -421,7 +454,13 @@ impl Pipeline {
         uniforms[44..46].copy_from_slice(&placed.travel);
         uniforms[48..52].copy_from_slice(&placed.wash);
         uniforms[52..84].copy_from_slice(&placed.style);
-        uniforms[84..].copy_from_slice(&placed.grade_rgb);
+        uniforms[84..84 + RGB_UNIFORMS].copy_from_slice(&placed.grade_rgb);
+        if let Some((plate, opacity)) = picture.plate {
+            let half = [plate.width * width / 2.0, plate.height * height / 2.0];
+            let shape = &mut uniforms[84 + RGB_UNIFORMS..];
+            shape[..4].copy_from_slice(&[half[0], half[1], 1.0, opacity]);
+            shape[4..].copy_from_slice(&plate.round);
+        }
         let mut bytes = [0; UNIFORM_BYTES];
         for (chunk, value) in bytes.chunks_exact_mut(size_of::<f32>()).zip(uniforms) {
             chunk.copy_from_slice(&value.to_ne_bytes());
@@ -751,5 +790,113 @@ mod shader_tests {
         )
         .validate(&module)
         .unwrap_or_else(|error| panic!("{error:?}"));
+    }
+}
+
+#[cfg(test)]
+mod drawing_tests {
+    use super::*;
+    use cannotcut_timeline::{Edit, NewClip, Placement, Rate, Timeline, Title};
+    use iced::futures::executor::block_on;
+
+    const SIZE: (u32, u32) = (640, 360);
+
+    /// A shape drawn on the GPU over nothing covers what it does in a film.
+    #[test]
+    fn the_shader_draws_shapes_as_a_film_has_them() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU to try it on");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
+        for plate in [
+            Plate { width: 0.5, height: 0.4, round: [0.0, 0.3, 1.0, 0.6] },
+            Plate { width: 0.225, height: 0.4, round: [1.0; 4] },
+            Plate { width: 1.0, height: 1.0, round: [0.0; 4] },
+        ] {
+            let title = Title { color: [255, 255, 255, 255], ..Title::shape(plate) };
+            let wanted = cannotcut_export::draw_title(&title, SIZE).alpha;
+            let mut timeline = Timeline::new("t", Rate::new(30, 1));
+            let clip = NewClip::title(title.clone(), 30, Rate::new(30, 1));
+            timeline.apply(&Edit::Place { track: 0, at: 0, clip, mode: Placement::Insert }).unwrap();
+            let shot = timeline.shot_at(0).unwrap();
+            let picture = YuvPicture::shape(SIZE, title.color, plate);
+            let layers = vec![(picture, shot.framing.clone(), shot.reveal)];
+            let composite = Composite { frame: SIZE, layers };
+            let drawn = draw(&composite, &mut pipeline, &device, &queue, format);
+            for (at, wanted) in wanted.iter().enumerate() {
+                // White over black: what is seen of it is its brightness.
+                let off = i32::from(drawn[at * 4]) - i32::from(*wanted);
+                let (x, y) = (at as u32 % SIZE.0, at as u32 / SIZE.0);
+                assert!(off.abs() <= 6, "{plate:?} at {x}, {y}: {} not {wanted}", drawn[at * 4]);
+            }
+        }
+    }
+
+    fn draw(
+        composite: &Composite,
+        pipeline: &mut Pipeline,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+    ) -> Vec<u8> {
+        let extent = wgpu::Extent3d { width: SIZE.0, height: SIZE.1, depth_or_array_layers: 1 };
+        let target = device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let bounds = Rectangle::with_size(Size::new(SIZE.0 as f32, SIZE.1 as f32));
+        let viewport = Viewport::with_physical_size(Size::new(SIZE.0, SIZE.1), 1.0);
+        shader::Primitive::prepare(composite, pipeline, device, queue, &bounds, &viewport);
+        // 640 pixels of four bytes: rows are a whole number of 256 bytes, as copying asks.
+        let row = SIZE.0 * 4;
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: u64::from(row * SIZE.1),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let view = target.create_view(&wgpu::TextureViewDescriptor::default());
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..wgpu::RenderPassDescriptor::default()
+            });
+            shader::Primitive::draw(composite, pipeline, &mut pass);
+        }
+        encoder.copy_texture_to_buffer(
+            target.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buffer,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(row),
+                    rows_per_image: None,
+                },
+            },
+            extent,
+        );
+        queue.submit([encoder.finish()]);
+        buffer.slice(..).map_async(wgpu::MapMode::Read, |mapped| mapped.unwrap());
+        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        buffer.slice(..).get_mapped_range().to_vec()
     }
 }

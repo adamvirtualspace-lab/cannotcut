@@ -21,7 +21,8 @@ struct Uniforms {
     grade_color: vec4<f32>,
     // The shift of Cr, sharpening, vignette, and the blur's radius as a share of the height.
     grade_filters: vec4<f32>,
-    // The picture's height over its width, and a pixel's width and height in texture units.
+    // The picture's height over its width, and a pixel's width and height in texture units:
+    // x, then y and z.
     picture: vec4<f32>,
     // xy: the way a one-way shape travels, in the frame's units.
     mask_travel: vec4<f32>,
@@ -47,6 +48,11 @@ struct Uniforms {
     reach: vec4<f32>,
     // What works on RGB in its grade: see `finish`.
     grade_rgb: array<vec4<f32>, 47>,
+    // A shape drawn here rather than read from a texture: xy, half its width and height in the
+    // picture's pixels; z, above zero when there is one; w, how opaque its colour is.
+    plate: vec4<f32>,
+    // How round its corners are, clockwise from the top left (see `Plate::distance`).
+    plate_round: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -105,6 +111,19 @@ fn to_side(at: vec2<f32>, start: vec2<f32>, end: vec2<f32>) -> f32 {
     return length(at - start - along * share);
 }
 
+// How far the point of the picture at `uv` is from the edge of the shape drawn on it, in the
+// picture's pixels, negative inside: as `Plate::distance` works it.
+fn plate_distance(uv: vec2<f32>) -> f32 {
+    let at = (uv - 0.5) / uniforms.picture.yz;
+    let half_size = uniforms.plate.xy;
+    let round = uniforms.plate_round;
+    let upper = select(round.y, round.x, at.x < 0.0);
+    let lower = select(round.z, round.w, at.x < 0.0);
+    let radius = select(lower, upper, at.y < 0.0) * min(half_size.x, half_size.y);
+    let past = abs(at) - half_size + radius;
+    return min(max(past.x, past.y), 0.0) + length(max(past, vec2<f32>(0.0))) - radius;
+}
+
 // How far `p` of the frame is from the edge of the layer's shape, in shares of the frame's
 // height, negative inside: as `Shape::distance` works it for an export.
 fn shape_distance(p: vec2<f32>) -> f32 {
@@ -122,7 +141,10 @@ fn shape_distance(p: vec2<f32>) -> f32 {
         return rectangle;
     }
     let uv = clamp(vec2<f32>((local.x + 1.0) / 2.0, (1.0 - local.y) / 2.0), vec2<f32>(0.0), vec2<f32>(1.0));
-    let pixels = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).g;
+    var pixels = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).g;
+    if uniforms.plate.z > 0.0 {
+        pixels = plate_distance(uv);
+    }
     return max(pixels * field_pixel, rectangle);
 }
 
@@ -326,7 +348,7 @@ fn graded(uv: vec2<f32>) -> vec3<f32> {
         yuv = sum / 17.0;
     }
     if filters.y > 0.0 {
-        let step = uniforms.picture.zw;
+        let step = uniforms.picture.yz;
         let around = (yuv_at(uv + vec2<f32>(step.x, 0.0)).x + yuv_at(uv - vec2<f32>(step.x, 0.0)).x
             + yuv_at(uv + vec2<f32>(0.0, step.y)).x + yuv_at(uv - vec2<f32>(0.0, step.y)).x) / 4.0;
         yuv.x = clamp(yuv.x + filters.y * (yuv.x - around), 0.0, 1.0);
@@ -420,7 +442,12 @@ fn fragment(in: Corner) -> @location(0) vec4<f32> {
     // Sampled first: a texture is only sampled where every fragment around still runs.
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let yuv = graded(uv);
-    let sampled_seen = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).r;
+    var sampled_seen = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).r;
+    // A pixel of the viewer in the picture's: a drawn shape's edge is as wide.
+    let edge = max(length(fwidth(in.uv) / uniforms.picture.yz) * 0.7071, 1e-4);
+    if uniforms.plate.z > 0.0 {
+        sampled_seen = clamp(0.5 - plate_distance(uv) / edge, 0.0, 1.0) * uniforms.plate.w;
+    }
     let texture_seen = select(sampled_seen, 1.0, uniforms.opacity_and_target.z > 0.0);
     var rgb = (uniforms.to_rgb * vec4<f32>(yuv, 1.0)).rgb;
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));

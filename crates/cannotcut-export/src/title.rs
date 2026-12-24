@@ -24,7 +24,7 @@ pub fn draw_title(title: &Title, size: (u32, u32)) -> TitlePicture {
     draw_posed_title(title, size, None)
 }
 
-/// How far each pixel of a drawn title is from its edge, as [`signed_distances`] gives it: a
+/// How far each pixel of a drawn title is from its edge, in pixels, as [`signed_distances`] gives it: a
 /// shape's is known from what it is, words' is worked out from how they were drawn.
 ///
 /// [`signed_distances`]: crate::signed_distances
@@ -39,7 +39,7 @@ pub fn title_distances(title: &Title, alpha: &[u8], width: usize, height: usize)
             let y = (first + row) as f32 + 0.5 - height as f32 / 2.0;
             for (column, out) in out.iter_mut().enumerate() {
                 let x = column as f32 + 0.5 - width as f32 / 2.0;
-                *out = plate.distance([x, y], wide, high) / height as f32;
+                *out = plate.distance([x, y], wide, high);
             }
         }
     });
@@ -50,7 +50,7 @@ pub fn title_distances(title: &Title, alpha: &[u8], width: usize, height: usize)
 fn draw_plate(title: &Title, width: usize, height: usize) -> Vec<f32> {
     let mut cover = title_distances(title, &[], width, height);
     cannotcut_media::spread(&mut cover, width, |_, rows| {
-        rows.iter_mut().for_each(|value| *value = (0.5 - *value * height as f32).clamp(0.0, 1.0));
+        rows.iter_mut().for_each(|value| *value = (0.5 - *value).clamp(0.0, 1.0));
     });
     cover
 }
@@ -469,7 +469,7 @@ fn lay(
 }
 
 /// A gamma-encoded colour as BT.709 limited-range samples.
-fn to_yuv([red, green, blue]: [u8; 3]) -> (u8, u8, u8) {
+pub fn to_yuv([red, green, blue]: [u8; 3]) -> (u8, u8, u8) {
     let [red, green, blue] = [red, green, blue].map(|value| f32::from(value) / 255.0);
     let luma = 0.2126 * red + 0.7152 * green + 0.0722 * blue;
     let blue_difference = (blue - luma) / 1.8556;
@@ -585,6 +585,20 @@ mod tests {
         let lower = draw_posed_title(&title, (320, 180), Some(&pose("HI", &moving, 0.0, 10.0)));
         assert!(rows(&still, 85, 95) && !rows(&still, 150, 160));
         assert!(rows(&lower, 130, 140) && !rows(&lower, 75, 85));
+    }
+
+    #[test]
+    fn a_shape_is_measured_in_pixels_as_words_are() {
+        let plate = cannotcut_timeline::Plate { width: 0.5, height: 0.5, round: [0.0; 4] };
+        let title = Title::shape(plate);
+        let alpha = draw_title(&title, (320, 180)).alpha;
+        let known = title_distances(&title, &alpha, 320, 180);
+        let worked = crate::signed_distances(&alpha, 320, 180);
+        // Straight out from a side, where both are exact.
+        for x in [10, 60, 79, 80, 100] {
+            let at = 90 * 320 + x;
+            assert!((known[at] - worked[at]).abs() < 0.51, "{x}: {} {}", known[at], worked[at]);
+        }
     }
 
     #[test]
