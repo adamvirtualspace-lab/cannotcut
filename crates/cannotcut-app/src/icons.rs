@@ -93,6 +93,8 @@ icons! {
     WindowMaximize = "window-maximize",
     WindowMinimize = "window-minimize",
     WindowRestore = "window-restore",
+    ZoomIn = "zoom-in",
+    ZoomOut = "zoom-out",
 }
 
 /// `icon` in `color`, `size` logical pixels square.

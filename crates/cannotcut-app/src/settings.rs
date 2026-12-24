@@ -11,7 +11,7 @@ use cannotcut_export::{Options as ExportOptions, Quality, Resolution};
 use cannotcut_timeline::Recipe;
 use serde_json::{Map, Value, json};
 
-use crate::media_panel::{MediaLook, MediaView, SortBy};
+use crate::media_panel::{MediaLook, MediaView, SortBy, ZOOMS};
 use crate::theme::{self, Look, UiFont};
 
 const FILE: &str = "settings.json";
@@ -129,6 +129,10 @@ impl Settings {
                 view: key("view").and_then(MediaView::from_key).unwrap_or_default(),
                 sort: key("sort").and_then(SortBy::from_key).unwrap_or_default(),
                 descending: look.get("descending").and_then(Value::as_bool).unwrap_or(false),
+                zoom: look
+                    .get("zoom")
+                    .and_then(Value::as_f64)
+                    .map_or(1.0, |zoom| (zoom as f32).clamp(*ZOOMS.start(), *ZOOMS.end())),
             };
         }
         if let Some(Value::Array(kept)) = saved.get(TRANSITIONS) {
@@ -216,6 +220,7 @@ impl Settings {
                 "view": look.view.key(),
                 "sort": look.sort.key(),
                 "descending": look.descending,
+                "zoom": (f64::from(look.zoom) * 100.0).round() / 100.0,
             }),
         );
     }

@@ -15,28 +15,35 @@ use iced::widget::{Row, column, scrollable, stack, text_input};
 
 use super::*;
 
-/// The size of words in the panel: about that of the clips' names on the timeline.
-const TEXT_SIZE: f32 = 10.4;
-const ENTRY_ICON: f32 = 13.0;
-const SMALL_ICON: f32 = 12.0;
+/// The size of words in the panel, about that of the clips' names on the timeline; what is
+/// listed is zoomed from there, the bar over it is not.
+const TEXT_SIZE: f32 = 13.0;
+const ENTRY_ICON: f32 = 16.0;
+const SMALL_ICON: f32 = 15.0;
 const SMALL_PADDING: f32 = 4.0;
+/// How far the panel zooms, 1 being as it starts, and how far a press of a button does.
+pub const ZOOMS: std::ops::RangeInclusive<f32> = 0.6..=2.0;
+const ZOOM_STEP: f32 = 0.1;
+const ZOOM_SLIDER: f32 = 60.0;
 const SMALL_BUTTON: f32 = SMALL_ICON + 2.0 * SMALL_PADDING;
 const ENTRY_PADDING: [f32; 2] = [3.0, 6.0];
 const GAP: f32 = 6.0;
 const PADDING: f32 = 12.0;
-/// The columns of the table after the name, the first to go last when there is no room.
-const COLUMNS: [(SortBy, f32); 4] = [
-    (SortBy::Created, 66.0),
-    (SortBy::Format, 44.0),
-    (SortBy::Size, 52.0),
-    (SortBy::Length, 60.0),
+/// The columns of the table after the name, the first to go last when there is no room, and as
+/// long as what is in each gets.
+const COLUMNS: [(SortBy, &str); 4] = [
+    (SortBy::Created, "28 Mar 2026"),
+    (SortBy::Format, "WEBM"),
+    (SortBy::Size, "888 MB"),
+    (SortBy::Length, "00:00:00:00"),
 ];
 /// The least left to the names in the table.
 const LEAST_NAME: f32 = 110.0;
-/// The narrowest a picture in the grid is; they grow to fill the panel's width.
-const LEAST_TILE: f32 = 92.0;
+/// How wide a picture in the grid is, not zoomed, and the most room left between two.
+const TILE: f32 = 100.0;
+const MOST_GAP: f32 = 24.0;
 /// What the grid's pictures are read at, twice as big as they are mostly shown.
-const PICTURE_SIZE: (u32, u32) = (256, 144);
+const PICTURE_SIZE: (u32, u32) = (384, 216);
 const PICTURE_WAIT: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -132,11 +139,50 @@ pub enum FolderAction {
 }
 
 /// How the Media tab shows what it has.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct MediaLook {
     pub view: MediaView,
     pub sort: SortBy,
     pub descending: bool,
+    /// How large what is listed is, within [`ZOOMS`].
+    pub zoom: f32,
+}
+
+impl Default for MediaLook {
+    fn default() -> Self {
+        Self {
+            view: MediaView::default(),
+            sort: SortBy::default(),
+            descending: false,
+            zoom: 1.0,
+        }
+    }
+}
+
+impl MediaLook {
+    /// How much larger words and icons are. In the grid the pictures take most of the zoom, so
+    /// that more of the names still fits under them.
+    fn text_zoom(self) -> f32 {
+        if self.view == MediaView::Grid { self.zoom.sqrt() } else { self.zoom }
+    }
+
+    /// The size of what is listed.
+    fn text(self) -> f32 {
+        TEXT_SIZE * self.text_zoom()
+    }
+
+    fn icon(self) -> f32 {
+        ENTRY_ICON * self.text_zoom()
+    }
+
+    /// The width of a picture in the grid, in a panel `width` wide, and the room between two:
+    /// what is left over in a row goes there.
+    fn tile(self, width: f32) -> (f32, f32) {
+        let wide = (TILE * self.zoom.powf(1.5)).min(width).floor();
+        let across = ((width + GAP) / (wide + GAP)).floor().max(1.0);
+        let gap = if across > 1.0 { (width - across * wide) / (across - 1.0) } else { GAP };
+        (wide, gap.clamp(GAP, MOST_GAP).floor())
+    }
 }
 
 /// What the folder a file is in says of it.
@@ -611,16 +657,17 @@ impl App {
 
     /// A folder's name, or the box to type it in while it is being named.
     fn folder_label(&self, path: &str) -> Element<'_, Message> {
+        let size = theme::text_size(self.settings.media_look.text());
         match &self.folder_naming {
             Some((naming, typed)) if naming == path => text_input("Name", typed)
                 .id(NAME_BOX)
                 .font(theme::body_font())
-                .size(theme::text_size(TEXT_SIZE))
+                .size(size)
                 .padding([1, 4])
                 .on_input(|name| Message::Folder(FolderAction::Typed(name)))
                 .on_submit(Message::Folder(FolderAction::Named))
                 .into(),
-            _ => container(words(folder_name(path).to_string())).width(Fill).clip(true).into(),
+            _ => container(words(folder_name(path).to_string()).size(size)).width(Fill).clip(true).into(),
         }
     }
 
@@ -647,11 +694,12 @@ impl App {
 
     /// Folders as rows, over the list and the table.
     fn folder_rows(&self) -> Element<'_, Message> {
+        let look = self.settings.media_look;
         let rows = self.folders_shown().into_iter().map(|path| {
             let content = row![
-                icons::icon(Icon::Project, ENTRY_ICON, theme::accent()),
+                icons::icon(Icon::Project, look.icon(), theme::accent()),
                 self.folder_label(path),
-                dim_words(self.folder_count(path)),
+                dim_words(self.folder_count(path)).size(theme::text_size(look.text())),
             ]
             .spacing(GAP)
             .align_y(Center);
@@ -823,7 +871,21 @@ impl App {
         .spacing(GAP)
         .align_y(Center);
         // On a line of their own where the panel is too narrow for all.
-        let bar = row![import, sorting].spacing(PADDING).align_y(Center).wrap();
+        let zoomed = |by: f32| {
+            let zoom = (look.zoom + by).clamp(*ZOOMS.start(), *ZOOMS.end());
+            Message::MediaLookChosen(MediaLook { zoom, ..look })
+        };
+        let zoom = row![
+            hint(small_button(Icon::ZoomOut, theme::TEXT_DIM).on_press(zoomed(-ZOOM_STEP)), "Smaller"),
+            slider(ZOOMS, look.zoom, Message::MediaZoomed)
+                .step(0.02_f32)
+                .on_release(Message::MediaZoomSettled)
+                .width(ZOOM_SLIDER),
+            hint(small_button(Icon::ZoomIn, theme::TEXT_DIM).on_press(zoomed(ZOOM_STEP)), "Larger"),
+        ]
+        .spacing(2)
+        .align_y(Center);
+        let bar = row![import, sorting, zoom].spacing(GAP).align_y(Center).wrap();
         let nothing_yet = self.media_entries().is_empty() && self.folders_shown().is_empty();
         let about = match self.shown_folder() {
             "" => "Import files, or drop them here. Then drag them onto the timeline.",
@@ -870,6 +932,8 @@ impl App {
     }
 
     fn media_rows(&self, entries: Vec<Entry>) -> Element<'_, Message> {
+        let look = self.settings.media_look;
+        let size = theme::text_size(look.text());
         let rows = entries.into_iter().map(|entry| {
             let (kind, which) = kind(&entry.asset);
             let used = match entry.clips.len() {
@@ -884,11 +948,11 @@ impl App {
             let remove = self.remove_media(&entry);
             let light = self.picked_light(&entry.asset);
             let lines = column![
-                container(words(entry.name.clone())).clip(true),
-                container(dim_words(about)).clip(true),
+                container(words(entry.name.clone()).size(size)).clip(true),
+                container(dim_words(about).size(size)).clip(true),
             ]
             .spacing(1);
-            let content = row![icons::icon(which, ENTRY_ICON, theme::TEXT_DIM), lines]
+            let content = row![icons::icon(which, look.icon(), theme::TEXT_DIM), lines]
                 .spacing(GAP)
                 .align_y(Center);
             row![grabbed(content, entry, light).width(Fill)].push(remove).align_y(Center).into()
@@ -904,12 +968,19 @@ impl App {
         width: f32,
     ) -> (Element<'_, Message>, Element<'_, Message>) {
         let look = self.settings.media_look;
-        let scale = theme::width_factor().max(1.0);
-        let taken = ENTRY_ICON + 2.0 * ENTRY_PADDING[1] + GAP + SMALL_BUTTON;
-        let mut room = width - taken - LEAST_NAME;
+        let size = theme::text_size(look.text());
+        // Reckoned as the body text is wide, at 16 pixels; the condensed font's small face, which
+        // the columns are in, is narrower yet.
+        let narrower = if theme::look().font == theme::UiFont::Condensed { 0.8 } else { 1.0 };
+        let wide = |words: &str| text_width(words) * narrower * look.text() / 16.0;
+        let taken = look.icon() + 2.0 * ENTRY_PADDING[1] + GAP + SMALL_BUTTON;
+        let mut room = width - taken - LEAST_NAME * look.zoom;
         let columns: Vec<(SortBy, f32)> = COLUMNS
             .into_iter()
-            .map(|(by, wide)| (by, wide * scale))
+            .map(|(by, longest)| {
+                let heading = wide(&by.to_string()) + look.text() + 2.0;
+                (by, wide(longest).max(heading).ceil() + 2.0)
+            })
             .take_while(|(_, wide)| {
                 room -= wide + GAP;
                 room >= 0.0
@@ -918,12 +989,12 @@ impl App {
         let heading = |by: SortBy| {
             let sorted = by == look.sort;
             let ink = if sorted { theme::accent() } else { theme::TEXT_DIM };
-            let mut name = row![words(by.to_string()).font(theme::small_font()).color(ink)]
+            let mut name = row![words(by.to_string()).size(size).font(theme::small_font()).color(ink)]
                 .spacing(2)
                 .align_y(Center);
             if sorted {
                 let order = if look.descending { Icon::Descending } else { Icon::Ascending };
-                name = name.push(icons::icon(order, TEXT_SIZE, ink));
+                name = name.push(icons::icon(order, look.text(), ink));
             }
             let descending = sorted && !look.descending;
             button(name)
@@ -931,7 +1002,7 @@ impl App {
                 .style(theme::quiet)
                 .on_press(Message::MediaLookChosen(MediaLook { sort: by, descending, ..look }))
         };
-        let lead = ENTRY_PADDING[1] + ENTRY_ICON + GAP;
+        let lead = ENTRY_PADDING[1] + look.icon() + GAP;
         let mut head = row![space().width(lead), container(heading(SortBy::Name)).width(Fill)]
             .spacing(0)
             .align_y(Center);
@@ -946,13 +1017,13 @@ impl App {
             let (_, which) = kind(&entry.asset);
             let light = self.picked_light(&entry.asset);
             let mut content = row![
-                icons::icon(which, ENTRY_ICON, theme::TEXT_DIM),
-                container(words(entry.name.clone())).width(Fill).clip(true),
+                icons::icon(which, look.icon(), theme::TEXT_DIM),
+                container(words(entry.name.clone()).size(size)).width(Fill).clip(true),
             ]
             .spacing(GAP)
             .align_y(Center);
             for (by, wide) in &columns {
-                content = content.push(container(dim_words(entry.column(*by))).width(*wide).clip(true));
+                content = content.push(container(dim_words(entry.column(*by)).size(size)).width(*wide).clip(true));
             }
             row![grabbed(content, entry, light).width(Fill), remove].align_y(Center).into()
         });
@@ -960,8 +1031,9 @@ impl App {
     }
 
     fn media_grid(&self, entries: Vec<Entry>, width: f32) -> Element<'_, Message> {
-        let across = ((width + GAP) / (LEAST_TILE + GAP)).floor().max(1.0);
-        let wide = ((width - (across - 1.0) * GAP) / across).floor();
+        let look = self.settings.media_look;
+        let size = theme::text_size(look.text());
+        let (wide, gap) = look.tile(width);
         let picture_wide = wide - 2.0 * SMALL_PADDING;
         let tiles = entries.into_iter().map(|entry| {
             let known = entry.path.as_ref().and_then(|path| self.media_facts.pictures.get(path));
@@ -971,7 +1043,7 @@ impl App {
                     .height(Fill)
                     .content_fit(ContentFit::Contain)
                     .into(),
-                _ => center(icons::icon(kind(&entry.asset).1, 2.0 * ENTRY_ICON, theme::TEXT_DIM)).into(),
+                _ => center(icons::icon(kind(&entry.asset).1, 2.0 * look.icon(), theme::TEXT_DIM)).into(),
             };
             let shown = container(shown)
                 .width(picture_wide)
@@ -982,7 +1054,7 @@ impl App {
             let (name, length) = (entry.name.clone(), entry.length());
             let content = column![
                 shown,
-                container(words(name.clone()).color(used)).width(Fill).clip(true),
+                container(words(name.clone()).size(size).color(used)).width(Fill).clip(true),
             ]
             .spacing(3);
             let about = if length.is_empty() { name } else { format!("{name}, {length}") };
@@ -997,7 +1069,7 @@ impl App {
             stack![tile].push(remove).width(wide).into()
         });
         let folders = self.folders_shown().into_iter().map(|path| {
-            let mark = center(icons::icon(Icon::Project, 2.6 * ENTRY_ICON, theme::accent()));
+            let mark = center(icons::icon(Icon::Project, 2.6 * look.icon(), theme::accent()));
             let content = column![
                 container(mark).width(picture_wide).height((picture_wide * 9.0 / 16.0).round()),
                 self.folder_label(path),
@@ -1012,7 +1084,7 @@ impl App {
             let buttons = container(self.folder_buttons(path)).align_right(Fill).padding(SMALL_PADDING);
             self.folder_target(stack![tile, buttons].width(wide).into(), path)
         });
-        Row::with_children(folders.chain(tiles)).spacing(GAP).wrap().vertical_spacing(GAP).into()
+        Row::with_children(folders.chain(tiles)).spacing(gap).wrap().vertical_spacing(GAP).into()
     }
 }
 
@@ -1101,6 +1173,21 @@ mod tests {
         let expected = [("a.mp3", "Film/Shoot"), ("b.MP4", "Film/Shoot"), ("c.mov", "Film/Shoot/Day 1")];
         assert_eq!(found, expected.map(|(file, folder)| (file.to_string(), folder.to_string())));
         assert_eq!(inside("Film", "a/b"), "Film/a-b");
+    }
+
+    #[test]
+    fn pictures_grow_with_the_zoom_and_never_past_the_panel() {
+        let look = |zoom| MediaLook { zoom, view: MediaView::Grid, ..MediaLook::default() };
+        for width in [120.0, 236.0, 440.0, 900.0] {
+            let mut before = 0.0;
+            for step in 0..=14 {
+                let (wide, gap) = look(0.6 + 0.1 * step as f32).tile(width);
+                assert!(wide >= before && wide <= width);
+                let across = ((width + gap) / (wide + gap)).floor();
+                assert!(across * wide + (across - 1.0) * gap <= width);
+                before = wide;
+            }
+        }
     }
 
     #[test]

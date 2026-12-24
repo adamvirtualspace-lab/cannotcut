@@ -52,6 +52,13 @@ const DIVIDER_LINE: f32 = 2.0;
 pub(crate) const DOCKED_WIDTH: f32 = 1000.0;
 /// The bar of tools above the tracks.
 const TOOLS_HEIGHT: f32 = 40.0;
+/// The slider that zooms the timeline, at the end of that bar, and all of it with its buttons.
+const ZOOM_SLIDER: f32 = 110.0;
+const ZOOM_WIDTH: f32 = ZOOM_SLIDER + 2.0 * (POP_OUT_ICON_SIZE + 2.0 * POP_OUT_PADDING) + 8.0 + BAR_PADDING;
+/// A timeline narrower than this goes without it, to keep room for the tools.
+const ZOOM_ROOM: f32 = 700.0;
+/// How far a press of a button beside it zooms.
+const ZOOM_STEP: f32 = 0.08;
 const VIEWER_TITLE_HEIGHT: f32 = 30.0;
 /// The play bar's words and buttons are this much of the size others are.
 const TRANSPORT_SCALE: f32 = 0.65;
@@ -516,7 +523,10 @@ impl App {
             .and_then(|(pane, _)| regions.get(pane))
             .copied()
             .unwrap_or_else(|| Rectangle::with_size(area));
-        let tools = self.tools(timeline.width - 2.0 * BAR_PADDING - GRAB_ROOM);
+        let zoom = self.zoom_control(timeline.width);
+        let zoom_room = if zoom.is_some() { ZOOM_WIDTH } else { 0.0 };
+        let tools = self.tools(timeline.width - 2.0 * BAR_PADDING - GRAB_ROOM - zoom_room);
+        let zoom = Cell::new(zoom);
         // Taken by the timeline's pane, the one place it goes.
         let tools_row = Cell::new(Some(Element::from(tools.row)));
         let can_leave = self.dock.len() > 1;
@@ -539,6 +549,11 @@ impl App {
             };
             // The title bar is taken up wherever its content is not.
             let mut title = pane_grid::TitleBar::new(title).style(theme::bar);
+            if *part == Part::Timeline
+                && let Some(zoom) = zoom.take()
+            {
+                title = title.controls(pane_grid::Controls::new(zoom)).always_show_controls();
+            }
             if leaves {
                 let height = match part {
                     Part::Media => ICON_TAB_HEIGHT,
@@ -584,7 +599,10 @@ impl App {
     /// window it was dragged to, or the height its tracks want, the viewer the rest.
     fn stacked(&self, window: Size) -> Middle<'_> {
         let room = window.width - 2.0 * GUTTER;
-        let tools = self.tools(room - 2.0 * BAR_PADDING);
+        let zoom = self.zoom_control(room);
+        let zoom_room = if zoom.is_some() { ZOOM_WIDTH } else { 0.0 };
+        let tools = self.tools(room - 2.0 * BAR_PADDING - zoom_room);
+        let bar = row![container(tools_strip(tools.row.into())).width(Fill)].push(zoom);
         if self.is_away(Part::Viewer) {
             // The timeline has the window to itself.
             let height = (window.height - TOP_BAR_HEIGHT - STATUS_HEIGHT - 2.0 * GUTTER
@@ -597,7 +615,7 @@ impl App {
                 ..Padding::ZERO
             };
             let lower = container(column![
-                across(tools_strip(tools.row.into())),
+                across(bar.into()),
                 self.timeline_body(height),
             ])
             .style(theme::panel);
@@ -618,7 +636,7 @@ impl App {
             ..Padding::ZERO
         };
         let lower = container(column![
-            across(tools_strip(tools.row.into())),
+            across(bar.into()),
             self.timeline_body(heights.timeline),
         ])
         .style(theme::panel);
@@ -634,6 +652,38 @@ impl App {
             tools_menu_from_bottom: true,
             dividers: self.dividers(window, heights.upper),
         }
+    }
+
+    /// The slider that zooms the timeline, for one in a panel `width` wide, with a button at each
+    /// end; none where there is no room.
+    fn zoom_control(&self, width: f32) -> Option<Element<'_, Message>> {
+        use crate::timeline_panel::{at_zoom_level, zoom_level};
+        if width < ZOOM_ROOM {
+            return None;
+        }
+        // The lanes alone, beside the tracks' buttons.
+        let lanes = width - crate::lane_bar::LANE_BAR_WIDTH - HEADER_WIDTH;
+        let level = zoom_level(self.timeline_view, self.history.timeline(), lanes);
+        let to = move |level: f32| {
+            let timeline = self.history.timeline();
+            let view = at_zoom_level(level, self.timeline_view, timeline, self.playhead, lanes);
+            Message::Timeline(Action::View(view))
+        };
+        let end = |which, by: f32, about| {
+            let step = button(icon(which, POP_OUT_ICON_SIZE, theme::TEXT))
+                .padding(POP_OUT_PADDING)
+                .style(theme::quiet)
+                .on_press(to((level + by).clamp(0.0, 1.0)));
+            hint(step, about)
+        };
+        let control = row![
+            end(Icon::ZoomOut, -ZOOM_STEP, "Zoom out (Ctrl+mouse wheel)"),
+            slider(0.0..=1.0, level, to).step(0.002_f32).width(ZOOM_SLIDER),
+            end(Icon::ZoomIn, ZOOM_STEP, "Zoom in (Ctrl+mouse wheel)"),
+        ]
+        .spacing(4)
+        .align_y(Center);
+        Some(container(control).padding(Padding { right: BAR_PADDING, ..Padding::ZERO }).center_y(TOOLS_HEIGHT).into())
     }
 
     /// The tracks under the ruler, `height` tall, with their buttons beside them.

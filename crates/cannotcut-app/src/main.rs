@@ -589,6 +589,9 @@ enum Message {
     AssetRemoved(usize),
     /// How the Media tab lists what it has.
     MediaLookChosen(MediaLook),
+    /// Its zoom, while the slider is dragged; then let go.
+    MediaZoomed(f32),
+    MediaZoomSettled,
     /// The files in folders dropped on the window, and the folder of the Media tab for each.
     FilesFound(Vec<(PathBuf, String)>),
     ModifiersHeld(keyboard::Modifiers),
@@ -3864,6 +3867,8 @@ impl App {
                 self.asset_clicked = Some((asset, Instant::now()));
                 self.selected = clips;
             }
+            Message::MediaZoomed(zoom) => self.settings.media_look.zoom = zoom,
+            Message::MediaZoomSettled => self.settings.save_media_look(),
             Message::MediaLookChosen(look) => {
                 self.settings.media_look = look;
                 self.settings.save_media_look();

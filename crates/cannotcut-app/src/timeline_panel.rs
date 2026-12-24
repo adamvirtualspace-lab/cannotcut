@@ -148,6 +148,35 @@ impl View {
     }
 }
 
+/// How far a view is zoomed in, for a slider: 0 with all in sight, 1 as far as it goes, each
+/// step on the way zooming by the same factor. None of `view` is all in sight.
+pub fn zoom_level(view: Option<View>, timeline: &Timeline, width: f32) -> f32 {
+    let fit = View::fit(timeline.duration(), timeline.rate(), width).scale;
+    let most = (MAX_SCALE / fit).max(1.001);
+    view.map_or(0.0, |view| ((view.scale / fit).ln() / most.ln()).clamp(0.0, 1.0))
+}
+
+/// The view zoomed to `level` (see [`zoom_level`]): about the playhead while it is in sight,
+/// else about the middle.
+pub fn at_zoom_level(
+    level: f32,
+    view: Option<View>,
+    timeline: &Timeline,
+    playhead: i64,
+    width: f32,
+) -> Option<View> {
+    let fit = View::fit(timeline.duration(), timeline.rate(), width);
+    let most = (MAX_SCALE / fit.scale).max(1.001);
+    if level <= 0.001 {
+        return None;
+    }
+    let from = view.unwrap_or(fit);
+    let playhead = from.x(playhead as f32);
+    let about = if (0.0..=width).contains(&playhead) { playhead } else { width / 2.0 };
+    let factor = fit.scale * most.powf(level.min(1.0)) / from.scale;
+    Some(from.zoomed(factor, about).clamped(timeline.duration(), width))
+}
+
 /// What the user did in the panel.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -1654,6 +1683,23 @@ mod tests {
         let (edit, snapped) = panel.relocate(PLAIN, overlay, 0.0, Point::new(304.0, upper));
         assert_eq!(snapped, Some(300));
         assert!(matches!(edit, Some(Edit::Move { at: 300, ripple: false, .. })));
+    }
+
+    #[test]
+    fn the_zoom_slider_goes_from_all_in_sight_to_as_far_as_the_wheel_does() {
+        let (timeline, _) = project();
+        let width = 800.0;
+        assert_eq!(zoom_level(None, &timeline, width), 0.0);
+        assert_eq!(at_zoom_level(0.0, Some(PLAIN), &timeline, 0, width), None);
+        let mut view = None;
+        for level in [0.25, 0.5, 1.0, 0.7] {
+            let before = view.unwrap_or_else(|| View::fit(timeline.duration(), timeline.rate(), width));
+            view = at_zoom_level(level, view, &timeline, 300, width);
+            assert!((zoom_level(view, &timeline, width) - level).abs() < 0.001);
+            // The playhead stays where it is.
+            assert!((view.unwrap().x(300.0) - before.x(300.0)).abs() < 0.5);
+        }
+        assert_eq!(at_zoom_level(1.0, None, &timeline, 0, width).unwrap().scale.round(), MAX_SCALE);
     }
 
     #[test]
