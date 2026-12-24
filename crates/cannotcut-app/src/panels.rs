@@ -706,7 +706,7 @@ impl App {
         )
         .selecting(self.selecting)
         .bringing(self.asset_drag.as_ref().filter(|drag| drag.moving).map(|drag| Bringing {
-            asset: &drag.asset,
+            what: &drag.what,
             at: drag.at,
             dropped: drag.dropped,
         }))
@@ -1114,7 +1114,11 @@ impl App {
         if self.timeline_window() != self.main_window {
             return None;
         }
-        let label = container(ui_text(self.dragged_words(&drag.asset)).font(theme::small_font()))
+        let words = match &drag.what {
+            Carried::Media(asset) => self.dragged_words(asset),
+            Carried::Transition(_, name) => name.clone(),
+        };
+        let label = container(ui_text(words).font(theme::small_font()))
             .padding([4, 8])
             .style(theme::card);
         Some(placed(label.into(), (drag.at.x + 14.0).max(0.0), (drag.at.y + 14.0).max(0.0)))
@@ -1747,6 +1751,7 @@ impl App {
         let can = self.selected_clip().is_some();
         let entry = |name: String, recipe: Recipe| -> Element<'_, Message> {
             let lit = chosen == Some(recipe);
+            let grabbed = Message::TransitionGrabbed(recipe, name.clone());
             let words = row![
                 icon(Icon::Transitions, ENTRY_ICON_SIZE, theme::TEXT_DIM),
                 ui_text(name).wrapping(text::Wrapping::None),
@@ -1756,7 +1761,8 @@ impl App {
             button(words)
                 .width(Fill)
                 .style(if lit { theme::on } else { theme::quiet })
-                .on_press_maybe(can.then_some(Message::TransitionChosen(recipe)))
+                .on_down(grabbed)
+                .on_press(Message::TransitionChosen(recipe))
                 .into()
         };
         let heading = |words: &str| -> Element<'_, Message> {
@@ -1767,8 +1773,8 @@ impl App {
                 .into()
         };
         let about = if can {
-            "Pick how the selected clip comes in over the clip before it. Change it, and keep \
-             your own, in Details."
+            "Drag one onto a crossfade or a cut, or pick how the selected clip comes in over the \
+             clip before it. Change it, and keep your own, in Details."
         } else {
             "Drag one onto a crossfade or a cut in the timeline. Push two clips into each other \
              there to crossfade them."

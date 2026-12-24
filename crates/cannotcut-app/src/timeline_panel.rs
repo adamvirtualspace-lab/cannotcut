@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use cannotcut_media::Waveform;
 use cannotcut_timeline::{
-    Asset, ClipId, Edge, Edit, Item, NewClip, Placement, Rate, Timeline, Track, TrackKind,
+    Asset, Clip, ClipId, Edge, Edit, Item, NewClip, Placement, Rate, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
 };
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, text};
@@ -36,6 +36,10 @@ const KEYFRAME_MARK: f32 = 7.0;
 const TRANSITION_BAND: f32 = 6.0;
 /// How far a clip has to be pushed against the one it touches before they start to crossfade.
 const CROSS_RESISTANCE: f32 = 26.0;
+/// How near a cut a transition can be dropped to go on it, when not on the clip coming in.
+const CUT_REACH: f32 = 14.0;
+/// How long a transition dropped on a cut lasts, in seconds.
+const DROPPED_TRANSITION: f64 = 0.5;
 pub const LANE_GAP: f32 = 4.0;
 /// The part of a lane, from its bottom, that a clip's waveform takes up.
 const WAVEFORM_HEIGHT: f32 = 16.0;
@@ -207,10 +211,18 @@ pub enum Action {
 /// The waveforms of the media files that have been read, by the files' names in the project.
 pub type Waveforms = HashMap<String, Arc<Waveform>>;
 
-/// Media being dragged from the media panel.
+/// What is dragged from the panel of things to add.
+#[derive(Clone, Debug)]
+pub enum Carried {
+    Media(Asset),
+    /// A transition, by its name.
+    Transition(Recipe, String),
+}
+
+/// Something being dragged from there.
 #[derive(Clone, Copy)]
 pub struct Bringing<'a> {
-    pub asset: &'a Asset,
+    pub what: &'a Carried,
     /// Where the pointer is, in this window.
     pub at: Point,
     /// The button was let go there.
@@ -693,6 +705,42 @@ impl<Message> TimelinePanel<'_, Message> {
         edit(0, pushed(wanted - at, first, most_crossed(clip, first))?)
     }
 
+    /// The edit that gives a clip the transition `recipe` dropped at `point`: on the crossfade or
+    /// the cut there, or the cut nearest on the clip there. Where only sound is, just a
+    /// crossfade has one to change.
+    fn dress(&self, view: View, recipe: Recipe, point: Point) -> Option<Edit> {
+        let track = self.timeline.track(self.track_at(point.y)?)?;
+        let clips: Vec<(i64, &Clip)> = track.clips().collect();
+        let on_cut = |(start, clip): &&(i64, &Clip)| {
+            let taken = clip.transition_in.map_or(0, |way| way.duration);
+            let (from, to) = (view.x(*start as f32), view.x((*start + taken) as f32));
+            (from - CUT_REACH..=to + CUT_REACH).contains(&point.x)
+        };
+        // The nearest, where cuts are close together.
+        let away = |(start, _): &&(i64, &Clip)| (view.x(*start as f32) - point.x).abs();
+        let near = clips.iter().filter(on_cut).min_by(|a, b| away(a).total_cmp(&away(b)));
+        let there = || {
+            let frame = view.frame(point.x);
+            let index = clips.iter().position(|(start, clip)| {
+                (*start as f32..(start + clip.duration) as f32).contains(&frame)
+            })?;
+            let (start, clip) = clips[index];
+            let next = clips.get(index + 1).filter(|(next, _)| *next == start + clip.duration);
+            let late = frame - start as f32 > clip.duration as f32 / 2.0;
+            next.filter(|_| late).or(clips.get(index))
+        };
+        let (_, clip) = near.or_else(there)?;
+        let crossfade = clip.transition_in.is_some_and(|way| way.overlap);
+        if track.kind == TrackKind::Audio && !crossfade {
+            return None;
+        }
+        let length = (DROPPED_TRANSITION * self.timeline.rate().as_f64()).round() as i64;
+        let new = Transition { recipe, duration: length.clamp(1, clip.duration), overlap: false };
+        let way = clip.transition_in.map_or(new, |way| Transition { recipe, ..way });
+        (clip.transition_in != Some(way))
+            .then_some(Edit::SetTransition { clip: clip.id, transition: Some(way) })
+    }
+
     /// Takes the drag to `point`: works out the edit it stands for and has it shown.
     fn drag(&self, state: &mut State, point: Point, width: f32, shell: &mut Shell<'_, Message>) {
         let view = self.view(width);
@@ -959,7 +1007,12 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     Some(bringing) => {
                         let (edit, snapped) = if bounds.contains(bringing.at) {
                             let view = self.view(bounds.width);
-                            self.bring(view, bringing.asset, inside(bringing.at))
+                            match bringing.what {
+                                Carried::Media(asset) => self.bring(view, asset, inside(bringing.at)),
+                                Carried::Transition(recipe, _) => {
+                                    (self.dress(view, *recipe, inside(bringing.at)), None)
+                                }
+                            }
                         } else {
                             (None, None)
                         };
@@ -1850,6 +1903,29 @@ mod tests {
             assert!(matches!(at(152.0), Some(Edit::Move { at: 100 | 102, .. })));
         }
     }
+
+    #[test]
+    fn a_transition_dropped_goes_on_the_crossfade_or_cut_there() {
+        let (mut timeline, ids) = project();
+        let cross = Edit::Cross { clip: ids[1], track: 0, at: 100, ripple: true, before: 40, after: 0 };
+        timeline.apply(&cross).unwrap();
+        let recipe = Recipe { blur: 0.5, ..Recipe::DISSOLVE };
+        let drop = |x: f32| {
+            let point = Point::new(x, lane_y(&timeline, MAIN_TRACK));
+            match panel(&timeline, 0).dress(PLAIN, recipe, point) {
+                Some(Edit::SetTransition { clip, transition: Some(way) }) => (clip, way.duration, way.overlap),
+                other => panic!("{other:?}"),
+            }
+        };
+        // Anywhere on the crossfade (60 to 100) it is changed, as long as it was.
+        assert_eq!(drop(80.0), (ids[1], 40, true));
+        assert_eq!(drop(55.0), (ids[1], 40, true));
+        // Near the next cut (260), on it; elsewhere on a clip, on its nearer cut.
+        assert_eq!(drop(255.0), (ids[2], 15, false));
+        assert_eq!(drop(220.0), (ids[2], 15, false));
+        assert_eq!(drop(300.0), (ids[2], 15, false));
+    }
+
     #[test]
     fn media_dragged_in_goes_on_a_track_of_its_kind() {
         use std::path::Path;

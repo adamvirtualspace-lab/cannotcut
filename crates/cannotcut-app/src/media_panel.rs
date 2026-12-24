@@ -570,7 +570,10 @@ impl App {
         let Some(drag) = self.asset_drag.take() else {
             return;
         };
-        let assets: Vec<Asset> = self.dragged_media(&drag.asset);
+        let Carried::Media(grabbed) = &drag.what else {
+            return;
+        };
+        let assets: Vec<Asset> = self.dragged_media(grabbed);
         if assets.iter().any(|asset| asset.media.is_inside()) {
             self.notice = Some("a compound clip kept in the project stays out of folders".to_string());
             return;

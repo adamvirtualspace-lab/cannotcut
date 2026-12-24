@@ -67,7 +67,7 @@ use settings::Settings;
 use sound_output::{Outputs, SyncTest};
 use theme::{button, ui_text};
 use timeline_panel::{
-    Action, LANE_GAP, LANE_HEIGHT, PANEL_HEIGHT, RULER_HEIGHT, View, Waveforms,
+    Action, Carried, LANE_GAP, LANE_HEIGHT, PANEL_HEIGHT, RULER_HEIGHT, View, Waveforms,
     timecode_base, timeline_panel,
 };
 use viewer::{Composite, YuvPicture, renderer_probe};
@@ -582,6 +582,8 @@ enum Message {
     FilesOver(bool),
     /// The button went down on media in the media panel: a click, or the start of a drag.
     AssetGrabbed(Asset),
+    /// The same, on a transition in its list.
+    TransitionGrabbed(Recipe, String),
     AssetDragged(window::Id, iced::Point),
     AssetReleased,
     /// Clicked, not dragged; with the clips that play it.
@@ -868,9 +870,9 @@ struct Adding {
     placed: bool,
 }
 
-/// Media being dragged from the media panel towards the timeline.
+/// Media or a transition being dragged from its list towards the timeline.
 struct AssetDrag {
-    asset: Asset,
+    what: Carried,
     /// The window it was taken up in, and where.
     window: window::Id,
     from: Option<iced::Point>,
@@ -3108,7 +3110,14 @@ impl App {
                 Action::Drop(edit) => {
                     self.preview = None;
                     if let (Some(drag), Some(edit)) = (self.asset_drag.take(), edit) {
-                        return self.place_asset(&drag.asset, &edit);
+                        return match &drag.what {
+                            Carried::Media(asset) => self.place_asset(asset, &edit),
+                            Carried::Transition(..) => {
+                                let task = self.edit(&edit);
+                                self.place_again();
+                                task
+                            }
+                        };
                     }
                     return self.show_playhead();
                 }
@@ -3829,7 +3838,18 @@ impl App {
                 self.name_folder();
                 self.folder_over = None;
                 self.asset_drag = Some(AssetDrag {
-                    asset,
+                    what: Carried::Media(asset),
+                    window: self.main_window,
+                    from: None,
+                    at: iced::Point::ORIGIN,
+                    moving: false,
+                    dropped: false,
+                });
+            }
+            Message::TransitionGrabbed(recipe, name) => {
+                self.folder_over = None;
+                self.asset_drag = Some(AssetDrag {
+                    what: Carried::Transition(recipe, name),
                     window: self.main_window,
                     from: None,
                     at: iced::Point::ORIGIN,
