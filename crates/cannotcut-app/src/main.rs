@@ -5380,7 +5380,9 @@ impl App {
         self.stop_playing();
         let timeline = self.history.timeline();
         self.preview = None;
-        self.selected.retain(|id| timeline.clip(*id).is_some());
+        let there: HashSet<ClipId> =
+            timeline.tracks().flat_map(|track| track.clips()).map(|(_, clip)| clip.id).collect();
+        self.selected.retain(|id| there.contains(id));
         // With no clips left there is nothing to pick, and no Select button to stop it.
         self.selecting &= timeline.duration() > 0;
         self.playhead = self.playhead.clamp(0, self.last_frame());

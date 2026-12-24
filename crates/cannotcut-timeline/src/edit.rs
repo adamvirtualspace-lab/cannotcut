@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -16,6 +16,65 @@ use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
 use crate::transition::{Recipe, Transition};
+
+/// A clip taken off its track to be moved with others, and where it was.
+#[derive(Clone, Debug)]
+pub struct Lifted {
+    pub track: usize,
+    pub start: i64,
+    pub clip: Clip,
+}
+
+/// Puts clips on a track in one go, each to start at the frame given with it, in order. On a
+/// magnetic one they go in one after another, at the cut nearest to the first's; on others none
+/// may cover a clip there.
+fn put_together(
+    lane: &mut Track,
+    clips: Vec<(i64, Clip)>,
+    next_id: &mut u64,
+) -> Result<(), EditError> {
+    let Some((first, _)) = clips.first() else {
+        return Ok(());
+    };
+    if lane.magnetic {
+        let at = lane.borders().min_by_key(|border| (border - first).abs()).unwrap_or(0);
+        let length: i64 = clips.iter().map(|(_, clip)| clip.duration).sum();
+        check_span(at, length)?;
+        let index = lane.cut_at(at, next_id);
+        lane.items.splice(index..index, clips.into_iter().map(|(_, clip)| Item::Clip(clip)));
+        lane.tidy();
+        return Ok(());
+    }
+    for (start, clip) in &clips {
+        check_span(*start, clip.duration)?;
+    }
+    // All of them in order of where they start, with the gaps between made anew.
+    let mut at = 0;
+    let mut all: Vec<(i64, Clip, bool)> = Vec::new();
+    for item in lane.items.drain(..) {
+        let length = item.duration();
+        if let Item::Clip(clip) = item {
+            all.push((at, clip, false));
+        }
+        at += length;
+    }
+    all.extend(clips.into_iter().map(|(start, clip)| (start, clip, true)));
+    all.sort_by_key(|(start, ..)| *start);
+    let mut end = 0;
+    let mut last: Option<(ClipId, bool)> = None;
+    for (start, clip, moved) in all {
+        if start < end {
+            let stays = last.filter(|(_, moved)| !moved).map_or(clip.id, |(id, _)| id);
+            return Err(EditError::InTheWay(stays));
+        }
+        lane.items.push(Item::Gap(start - end));
+        end = start + clip.duration;
+        last = Some((clip.id, moved));
+        lane.items.push(Item::Clip(clip));
+    }
+    lane.tidy();
+    Ok(())
+}
 
 /// The most frames two clips can be pushed into each other for a crossfade: something of the
 /// first stays before it, besides its own way in, and it is over by the end of the second.
@@ -83,6 +142,15 @@ pub enum Edit {
         at: i64,
         mode: Placement,
         ripple: bool,
+    },
+    /// Moves clips together, each `by` frames later (earlier below nought) and `lanes` tracks up,
+    /// keeping their places against each other. On a magnetic track those from one track go in
+    /// one after another, at the cut nearest to where the first would start. Refused where one
+    /// would cover a clip that stays.
+    MoveTogether {
+        clips: Vec<ClipId>,
+        by: i64,
+        lanes: i64,
     },
     /// Moves a clip as [`Edit::Move`] does and pushes it into the one it comes to touch, for a
     /// crossfade (see `Transition::overlap`). `at` is where it starts when they only touch;
@@ -244,6 +312,7 @@ impl Edit {
             Self::Trim { .. } => "Trim",
             Self::Remove { .. } => "Delete",
             Self::Move { .. } => "Move",
+            Self::MoveTogether { .. } => "Move clips",
             Self::Cross { .. } => "Crossfade",
             Self::SetVolume { .. } => "Volume",
             Self::SetVocals { .. } => "Vocals",
@@ -532,6 +601,25 @@ impl Timeline {
                 let moved = self.lift(*clip, *ripple)?;
                 check_span(*at, moved.duration)?;
                 self.place(*track, *at, moved, *mode)?;
+                Ok(None)
+            }
+            Edit::MoveTogether { clips, by, lanes } => {
+                // Those from each track go to one track, in order.
+                let mut lifted = self.lift_all(clips)?.into_iter().peekable();
+                while let Some(first) = lifted.next() {
+                    let from = first.track;
+                    let mut group = vec![(first.start + by, first.clip)];
+                    while let Some(next) = lifted.next_if(|next| next.track == from) {
+                        group.push((next.start + by, next.clip));
+                    }
+                    let to = usize::try_from(from as i64 + lanes).unwrap_or(usize::MAX);
+                    let kind = self.tracks[from].kind;
+                    let lane = self.tracks.get_mut(to).ok_or(EditError::NoSuchTrack(to))?;
+                    if lane.kind != kind {
+                        return Err(EditError::OutOfBounds);
+                    }
+                    put_together(Arc::make_mut(lane), group, &mut self.next_id)?;
+                }
                 Ok(None)
             }
             Edit::Cross { clip, track, at, ripple, before, after } => {
@@ -1089,6 +1177,86 @@ impl Timeline {
             }
         }
         Ok(clip)
+    }
+
+    /// Takes clips off their tracks, in order along each, out of their crossfades with clips that
+    /// stay as `lift` does; those among themselves are kept.
+    fn lift_all(&mut self, ids: &[ClipId]) -> Result<Vec<Lifted>, EditError> {
+        if ids.is_empty() {
+            return Err(EditError::NoClips);
+        }
+        let rate = self.rate;
+        let goes: HashSet<ClipId> = ids.iter().copied().collect();
+        let mut lifted = Vec::new();
+        for track in 0..self.tracks.len() {
+            let placed: Vec<(i64, ClipId, i64, Option<i64>)> = self.tracks[track]
+                .clips()
+                .map(|(start, clip)| {
+                    let crossed = clip.transition_in.filter(|way| way.overlap).map(|way| way.duration);
+                    (start, clip.id, start + clip.duration, crossed)
+                })
+                .collect();
+            if !placed.iter().any(|(_, id, ..)| goes.contains(id)) {
+                continue;
+            }
+            let ripple = self.tracks[track].magnetic;
+            let mut given_back = Vec::new();
+            // The place among those of the clip each item is.
+            let mut index = 0;
+            for item in &mut Arc::make_mut(&mut self.tracks[track]).items {
+                let Item::Clip(clip) = item else {
+                    continue;
+                };
+                let (start, id, end, crossed) = placed[index];
+                let before = index.checked_sub(1).map(|index| placed[index]);
+                let before = before.filter(|(.., before_end, _)| *before_end == start);
+                let next = placed.get(index + 1).filter(|(next_start, ..)| *next_start == end);
+                index += 1;
+                let with_before = before.zip(crossed).filter(|((_, before, ..), _)| goes.contains(before) != goes.contains(&id));
+                if !goes.contains(&id) {
+                    // Come out of its crossfade with one that goes.
+                    if with_before.is_some() {
+                        clip.transition_in = None;
+                    }
+                    continue;
+                }
+                let gap = Item::Gap(if ripple { 0 } else { clip.duration });
+                let Item::Clip(mut clip) = std::mem::replace(item, gap) else {
+                    continue;
+                };
+                if let Some(((_, before, ..), given)) = with_before {
+                    clip.transition_in = None;
+                    given_back.push((before, given));
+                }
+                if let Some((_, next, _, Some(given))) = next
+                    && !goes.contains(next)
+                {
+                    let left = clip.media_left(rate).unwrap_or(*given);
+                    clip.duration += (*given).min(left);
+                }
+                lifted.push(Lifted { track, start, clip });
+            }
+            Arc::make_mut(&mut self.tracks[track]).tidy();
+            for (before, given) in given_back {
+                if let Some(range) = self.trim_range(before, Edge::End, ripple) {
+                    let (track, index) = self.locate(before)?;
+                    let back = given.min(*range.end());
+                    Arc::make_mut(&mut self.tracks[track]).trim(index, Edge::End, back, ripple);
+                }
+            }
+        }
+        if lifted.len() != goes.len() {
+            let missing = ids.iter().find(|id| !lifted.iter().any(|lifted| lifted.clip.id == **id));
+            return Err(EditError::NoSuchClip(*missing.unwrap_or(&ids[0])));
+        }
+        Ok(lifted)
+    }
+
+    /// The timeline without these clips, and the clips, as moving them together starts from.
+    pub fn without_all(&self, ids: &[ClipId]) -> Option<(Timeline, Vec<Lifted>)> {
+        let mut rest = self.clone();
+        let lifted = rest.lift_all(ids).ok()?;
+        Some((rest, lifted))
     }
 
     /// The timeline without a clip, and the clip, as moving it starts from: both out of any
@@ -2009,5 +2177,40 @@ mod tests {
             timeline.apply(&Edit::Remove { clip: b, ripple: magnetic }).unwrap();
             assert_eq!(spans(&timeline)[0], (0, 100, 0));
         }
+    }
+
+    #[test]
+    fn clips_moved_together_keep_their_places() {
+        let (mut timeline, [a, b, c]) = touching_clips(false);
+        let track = Edit::AddTrack { index: 1, kind: TrackKind::Video, name: "Up".to_string() };
+        timeline.apply(&track).unwrap();
+        // The last two crossfade, and go together with it.
+        let cross = Edit::Cross { clip: c, track: 0, at: 200, ripple: false, before: 20, after: 0 };
+        timeline.apply(&cross).unwrap();
+        let before = timeline.clone();
+        let shift = |clips: &[ClipId], by, lanes| Edit::MoveTogether { clips: clips.to_vec(), by, lanes };
+        timeline.apply(&shift(&[c, b], 50, 0)).unwrap();
+        assert_eq!(spans(&timeline), [(0, 100, 0), (150, 80, 0), (230, 100, 20)]);
+        // Up a track, and back to where they were.
+        timeline.apply(&shift(&[b, c], -30, 1)).unwrap();
+        assert_eq!(timeline.clip(b).map(|(track, _, start)| (track, start)), Some((1, 120)));
+        timeline.apply(&shift(&[b, c], -20, -1)).unwrap();
+        assert_eq!(spans(&timeline), spans(&before));
+        // Not over one that stays, off the tracks, or before the start.
+        assert_eq!(timeline.apply(&shift(&[b, c], -10, 0)), Err(EditError::InTheWay(a)));
+        assert!(timeline.apply(&shift(&[b, c], 0, 2)).is_err());
+        assert!(timeline.apply(&shift(&[a, b, c], -1, 0)).is_err());
+        // Taken from its crossfade, each has all of it back.
+        timeline.apply(&shift(&[c], 100, 0)).unwrap();
+        assert_eq!(spans(&timeline), [(0, 100, 0), (100, 100, 0), (280, 100, 0)]);
+    }
+
+    #[test]
+    fn clips_moved_together_on_a_magnetic_track_go_in_together() {
+        let (mut timeline, [a, b, c]) = touching_clips(true);
+        timeline.apply(&Edit::MoveTogether { clips: vec![a, b], by: 90, lanes: 0 }).unwrap();
+        let order: Vec<ClipId> = timeline.track(0).unwrap().clips().map(|(_, clip)| clip.id).collect();
+        assert_eq!(order, [c, a, b]);
+        assert_eq!(timeline.duration(), 300);
     }
 }

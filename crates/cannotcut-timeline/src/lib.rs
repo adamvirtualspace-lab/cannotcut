@@ -24,7 +24,7 @@ pub use animate::{
     Animator, Curve, Field, Order, Pose, PoseLayer, Slot, TEXT_PROPERTIES, TextAnimation,
     TextProperty, Unit, UnitLook, pose, text_presets, units_of,
 };
-pub use edit::{Edge, Edit, EditError, History, NewClip, Placement, most_crossed};
+pub use edit::{Edge, Edit, EditError, History, Lifted, NewClip, Placement, most_crossed};
 pub use grade::{
     BAND_NAMES, Curve as ToneCurve, GRADE_PROPERTIES, Grade, GradeProperty, LOOKS, MOST_POINTS, RGB_UNIFORMS, Section,
     Setting, Wheel, hue_color,

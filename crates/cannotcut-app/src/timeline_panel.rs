@@ -4,13 +4,13 @@
 //! selection or takes it out; the wheel scrolls, and zooms with Ctrl. A clip's sound is drawn
 //! along its bottom, as loud as it will play.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cannotcut_media::Waveform;
 use cannotcut_timeline::{
-    Asset, Clip, ClipId, Edge, Edit, Item, NewClip, Placement, Rate, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
+    Asset, Clip, ClipId, Edge, Edit, Item, Lifted, NewClip, Placement, Rate, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
 };
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, text};
@@ -325,6 +325,9 @@ struct State {
     marquee_base: Vec<ClipId>,
     /// Where what is held was pressed, and where the pointer is now.
     held: Option<(Point, Point)>,
+    /// The pointer moved with many clips held, which is not worked out yet: that waits for the
+    /// next frame drawn, so that moves coming faster than that do not queue up.
+    behind: bool,
     /// While the drag pans: since when, and when it last did.
     panning: Option<(Instant, Instant)>,
 }
@@ -669,6 +672,83 @@ impl<Message> TimelinePanel<'_, Message> {
         (self.timeline.place_asset(asset, track, at, mode), snapped)
     }
 
+    /// Whether a clip is selected with others.
+    fn is_among_selected(&self, id: ClipId) -> bool {
+        self.selected.len() > 1 && self.selected.contains(&id)
+    }
+
+    /// The move all the selected clips dragged by one of them stand for, and the frame they
+    /// snapped to. `grab` is how far into that one, `id`, it is held, in frames.
+    fn relocate_all(
+        &self,
+        view: View,
+        id: ClipId,
+        grab: f32,
+        point: Point,
+    ) -> (Option<Edit>, Option<i64>) {
+        let Some((from, clip, start)) = self.timeline.clip(id) else {
+            return (None, None);
+        };
+        let Some((rest, lifted)) = self.timeline.without_all(self.selected) else {
+            return (None, None);
+        };
+        // As many tracks up or down as all of them can go.
+        let tracks = self.timeline.tracks().len();
+        let lane = (self.lane_at(point.y).max(0.0) as usize).min(tracks - 1);
+        let mut lanes = (tracks - 1 - lane) as i64 - from as i64;
+        let track_for = |lifted: &Lifted, lanes: i64| {
+            let to = rest.track(usize::try_from(lifted.track as i64 + lanes).ok()?)?;
+            (to.kind == rest.track(lifted.track)?.kind).then_some(to)
+        };
+        while lanes != 0 && !lifted.iter().all(|lifted| track_for(lifted, lanes).is_some()) {
+            lanes -= lanes.signum();
+        }
+        let earliest = lifted.iter().map(|lifted| lifted.start).min().unwrap_or(0);
+        let mut by = (view.frame(point.x) - grab).round() as i64 - start;
+        // The one held may line up with something, by either end; or else the first of them.
+        let snap = |frame: i64| self.snap(view, &rest, frame + by, |_, _| false).map(|to| (to, to - frame));
+        let snapped = snap(start).or_else(|| snap(start + clip.duration)).or_else(|| snap(earliest));
+        by = snapped.map_or(by, |(_, by)| by).max(-earliest);
+        // Clear of the clips that stay on free tracks, by the shorter way.
+        let mut lying: HashMap<usize, (Vec<(i64, i64)>, Vec<(i64, i64)>)> = HashMap::new();
+        for lifted in &lifted {
+            if let Some(to) = track_for(lifted, lanes).filter(|to| !to.magnetic) {
+                let (moving, _) = lying.entry(lifted.track).or_insert_with(|| {
+                    let staying = to.clips().map(|(start, clip)| (start, start + clip.duration));
+                    (Vec::new(), staying.collect())
+                });
+                moving.push((lifted.start, lifted.start + lifted.clip.duration));
+            }
+        }
+        let clear = |later: bool| {
+            let mut at = by;
+            while let Some(on) = lying.values().filter_map(|(moving, staying)| push(moving, staying, at, later)).next() {
+                at = on;
+                if at < -earliest {
+                    return None;
+                }
+            }
+            Some(at)
+        };
+        let found = [clear(false), clear(true)].into_iter().flatten().min_by_key(|at| (at - by).abs());
+        let Some(at) = found else {
+            return (None, None);
+        };
+        let edit = Edit::MoveTogether { clips: self.selected.to_vec(), by: at, lanes };
+        let mut moved = self.timeline.clone();
+        if moved.apply(&edit).is_err() || moved == *self.timeline {
+            return (None, None);
+        }
+        // Between the same clips of a magnetic track is no move, whatever gaps there are.
+        let order = |timeline: &Timeline| -> Vec<ClipId> {
+            timeline.tracks().flat_map(|track| track.clips()).map(|(_, clip)| clip.id).collect()
+        };
+        if lanes == 0 && lying.is_empty() && order(&moved) == order(self.timeline) {
+            return (None, None);
+        }
+        (Some(edit), snapped.map(|(to, _)| to).filter(|_| at == by))
+    }
+
     /// The clips touching one that starts at `start` of a track, before and after it.
     fn neighbours(&self, track: usize, start: i64, clip: &Clip) -> (Option<&Clip>, Option<&Clip>) {
         let Some(track) = self.timeline.track(track) else {
@@ -752,6 +832,15 @@ impl<Message> TimelinePanel<'_, Message> {
             .then_some(Edit::SetTransition { clip: clip.id, transition: Some(way) })
     }
 
+    /// Works out where a drag of many clips has got to, if the pointer moved since.
+    fn catch_up(&self, state: &mut State, width: f32, shell: &mut Shell<'_, Message>) {
+        if std::mem::take(&mut state.behind)
+            && let Some((_, pointer)) = state.held
+        {
+            self.drag(state, pointer, width, shell);
+        }
+    }
+
     /// Where in the panel the rectangle that selects was started, as it is scrolled now.
     fn marquee_from(&self, view: View, frame: f32, down: f32) -> Point {
         Point::new(view.x(frame), down - self.scrolled.min(self.most_scrolled()))
@@ -759,17 +848,29 @@ impl<Message> TimelinePanel<'_, Message> {
 
     /// Pans the timeline while something is dragged against an edge of the panel, `size` big, and
     /// takes the drag along. Called for each frame drawn meanwhile.
-    fn pan(&self, state: &mut State, size: Size, now: Instant, shell: &mut Shell<'_, Message>) {
+    /// `brought` is where media dragged in from its list is: that pans too, but only sideways,
+    /// and only with the pointer level with the panel, not on its way there.
+    fn pan(
+        &self,
+        state: &mut State,
+        size: Size,
+        brought: Option<Point>,
+        now: Instant,
+        shell: &mut Shell<'_, Message>,
+    ) {
+        let brought = brought.filter(|at| (0.0..size.height).contains(&at.y));
         let dragging = match state.gesture {
             Gesture::None | Gesture::Clip { moving: false, .. } => None,
             _ => state.held,
         };
-        let Some((pressed, pointer)) = dragging else {
+        // Media comes from outside, so either edge counts as gone towards.
+        let middle = Point::new(size.width / 2.0, size.height / 2.0);
+        let Some((pressed, pointer)) = dragging.or(brought.map(|at| (middle, at))) else {
             state.panning = None;
             return;
         };
         // What was panned to last is under the pointer now.
-        if state.panning.is_some() {
+        if state.panning.is_some() && dragging.is_some() {
             self.drag(state, pointer, size.width, shell);
         }
         let across = edge_push(pressed.x, pointer.x, 0.0, size.width);
@@ -826,7 +927,11 @@ impl<Message> TimelinePanel<'_, Message> {
                 if !*moving {
                     return;
                 }
-                self.relocate(view, *id, *grab, point)
+                if self.is_among_selected(*id) {
+                    self.relocate_all(view, *id, *grab, point)
+                } else {
+                    self.relocate(view, *id, *grab, point)
+                }
             }
             Gesture::Trim { id, edge, pressed } => {
                 self.trim(view, *id, *edge, point.x - view.x(*pressed))
@@ -835,8 +940,9 @@ impl<Message> TimelinePanel<'_, Message> {
                 *to = point;
                 let from = self.marquee_from(view, *frame, *down);
                 let mut picked = state.marquee_base.clone();
+                let base: HashSet<ClipId> = picked.iter().copied().collect();
                 for id in self.clips_in(view, from, point) {
-                    if !picked.contains(&id) {
+                    if !base.contains(&id) {
                         picked.push(id);
                     }
                 }
@@ -857,6 +963,7 @@ impl<Message> TimelinePanel<'_, Message> {
 
     fn press(&self, state: &mut State, point: Point, width: f32, shell: &mut Shell<'_, Message>) {
         state.held = Some((point, point));
+        state.behind = false;
         state.panning = None;
         // A drag that never saw its release leaves no preview behind.
         if state.pending.take().is_some() {
@@ -880,6 +987,9 @@ impl<Message> TimelinePanel<'_, Message> {
             return;
         }
         let picked = match hit {
+            // All that is selected goes along when one of it is dragged; let go without a drag,
+            // it alone is selected.
+            Hit::Body { id, .. } if self.is_among_selected(id) => self.selected.to_vec(),
             Hit::Body { id, .. } | Hit::Grip { id, .. } => vec![id],
             // A press on the ruler leaves the selection alone; one on empty track clears it,
             // unless adding (or picking several, where a stray tap would lose them all).
@@ -941,6 +1051,9 @@ impl<Message> TimelinePanel<'_, Message> {
         state.panning = None;
         match std::mem::take(&mut state.gesture) {
             // A click on a clip selects it, and that is all: only the ruler moves the playhead.
+            Gesture::Clip { id, moving: false, .. } if self.is_among_selected(id) => {
+                self.publish(Action::Select(vec![id]), shell);
+            }
             Gesture::None | Gesture::Scrub | Gesture::Clip { moving: false, .. } => {}
             Gesture::Marquee { .. } => {
                 state.marquee_base.clear();
@@ -1064,13 +1177,21 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                 if let Some((_, pointer)) = &mut state.held {
                     *pointer = point;
                 }
-                self.drag(state, point, bounds.width, shell);
+                if matches!(state.gesture, Gesture::Clip { id, .. } if self.is_among_selected(id)) {
+                    state.behind = true;
+                    shell.request_redraw();
+                } else {
+                    self.drag(state, point, bounds.width, shell);
+                }
                 shell.capture_event();
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
             | Event::Touch(
                 touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. },
-            ) => self.release(state, shell),
+            ) => {
+                self.catch_up(state, bounds.width, shell);
+                self.release(state, shell);
+            }
             Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
                 if let Some(position) = cursor.position_over(bounds) {
                     let zoom = state.modifiers.command();
@@ -1084,7 +1205,10 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                 }
             }
             Event::Window(window::Event::RedrawRequested(now)) => {
-                self.pan(state, bounds.size(), *now, shell);
+                self.catch_up(state, bounds.width, shell);
+                let brought = self.bringing.filter(|bringing| !bringing.dropped);
+                let brought = brought.map(|bringing| inside(bringing.at));
+                self.pan(state, bounds.size(), brought, *now, shell);
                 match self.bringing {
                     Some(bringing) => {
                         let (edit, snapped) = if bounds.contains(bringing.at) {
@@ -1210,6 +1334,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
             height: (bounds.height - RULER_HEIGHT).max(0.0),
             ..bounds
         };
+        let chosen: HashSet<ClipId> = self.selected.iter().copied().collect();
         renderer.with_layer(below_ruler, |renderer| {
             // The top of the stack is the top lane, as it covers the ones below it.
             for (lane, track) in self.shown.tracks().rev().enumerate() {
@@ -1250,7 +1375,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         Size::new(width, LANE_HEIGHT),
                     );
                     let dimmed = if track.enabled && clip.enabled { 1.0 } else { 0.4 };
-                    let selected = self.selected.contains(&clip.id);
+                    let selected = chosen.contains(&clip.id);
                     // A clip that plays another project stands out; one whose project could not
                     // be loaded is marked as a problem.
                     let nested = clip.media.is_project();
@@ -1557,6 +1682,31 @@ impl<'a, Message: 'a> From<TimelinePanel<'a, Message>> for Element<'a, Message> 
     fn from(panel: TimelinePanel<'a, Message>) -> Self {
         Element::new(panel)
     }
+}
+
+/// How far `moving` have to be moved at least, instead of `by`, for all that cover one of
+/// `staying` there to be clear of it, later or earlier; None when none does. Both are starts and
+/// ends, in order. Others can be in the way there: it is to be asked again.
+fn push(moving: &[(i64, i64)], staying: &[(i64, i64)], by: i64, later: bool) -> Option<i64> {
+    let (mut one, mut other) = (0, 0);
+    let mut needed: Option<i64> = None;
+    while let (Some((start, end)), Some((from, to))) = (moving.get(one), staying.get(other)) {
+        if end + by <= *from {
+            one += 1;
+        } else if start + by >= *to {
+            other += 1;
+        } else {
+            // Clear of this one takes this much; clear of all, the most any of them does.
+            let clear = if later { to - start } else { from - end };
+            needed = Some(needed.map_or(clear, |so_far| if later { so_far.max(clear) } else { so_far.min(clear) }));
+            if end + by <= *to {
+                one += 1;
+            } else {
+                other += 1;
+            }
+        }
+    }
+    needed
 }
 
 /// How hard a drag from `pressed` pushes at `pointer` against the edges at `first` and `last`:
@@ -2050,6 +2200,58 @@ mod tests {
     }
 
     #[test]
+    fn clips_together_find_the_nearest_place_clear_of_others() {
+        let moving = [(0, 10), (20, 30), (40, 50)];
+        let staying = [(15, 18), (60, 70), (75, 80), (100, 130)];
+        let clear = |by: i64, later: bool| {
+            let mut at = by;
+            while let Some(on) = push(&moving, &staying, at, later) {
+                assert!(if later { on > at } else { on < at });
+                at = on;
+            }
+            at
+        };
+        let covers = |by: i64| {
+            moving.iter().any(|(start, end)| staying.iter().any(|(from, to)| start + by < *to && end + by > *from))
+        };
+        // Each is the first there is that way, as found by trying them all.
+        for by in -60..150 {
+            assert_eq!(clear(by, true), (by..).find(|by| !covers(*by)).unwrap(), "later from {by}");
+            assert_eq!(clear(by, false), (-200..=by).rev().find(|by| !covers(*by)).unwrap(), "earlier from {by}");
+        }
+    }
+
+    #[test]
+    fn selected_clips_are_dragged_together() {
+        let (mut timeline, ids) = project();
+        timeline.apply(&Edit::SetMagnetic { track: MAIN_TRACK, magnetic: false }).unwrap();
+        let shift = |selected: &[ClipId], held: ClipId, to: f32, track: usize| {
+            let panel = TimelinePanel { selected, ..panel(&timeline, 0) };
+            let point = Point::new(to, lane_y(&timeline, track));
+            match panel.relocate_all(PLAIN, held, 0.0, point) {
+                (Some(Edit::MoveTogether { by, lanes, .. }), _) => Some((by, lanes)),
+                (None, _) => None,
+                other => panic!("{other:?}"),
+            }
+        };
+        // The last main clip, from 300, and the one over it, from 400.
+        let pair = [ids[2], ids[3]];
+        assert_eq!(shift(&pair, ids[2], 360.0, MAIN_TRACK), Some((60, 0)));
+        assert_eq!(shift(&pair, ids[3], 520.0, 1), Some((120, 0)));
+        // Not over the clip before them, though the upper one has room; nor up, as there is no
+        // track for the upper one there.
+        assert_eq!(shift(&pair, ids[2], 250.0, MAIN_TRACK), None);
+        assert_eq!(shift(&pair, ids[2], 360.0, 1), Some((60, 0)));
+        // By themselves, the first two go up, clear of the clip there: 400 to 450.
+        let first = [ids[0], ids[1]];
+        assert_eq!(shift(&first, ids[0], 40.0, 1), Some((40, 1)));
+        assert_eq!(shift(&first, ids[0], 160.0, 1), Some((100, 1)));
+        assert_eq!(shift(&first, ids[0], 390.0, 1), Some((450, 1)));
+        // Never before the start.
+        assert_eq!(shift(&first, ids[1], 20.0, MAIN_TRACK), None);
+    }
+
+    #[test]
     fn media_dragged_in_goes_on_a_track_of_its_kind() {
         use std::path::Path;
         let (timeline, _) = project();
@@ -2073,5 +2275,29 @@ mod tests {
         assert_eq!(placed(&asset(false), 103.0, 1), (1, 100, 2));
         // Sound goes on an audio track, a new one here.
         assert_eq!(placed(&asset(true), 200.0, MAIN_TRACK), (2, 200, 3));
+    }
+
+    /// How long a drag of a thousand clips takes to work out: for a look, not a check.
+    #[test]
+    #[ignore]
+    fn time_a_drag_of_many_clips() {
+        let mut timeline = Timeline::new("many", RATE);
+        let media = Arc::new(Media::from_path(Path::new("/clips/a.mp4"), RATE, 1000));
+        let ids: Vec<ClipId> = (0..1200)
+            .map(|at| {
+                let clip = NewClip { name: "a".into(), media: media.clone(), source_start: 0, duration: 40 };
+                let place = Edit::Place { track: 0, at: at * 50, clip, mode: Placement::Overwrite };
+                timeline.apply(&place).unwrap().unwrap()
+            })
+            .collect();
+        timeline.apply(&Edit::SetMagnetic { track: 0, magnetic: false }).unwrap();
+        // All but the first and the last thirty, which it runs into.
+        let panel = TimelinePanel { selected: &ids[1..1170], ..panel(&timeline, 0) };
+        let began = Instant::now();
+        for step in 0..20 {
+            let point = Point::new(5000.0 + 10.0 * step as f32, lane_y(&timeline, 0));
+            panel.relocate_all(PLAIN, ids[100], 0.0, point);
+        }
+        println!("{:.2} ms each", began.elapsed().as_secs_f64() * 50.0);
     }
 }

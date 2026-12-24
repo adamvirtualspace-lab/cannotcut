@@ -35,7 +35,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Sort media into folders: drag it in (<kbd>Ctrl</kbd>- or <kbd>Shift</kbd>-click picks several), or drop a whole folder from Explorer
 - Drag media from there onto the timeline (or double-click it), on as many tracks as you like
 - Use most video and sound files (MP4, MOV, MKV, WebM, AVI, MP3, WAV, M4A, FLAC, OGG and many more); anything else FFmpeg can read is under *All files*
-- Move, trim, split and delete clips
+- Move, trim, split and delete clips; select several and drag them together
 - Click a picture in the viewer to select its clip
 - Type exact values into any number in *Details*, sums too: `120*2` gives 240
 - Push one clip into another to crossfade them, picture and sound; drag a transition onto it to change how

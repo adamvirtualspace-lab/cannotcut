@@ -2554,7 +2554,7 @@ impl App {
             tool(Icon::Undo, "Undo (Ctrl+Z)", self.history.undo_label().map(|_| Message::Undo), 6),
             tool(Icon::Redo, "Redo (Ctrl+Y)", self.history.redo_label().map(|_| Message::Redo), 5),
             tool(Icon::Split, "Split (Ctrl+B)", self.split_edit().map(|_| Message::Split), 7),
-            tool(Icon::Delete, "Delete (Del)", self.delete_edit().map(|_| Message::Delete), 7),
+            tool(Icon::Delete, "Delete (Del)", (!self.selected.is_empty()).then_some(Message::Delete), 7),
             tool(
                 Icon::Copy,
                 "Copy (Ctrl+C)",
