@@ -36,6 +36,12 @@ const KEYFRAME_MARK: f32 = 7.0;
 const TRANSITION_BAND: f32 = 6.0;
 /// How far a clip has to be pushed against the one it touches before they start to crossfade.
 const CROSS_RESISTANCE: f32 = 26.0;
+/// A drag this near an edge of the panel, or past it, pans the timeline that way.
+const PAN_ZONE: f32 = 24.0;
+/// How fast it pans with the pointer on the edge itself, in pixels a second; as many times
+/// faster as it is further out, and up to three times as it is kept there.
+const PAN_SPEED: f32 = 500.0;
+const MOST_PAN_SPEED: f32 = 4000.0;
 /// How near a cut a transition can be dropped to go on it, when not on the clip coming in.
 const CUT_REACH: f32 = 14.0;
 /// How long a transition dropped on a cut lasts, in seconds.
@@ -317,6 +323,10 @@ struct State {
     /// While a rectangle is drawn to select clips: what was selected before it, which it
     /// adds to (nothing unless adding).
     marquee_base: Vec<ClipId>,
+    /// Where what is held was pressed, and where the pointer is now.
+    held: Option<(Point, Point)>,
+    /// While the drag pans: since when, and when it last did.
+    panning: Option<(Instant, Instant)>,
 }
 
 /// What a press that is still held down is doing.
@@ -336,11 +346,12 @@ enum Gesture {
     Trim {
         id: ClipId,
         edge: Edge,
-        press_x: f32,
+        /// The frame it was pressed at.
+        pressed: f32,
     },
-    /// On empty track: a rectangle from where it was pressed to where it is now, selecting the
-    /// clips it touches.
-    Marquee { from: Point, to: Point },
+    /// On empty track: a rectangle from where it was pressed, as a frame and how far down the
+    /// lanes, to where the pointer is now, selecting the clips it touches.
+    Marquee { frame: f32, down: f32, to: Point },
 }
 
 /// What is under a point of the panel.
@@ -741,6 +752,64 @@ impl<Message> TimelinePanel<'_, Message> {
             .then_some(Edit::SetTransition { clip: clip.id, transition: Some(way) })
     }
 
+    /// Where in the panel the rectangle that selects was started, as it is scrolled now.
+    fn marquee_from(&self, view: View, frame: f32, down: f32) -> Point {
+        Point::new(view.x(frame), down - self.scrolled.min(self.most_scrolled()))
+    }
+
+    /// Pans the timeline while something is dragged against an edge of the panel, `size` big, and
+    /// takes the drag along. Called for each frame drawn meanwhile.
+    fn pan(&self, state: &mut State, size: Size, now: Instant, shell: &mut Shell<'_, Message>) {
+        let dragging = match state.gesture {
+            Gesture::None | Gesture::Clip { moving: false, .. } => None,
+            _ => state.held,
+        };
+        let Some((pressed, pointer)) = dragging else {
+            state.panning = None;
+            return;
+        };
+        // What was panned to last is under the pointer now.
+        if state.panning.is_some() {
+            self.drag(state, pointer, size.width, shell);
+        }
+        let across = edge_push(pressed.x, pointer.x, 0.0, size.width);
+        let down = match state.gesture {
+            Gesture::Clip { .. } | Gesture::Marquee { .. } => {
+                edge_push(pressed.y, pointer.y, RULER_HEIGHT, size.height)
+            }
+            _ => 0.0,
+        };
+        let (since, last) = state.panning.unwrap_or((now, now));
+        let elapsed = now.saturating_duration_since(last).as_secs_f32().min(0.05);
+        let kept = now.saturating_duration_since(since).as_secs_f32();
+        let far = |push: f32| {
+            let speed = push * PAN_SPEED * (1.0 + kept).min(3.0);
+            speed.clamp(-MOST_PAN_SPEED, MOST_PAN_SPEED) * elapsed
+        };
+        let mut goes_on = false;
+        // With all of it in sight there is nowhere to go.
+        if let Some(view) = self.view.filter(|_| across != 0.0) {
+            let start = view.start + far(across) / view.scale;
+            let panned = View { start, ..view }.clamped(self.timeline.duration(), size.width);
+            goes_on |= panned != view || elapsed == 0.0;
+            if panned != view {
+                self.publish(Action::View(Some(panned)), shell);
+            }
+        }
+        let most = self.most_scrolled();
+        if (down > 0.0 && self.scrolled < most) || (down < 0.0 && self.scrolled > 0.0) {
+            goes_on = true;
+            if elapsed > 0.0 {
+                let delta = mouse::ScrollDelta::Pixels { x: 0.0, y: -far(down) };
+                self.publish(Action::Lanes(delta, most), shell);
+            }
+        }
+        state.panning = goes_on.then_some((since, now));
+        if goes_on {
+            shell.request_redraw();
+        }
+    }
+
     /// Takes the drag to `point`: works out the edit it stands for and has it shown.
     fn drag(&self, state: &mut State, point: Point, width: f32, shell: &mut Shell<'_, Message>) {
         let view = self.view(width);
@@ -759,11 +828,14 @@ impl<Message> TimelinePanel<'_, Message> {
                 }
                 self.relocate(view, *id, *grab, point)
             }
-            Gesture::Trim { id, edge, press_x } => self.trim(view, *id, *edge, point.x - *press_x),
-            Gesture::Marquee { from, to } => {
+            Gesture::Trim { id, edge, pressed } => {
+                self.trim(view, *id, *edge, point.x - view.x(*pressed))
+            }
+            Gesture::Marquee { frame, down, to } => {
                 *to = point;
+                let from = self.marquee_from(view, *frame, *down);
                 let mut picked = state.marquee_base.clone();
-                for id in self.clips_in(view, *from, point) {
+                for id in self.clips_in(view, from, point) {
                     if !picked.contains(&id) {
                         picked.push(id);
                     }
@@ -784,6 +856,8 @@ impl<Message> TimelinePanel<'_, Message> {
     }
 
     fn press(&self, state: &mut State, point: Point, width: f32, shell: &mut Shell<'_, Message>) {
+        state.held = Some((point, point));
+        state.panning = None;
         // A drag that never saw its release leaves no preview behind.
         if state.pending.take().is_some() {
             self.publish(Action::Cancel, shell);
@@ -842,7 +916,8 @@ impl<Message> TimelinePanel<'_, Message> {
             Hit::Empty => {
                 state.marquee_base = picked;
                 Gesture::Marquee {
-                    from: point,
+                    frame: view.frame(point.x),
+                    down: point.y + self.scrolled.min(self.most_scrolled()),
                     to: point,
                 }
             }
@@ -855,13 +930,15 @@ impl<Message> TimelinePanel<'_, Message> {
             Hit::Grip { id, edge } => Gesture::Trim {
                 id,
                 edge,
-                press_x: point.x,
+                pressed: view.frame(point.x),
             },
         };
         shell.capture_event();
     }
 
     fn release(&self, state: &mut State, shell: &mut Shell<'_, Message>) {
+        state.held = None;
+        state.panning = None;
         match std::mem::take(&mut state.gesture) {
             // A click on a clip selects it, and that is all: only the ruler moves the playhead.
             Gesture::None | Gesture::Scrub | Gesture::Clip { moving: false, .. } => {}
@@ -983,7 +1060,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
             | Event::Touch(touch::Event::FingerMoved { position, .. })
                 if state.gesture != Gesture::None =>
             {
-                self.drag(state, inside(*position), bounds.width, shell);
+                let point = inside(*position);
+                if let Some((_, pointer)) = &mut state.held {
+                    *pointer = point;
+                }
+                self.drag(state, point, bounds.width, shell);
                 shell.capture_event();
             }
             Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
@@ -1002,7 +1083,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     shell.capture_event();
                 }
             }
-            Event::Window(window::Event::RedrawRequested(_)) => {
+            Event::Window(window::Event::RedrawRequested(now)) => {
+                self.pan(state, bounds.size(), *now, shell);
                 match self.bringing {
                     Some(bringing) => {
                         let (edit, snapped) = if bounds.contains(bringing.at) {
@@ -1398,7 +1480,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
         // In a layer of its own, or the clips' names would be drawn over it.
         renderer.with_layer(bounds, |renderer| {
             // The rectangle being drawn to select clips.
-            if let Gesture::Marquee { from, to } = state.gesture {
+            if let Gesture::Marquee { frame, down, to } = state.gesture {
+                let from = self.marquee_from(view, frame, down);
                 let (left, right) = (from.x.min(to.x), from.x.max(to.x));
                 let (top, bottom) = (from.y.min(to.y), from.y.max(to.y));
                 let area = Rectangle::new(
@@ -1473,6 +1556,21 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
 impl<'a, Message: 'a> From<TimelinePanel<'a, Message>> for Element<'a, Message> {
     fn from(panel: TimelinePanel<'a, Message>) -> Self {
         Element::new(panel)
+    }
+}
+
+/// How hard a drag from `pressed` pushes at `pointer` against the edges at `first` and `last`:
+/// 1 on an edge, more past it, below nought for the first; nought clear of both. A press near an
+/// edge does not push until it moves towards it.
+fn edge_push(pressed: f32, pointer: f32, first: f32, last: f32) -> f32 {
+    let before = (first + PAN_ZONE - pointer) / PAN_ZONE;
+    let after = (pointer - (last - PAN_ZONE)) / PAN_ZONE;
+    if before > 0.0 && pointer < pressed - DRAG_THRESHOLD {
+        -before
+    } else if after > 0.0 && pointer > pressed + DRAG_THRESHOLD {
+        after
+    } else {
+        0.0
     }
 }
 
@@ -1924,6 +2022,31 @@ mod tests {
         assert_eq!(drop(255.0), (ids[2], 15, false));
         assert_eq!(drop(220.0), (ids[2], 15, false));
         assert_eq!(drop(300.0), (ids[2], 15, false));
+    }
+
+    #[test]
+    fn a_drag_pushes_at_the_edges_and_only_towards_them() {
+        let push = |pressed, pointer| edge_push(pressed, pointer, 0.0, 800.0);
+        assert_eq!(push(400.0, 500.0), 0.0);
+        assert_eq!(push(400.0, 800.0), 1.0);
+        assert_eq!(push(400.0, 0.0), -1.0);
+        assert!(push(400.0, 790.0) < 1.0 && push(400.0, 860.0) > 2.0);
+        // Pressed near an edge: nothing until it goes on towards it, nor on its way back in.
+        assert_eq!(push(795.0, 796.0), 0.0);
+        assert_eq!(push(795.0, 785.0), 0.0);
+        assert!(push(785.0, 798.0) > 0.0);
+    }
+
+    #[test]
+    fn a_rectangle_keeps_its_start_as_the_timeline_pans() {
+        let (timeline, _) = project();
+        let height = RULER_HEIGHT + LANE_GAP + LANE_STEP;
+        let still = panel(&timeline, 0).height(height);
+        let (frame, down) = (PLAIN.frame(120.0), 40.0);
+        assert_eq!(still.marquee_from(PLAIN, frame, down), Point::new(120.0, 40.0));
+        let scrolled = panel(&timeline, 0).height(height).scrolled(10.0);
+        let panned = View { start: 70.0, ..PLAIN };
+        assert_eq!(scrolled.marquee_from(panned, frame, down), Point::new(50.0, 30.0));
     }
 
     #[test]
