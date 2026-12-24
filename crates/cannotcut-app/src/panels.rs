@@ -57,6 +57,8 @@ const ZOOM_SLIDER: f32 = 110.0;
 const ZOOM_WIDTH: f32 = ZOOM_SLIDER + 2.0 * (POP_OUT_ICON_SIZE + 2.0 * POP_OUT_PADDING) + 8.0 + BAR_PADDING;
 /// A timeline narrower than this goes without it, to keep room for the tools.
 const ZOOM_ROOM: f32 = 700.0;
+/// The ring that marks the middle of a zoom slider, across.
+const ZOOM_RING: f32 = 10.0;
 /// How far a press of a button beside it zooms.
 const ZOOM_STEP: f32 = 0.08;
 const VIEWER_TITLE_HEIGHT: f32 = 30.0;
@@ -678,7 +680,7 @@ impl App {
         };
         let control = row![
             end(Icon::ZoomOut, -ZOOM_STEP, "Zoom out (Ctrl+mouse wheel)"),
-            slider(0.0..=1.0, level, to).step(0.002_f32).width(ZOOM_SLIDER),
+            zoom_slider(ZOOM_SLIDER, level, theme::RAISED, to, None),
             end(Icon::ZoomIn, ZOOM_STEP, "Zoom in (Ctrl+mouse wheel)"),
         ]
         .spacing(4)
@@ -2679,6 +2681,36 @@ fn slid<'a>(element: impl Into<Element<'a, Message>>, by: Vector) -> Element<'a,
     } else {
         iced::widget::float(element).translate(move |_, _| by).into()
     }
+}
+
+/// A slider from 0 to 1 to zoom with, `width` wide, over `ground`. A ring in its middle marks the
+/// usual zoom: pressing it goes there, and the handle stops there when dragged near.
+pub(crate) fn zoom_slider<'a>(
+    width: f32,
+    place: f32,
+    ground: Color,
+    to: impl Fn(f32) -> Message + 'a,
+    released: Option<Message>,
+) -> Element<'a, Message> {
+    let reach = ZOOM_RING / 2.0 / width;
+    let near = move |place: f32| (place - 0.5).abs() <= reach;
+    let mut slider = slider(0.0..=1.0, place, move |place| to(if near(place) { 0.5 } else { place }))
+        .step(0.002_f32)
+        .width(width);
+    if let Some(released) = released {
+        slider = slider.on_release(released);
+    }
+    // Hollow, but for the handle when that is there. It takes no presses: the slider does.
+    let ring = container(space().width(ZOOM_RING).height(ZOOM_RING)).style(move |_| container::Style {
+        background: (!near(place)).then_some(ground.into()),
+        border: iced::Border {
+            color: if near(place) { theme::on_accent() } else { theme::accent() },
+            width: 2.0,
+            radius: (ZOOM_RING / 2.0).into(),
+        },
+        ..container::Style::default()
+    });
+    stack![slider, center(hint(ring, "Default zoom"))].into()
 }
 
 /// The `tools` above the tracks, as tall as their bar.

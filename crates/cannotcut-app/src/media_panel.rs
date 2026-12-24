@@ -166,6 +166,23 @@ impl MediaLook {
         if self.view == MediaView::Grid { self.zoom.sqrt() } else { self.zoom }
     }
 
+    /// Where the zoom is along its slider, from 0 to 1: not zoomed is the middle.
+    fn zoom_place(self) -> f32 {
+        let (least, most) = ZOOMS.into_inner();
+        match self.zoom {
+            zoom if zoom < 1.0 => 0.5 * (zoom - least) / (1.0 - least),
+            zoom => 0.5 + 0.5 * (zoom - 1.0) / (most - 1.0),
+        }
+    }
+
+    fn zoom_at(place: f32) -> f32 {
+        let (least, most) = ZOOMS.into_inner();
+        match place * 2.0 {
+            half if half < 1.0 => least + (1.0 - least) * half,
+            half => 1.0 + (most - 1.0) * (half - 1.0),
+        }
+    }
+
     /// The size of what is listed.
     fn text(self) -> f32 {
         TEXT_SIZE * self.text_zoom()
@@ -877,10 +894,13 @@ impl App {
         };
         let zoom = row![
             hint(small_button(Icon::ZoomOut, theme::TEXT_DIM).on_press(zoomed(-ZOOM_STEP)), "Smaller"),
-            slider(ZOOMS, look.zoom, Message::MediaZoomed)
-                .step(0.02_f32)
-                .on_release(Message::MediaZoomSettled)
-                .width(ZOOM_SLIDER),
+            panels::zoom_slider(
+                ZOOM_SLIDER,
+                look.zoom_place(),
+                theme::PANEL,
+                |place| Message::MediaZoomed(MediaLook::zoom_at(place)),
+                Some(Message::MediaZoomSettled),
+            ),
             hint(small_button(Icon::ZoomIn, theme::TEXT_DIM).on_press(zoomed(ZOOM_STEP)), "Larger"),
         ]
         .spacing(2)
@@ -1173,6 +1193,16 @@ mod tests {
         let expected = [("a.mp3", "Film/Shoot"), ("b.MP4", "Film/Shoot"), ("c.mov", "Film/Shoot/Day 1")];
         assert_eq!(found, expected.map(|(file, folder)| (file.to_string(), folder.to_string())));
         assert_eq!(inside("Film", "a/b"), "Film/a-b");
+    }
+
+    #[test]
+    fn the_middle_of_the_zoom_slider_is_not_zoomed() {
+        assert_eq!(MediaLook::zoom_at(0.5), 1.0);
+        for place in [0.0, 0.2, 0.5, 0.8, 1.0] {
+            let look = MediaLook { zoom: MediaLook::zoom_at(place), ..MediaLook::default() };
+            assert!(ZOOMS.contains(&look.zoom));
+            assert!((look.zoom_place() - place).abs() < 1e-5);
+        }
     }
 
     #[test]
