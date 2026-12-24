@@ -49,6 +49,9 @@ const DROPPED_TRANSITION: f64 = 0.5;
 pub const LANE_GAP: f32 = 4.0;
 /// Under the lowest lane, room for the button that adds a track there.
 pub const NEW_TRACK_HEIGHT: f32 = 24.0;
+/// A clip that goes further than this from where it is held, for want of room, has a ghost
+/// drawn there.
+const GHOST_DISTANCE: f32 = 30.0;
 /// The part of a lane, from its bottom, that a clip's waveform takes up.
 const WAVEFORM_HEIGHT: f32 = 16.0;
 /// How far below full scale, in decibels, the quietest sound drawn is.
@@ -105,6 +108,8 @@ const MIN_LABEL_GAP: f32 = 90.0;
 /// Clips narrower than this get no name.
 const MIN_LABELLED_WIDTH: f32 = 28.0;
 const LABEL_SIZE: f32 = 12.0;
+/// A ghost says why it is one when this much of it shows.
+const GHOST_WORDS_WIDTH: f32 = 86.0;
 const PLAYHEAD_WIDTH: f32 = 2.0;
 const PLAYHEAD_HANDLE: f32 = 10.0;
 /// The strip at each end of a clip that trims it instead of moving it.
@@ -319,6 +324,8 @@ struct State {
     pending: Option<Edit>,
     /// The frame the dragged edge has jumped to, shown as a line.
     snapped: Option<i64>,
+    /// What is dragged, where it is held but there is no room for it.
+    ghosts: Vec<Ghost>,
     modifiers: keyboard::Modifiers,
     /// Where the playhead was when the panel last made sure it is in sight.
     followed: Option<i64>,
@@ -334,6 +341,15 @@ struct State {
     behind: bool,
     /// While the drag pans: since when, and when it last did.
     panning: Option<(Instant, Instant)>,
+}
+
+/// A clip drawn where it is held while it cannot go there.
+#[derive(Clone, Debug, PartialEq)]
+struct Ghost {
+    track: usize,
+    start: i64,
+    duration: i64,
+    color: Color,
 }
 
 /// What a press that is still held down is doing.
@@ -676,6 +692,72 @@ impl<Message> TimelinePanel<'_, Message> {
         (self.timeline.place_asset(asset, track, at, mode), snapped)
     }
 
+    /// The clips held as they are dragged to `point`, where they are held: those that go
+    /// elsewhere by `edit`, for want of room or as the track takes no such clip.
+    fn ghosts(&self, view: View, id: ClipId, grab: f32, point: Point, edit: Option<&Edit>) -> Vec<Ghost> {
+        let Some((from, clip, start)) = self.timeline.clip(id) else {
+            return Vec::new();
+        };
+        let wanted = (view.frame(point.x) - grab).round() as i64;
+        let far = |frames: i64| frames.abs() as f32 * view.scale > GHOST_DISTANCE;
+        let ghost = |track: usize, start: i64, clip: &Clip, kind: TrackKind| {
+            let color = own_color(clip).unwrap_or_else(|| track_color(kind));
+            Ghost { track, start, duration: clip.duration, color }
+        };
+        let kind = |track: usize| self.timeline.track(track).map_or(TrackKind::Video, |track| track.kind);
+        if self.is_among_selected(id) {
+            let (by, lanes) = match edit {
+                Some(Edit::MoveTogether { by, lanes, .. }) => (*by, *lanes),
+                _ => (0, 0),
+            };
+            let found = self.selected.iter().filter_map(|id| self.timeline.clip(*id));
+            let held: Vec<(usize, &Clip, i64)> = found.collect();
+            let earliest = held.iter().map(|(.., start)| *start).min().unwrap_or(0);
+            let wanted = (wanted - start).max(-earliest);
+            if !far(wanted - by) {
+                return Vec::new();
+            }
+            return held
+                .into_iter()
+                .filter_map(|(track, clip, start)| {
+                    let to = usize::try_from(track as i64 + lanes).ok()?;
+                    (!self.magnetic(to)).then(|| ghost(to, start + wanted, clip, kind(track)))
+                })
+                .collect();
+        }
+        let tracks = self.timeline.tracks().len();
+        let to = tracks - 1 - (self.lane_at(point.y).max(0.0) as usize).min(tracks - 1);
+        let wanted = wanted.max(0);
+        let elsewhere = match edit {
+            // Into the clip beside it: that is where it is held.
+            Some(Edit::Cross { .. }) => false,
+            Some(Edit::Move { track, at, .. }) => *track != to || (!self.magnetic(to) && far(at - wanted)),
+            _ => to != from || (!self.magnetic(to) && far(start - wanted)),
+        };
+        if elsewhere { vec![ghost(to, wanted, clip, kind(from))] } else { Vec::new() }
+    }
+
+    /// `asset` where it is dragged to, when `edit` puts it elsewhere: for want of room there, or
+    /// as the track takes no such media.
+    fn asset_ghost(&self, view: View, asset: &Asset, point: Point, edit: Option<&Edit>) -> Option<Ghost> {
+        let over = self.track_at(point.y)?;
+        let Some(Edit::Many { edits, .. }) = edit else {
+            return None;
+        };
+        let (track, at, clip) = edits.iter().find_map(|edit| match edit {
+            Edit::Place { track, at, clip, .. } => Some((*track, *at, clip)),
+            _ => None,
+        })?;
+        // The first video can change the rate, which its place is then given in.
+        let (own, rate) = (self.timeline.rate_with(asset), self.timeline.rate());
+        let (at, duration) = (own.rescale(at, rate), own.rescale(clip.duration, rate));
+        let start = (view.frame(point.x).round() as i64).max(0);
+        let far = (at - start).abs() as f32 * view.scale > GHOST_DISTANCE;
+        let elsewhere = track != over || (!self.magnetic(over) && far);
+        let color = track_color(asset.track_kind());
+        elsewhere.then_some(Ghost { track: over, start, duration, color })
+    }
+
     /// Whether a clip is selected with others.
     fn is_among_selected(&self, id: ClipId) -> bool {
         self.selected.len() > 1 && self.selected.contains(&id)
@@ -792,11 +874,18 @@ impl<Message> TimelinePanel<'_, Message> {
         };
         if wanted < at {
             let (_, last) = target.clips().find(|(start, last)| start + last.duration == at)?;
+            // Held clear past it, it only went there for want of room.
+            if !target.magnetic && at - wanted > last.duration {
+                return None;
+            }
             return edit(pushed(at - wanted, last, most_crossed(last, clip))?, 0);
         }
         // On a magnetic track it goes in where the next one starts now.
         let meets = if target.magnetic { at } else { at + clip.duration };
         let (_, first) = target.clips().find(|(start, _)| *start == meets)?;
+        if !target.magnetic && wanted - at > first.duration {
+            return None;
+        }
         edit(0, pushed(wanted - at, first, most_crossed(clip, first))?)
     }
 
@@ -958,6 +1047,10 @@ impl<Message> TimelinePanel<'_, Message> {
             }
         };
         state.snapped = snapped;
+        state.ghosts = match state.gesture {
+            Gesture::Clip { id, grab, .. } => self.ghosts(view, id, grab, point, edit.as_ref()),
+            _ => Vec::new(),
+        };
         if edit != state.pending {
             state.pending = edit.clone();
             self.publish(edit.map_or(Action::Cancel, Action::Preview), shell);
@@ -967,6 +1060,7 @@ impl<Message> TimelinePanel<'_, Message> {
 
     fn press(&self, state: &mut State, point: Point, width: f32, shell: &mut Shell<'_, Message>) {
         state.held = Some((point, point));
+        state.ghosts.clear();
         state.behind = false;
         state.panning = None;
         // A drag that never saw its release leaves no preview behind.
@@ -1053,6 +1147,7 @@ impl<Message> TimelinePanel<'_, Message> {
     fn release(&self, state: &mut State, shell: &mut Shell<'_, Message>) {
         state.held = None;
         state.panning = None;
+        state.ghosts.clear();
         match std::mem::take(&mut state.gesture) {
             // A click on a clip selects it, and that is all: only the ruler moves the playhead.
             Gesture::Clip { id, moving: false, .. } if self.is_among_selected(id) => {
@@ -1226,6 +1321,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         } else {
                             (None, None)
                         };
+                        let ghost = match bringing.what {
+                            Carried::Media(asset) if !bringing.dropped => {
+                                self.asset_ghost(self.view(bounds.width), asset, inside(bringing.at), edit.as_ref())
+                            }
+                            _ => None,
+                        };
+                        let ghosts: Vec<Ghost> = ghost.into_iter().collect();
+                        if ghosts != state.ghosts {
+                            state.ghosts = ghosts;
+                            shell.request_redraw();
+                        }
                         if bringing.dropped {
                             state.brought = None;
                             state.snapped = None;
@@ -1240,6 +1346,8 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     None => {
                         if state.brought.take().is_some() {
                             state.snapped = None;
+                            state.ghosts.clear();
+                            shell.request_redraw();
                         }
                     }
                 }
@@ -1359,10 +1467,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     },
                     palette.background.base.color,
                 );
-                let pair = match track.kind {
-                    TrackKind::Video => Pair::new(crate::theme::VIDEO_CLIP, Color::WHITE),
-                    TrackKind::Audio => Pair::new(crate::theme::AUDIO_CLIP, Color::WHITE),
-                };
+                let pair = Pair::new(track_color(track.kind), Color::WHITE);
                 for (start, item) in track.placed() {
                     let Item::Clip(clip) = item else {
                         continue;
@@ -1387,19 +1492,11 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     // A clip that plays another project stands out; one whose project could not
                     // be loaded is marked as a problem.
                     let nested = clip.media.is_project();
-                    let pair = match (nested, &clip.media.project) {
-                        (false, _) if clip.media.title.as_ref().is_some_and(|title| title.plate.is_some()) => {
-                            Pair::new(SHAPE_CLIP, Color::BLACK)
-                        }
-                        (false, _) if clip.media.title.is_some() => {
-                            Pair::new(TEXT_CLIP, Color::BLACK)
-                        }
-                        (false, _) => pair,
-                        (true, Some(_)) if clip.media.is_inside() => {
-                            Pair::new(INSIDE_CLIP, Color::WHITE)
-                        }
-                        (true, Some(_)) => Pair::new(NESTED_CLIP, Color::WHITE),
-                        (true, None) => palette.danger.base,
+                    let pair = match own_color(clip) {
+                        _ if nested && clip.media.project.is_none() => palette.danger.base,
+                        Some(color) if nested => Pair::new(color, Color::WHITE),
+                        Some(color) => Pair::new(color, Color::BLACK),
+                        None => pair,
                     };
                     renderer.fill_quad(
                         renderer::Quad {
@@ -1613,6 +1710,37 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
             }
         });
 
+        // What is held where there is no room for it: over the clips in its way, their names too.
+        if !state.ghosts.is_empty() {
+            renderer.with_layer(below_ruler, |renderer| {
+                for ghost in &state.ghosts {
+                    let (left, right) = (view.x(ghost.start as f32), view.x((ghost.start + ghost.duration) as f32));
+                    // Counted as shown: a sound brought in may add a track on top.
+                    let lane = (self.shown.tracks().len() - 1).saturating_sub(ghost.track);
+                    let area = Rectangle::new(
+                        Point::new(bounds.x + left, bounds.y + self.lane_top(lane)),
+                        Size::new((right - left - 1.0).max(2.0), LANE_HEIGHT),
+                    );
+                    let Some(visible) = area.intersection(&below_ruler) else {
+                        continue;
+                    };
+                    renderer.fill_quad(
+                        renderer::Quad {
+                            bounds: area,
+                            border: Border { color: Color { a: 0.7, ..ink }, width: 2.0, radius: 0.0.into() },
+                            ..renderer::Quad::default()
+                        },
+                        Color { a: 0.65, ..ghost.color },
+                    );
+                    if visible.width >= GHOST_WORDS_WIDTH {
+                        let position = Point::new(visible.x + 8.0, area.y + LANE_HEIGHT * 0.3);
+                        let words = "Can't go here".to_string();
+                        fill_label(renderer, words, position, Color::WHITE, visible, text::Shaping::Basic);
+                    }
+                }
+            });
+        }
+
         // In a layer of its own, or the clips' names would be drawn over it.
         renderer.with_layer(bounds, |renderer| {
             // The rectangle being drawn to select clips.
@@ -1692,6 +1820,24 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
 impl<'a, Message: 'a> From<TimelinePanel<'a, Message>> for Element<'a, Message> {
     fn from(panel: TimelinePanel<'a, Message>) -> Self {
         Element::new(panel)
+    }
+}
+
+/// The colour of clips of a track of this kind that have none of their own.
+fn track_color(kind: TrackKind) -> Color {
+    match kind {
+        TrackKind::Video => crate::theme::VIDEO_CLIP,
+        TrackKind::Audio => crate::theme::AUDIO_CLIP,
+    }
+}
+
+/// The colour of a clip that is told apart from its track's: words, shapes, other projects.
+fn own_color(clip: &Clip) -> Option<Color> {
+    match &clip.media.title {
+        Some(title) if title.plate.is_some() => Some(SHAPE_CLIP),
+        Some(_) => Some(TEXT_CLIP),
+        None if clip.media.is_inside() => Some(INSIDE_CLIP),
+        None => clip.media.is_project().then_some(NESTED_CLIP),
     }
 }
 
@@ -2233,6 +2379,32 @@ mod tests {
     }
 
     #[test]
+    fn a_clip_with_no_room_where_it_is_held_leaves_a_ghost_there() {
+        let (mut timeline, ids) = project();
+        // Above the overlay's clip at 400 to 450, others: too close for 100 frames between.
+        let media = Arc::new(Media::from_path(Path::new("/clips/a.mp4"), RATE, 1000));
+        for at in [500, 580, 660] {
+            let clip = NewClip { name: "b".into(), media: media.clone(), source_start: 0, duration: 30 };
+            timeline.apply(&Edit::Place { track: 1, at, clip, mode: Placement::Overwrite }).unwrap();
+        }
+        let held = |x: f32, track: usize| {
+            let panel = panel(&timeline, 0);
+            let point = Point::new(x, lane_y(&timeline, track));
+            let (edit, _) = panel.relocate(PLAIN, ids[0], 0.0, point);
+            let ghosts = panel.ghosts(PLAIN, ids[0], 0.0, point, edit.as_ref());
+            (edit, ghosts.iter().map(|ghost| (ghost.track, ghost.start, ghost.duration)).collect::<Vec<_>>())
+        };
+        // Held over them it goes past them all, without crossfading into the last one.
+        let (edit, ghosts) = held(560.0, 1);
+        assert!(matches!(edit, Some(Edit::Move { track: 1, at: 690, .. })), "{edit:?}");
+        assert_eq!(ghosts, [(1, 560, 100)]);
+        // Where there is room, or nearly, there is none; nor on a magnetic track.
+        assert_eq!(held(200.0, 1).1, []);
+        assert_eq!(held(315.0, 1).1, []);
+        assert_eq!(held(250.0, MAIN_TRACK).1, []);
+    }
+
+    #[test]
     fn selected_clips_are_dragged_together() {
         let (mut timeline, ids) = project();
         timeline.apply(&Edit::SetMagnetic { track: MAIN_TRACK, magnetic: false }).unwrap();
@@ -2286,6 +2458,22 @@ mod tests {
         assert_eq!(placed(&asset(false), 103.0, 1), (1, 100, 2));
         // Sound goes on an audio track, a new one here.
         assert_eq!(placed(&asset(true), 200.0, MAIN_TRACK), (2, 200, 3));
+
+        // Held where it cannot go, it leaves a ghost there.
+        let ghost = |asset: &Asset, x: f32, y: f32| {
+            let (panel, point) = (panel(&timeline, 0), Point::new(x, y));
+            let (edit, _) = panel.bring(PLAIN, asset, point);
+            let ghost = panel.asset_ghost(PLAIN, asset, point, edit.as_ref());
+            ghost.map(|ghost| (ghost.track, ghost.start, ghost.duration))
+        };
+        let (main, over) = (lane_y(&timeline, MAIN_TRACK), lane_y(&timeline, 1));
+        assert_eq!(ghost(&asset(true), 200.0, main), Some((MAIN_TRACK, 200, 40)));
+        assert_eq!(ghost(&asset(false), 200.0, over), None);
+        assert_eq!(ghost(&asset(false), 40.0, main), None);
+        let long = Asset::new(Arc::new(Media::from_path(Path::new("C:/new.mp4"), timeline.rate(), 100)), false);
+        assert_eq!(ghost(&long, 380.0, over), Some((1, 380, 100)));
+        // Over no track, there is nowhere to draw it.
+        assert_eq!(ghost(&asset(true), 200.0, main + 2.0 * LANE_STEP), None);
     }
 
     /// How long a drag of a thousand clips takes to work out: for a look, not a check.
