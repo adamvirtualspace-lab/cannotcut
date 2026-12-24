@@ -55,6 +55,10 @@ pub const DANGER: Color = Color::from_rgb8(0xe0, 0x4b, 0x4f);
 pub const ON_DANGER: Color = Color::from_rgb8(0x1f, 0x08, 0x09);
 /// The timeline under its lanes, and its ruler.
 pub const TRACKS: Color = Color::from_rgb8(0x6a, 0x6a, 0x75);
+/// The timeline's ruler: halfway from near black to the panels beside it, for its times to
+/// stand out, and outlined to be clicked.
+pub const RULER: Color = Color::from_rgb8(0x1d, 0x1d, 0x24);
+pub const RULER_OUTLINE: Color = Color::from_rgba(1.0, 1.0, 1.0, 0.25);
 /// Video clips on the timeline.
 pub const VIDEO_CLIP: Color = Color::from_rgb8(0x2a, 0x7d, 0xb8);
 /// Audio clips on the timeline.

@@ -931,6 +931,19 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
             );
 
             // The ruler: a labelled tick every step, smaller ones in between.
+            renderer.fill_quad(
+                renderer::Quad {
+                    bounds: Rectangle { height: RULER_HEIGHT, ..bounds },
+                    border: Border {
+                        color: crate::theme::RULER_OUTLINE,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..renderer::Quad::default()
+                },
+                crate::theme::RULER,
+            );
+            let (bright, soft) = (Color { a: 0.95, ..ink }, Color { a: 0.7, ..ink });
             let step = tick_step(view.scale, rate);
             let parts = if step % 5 == 0 { 5 } else { step.min(2) };
             let minor = step / parts;
@@ -947,12 +960,12 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         ),
                         ..renderer::Quad::default()
                     },
-                    faint,
+                    if labelled { bright } else { soft },
                 );
                 if labelled {
                     let position = Point::new(x + 4.0, bounds.y + RULER_HEIGHT * 0.4);
                     let label = tick_label(frame, step, rate);
-                    fill_label(renderer, label, position, faint, bounds, text::Shaping::Basic);
+                    fill_label(renderer, label, position, bright, bounds, text::Shaping::Basic);
                 }
                 frame += minor;
             }
