@@ -46,6 +46,29 @@ pub fn title_distances(title: &Title, alpha: &[u8], width: usize, height: usize)
     field
 }
 
+/// How much of a picture of `size` the words of `title` at rest take up, each way from its
+/// middle, with a little room round them: what is taken hold of to move them. All of it is 1.
+pub fn title_content(title: &Title, size: (u32, u32)) -> [f32; 2] {
+    /// Tall enough to tell where the words are.
+    const HEIGHT: u32 = 360;
+    /// The room round them, as a share of half the picture's height.
+    const ROOM: f32 = 0.03;
+    /// What there is of a title with nothing to see, to take hold of.
+    const NOTHING: [f32; 4] = [-0.1, -0.05, 0.1, 0.05];
+    if let Some(plate) = &title.plate {
+        return [plate.width, plate.height];
+    }
+    let aspect = size.0.max(1) as f32 / size.1.max(1) as f32;
+    let opaque = Title { color: [255; 4], ..title.clone() };
+    let drawn = draw_title(&opaque, ((HEIGHT as f32 * aspect).round() as u32, HEIGHT));
+    let found = crate::shape::content_box(&drawn.alpha, drawn.width as usize, drawn.height as usize);
+    let [left, bottom, right, top] = found.unwrap_or(NOTHING);
+    [
+        (right.max(-left) + ROOM / aspect).min(1.0),
+        (top.max(-bottom) + ROOM).min(1.0),
+    ]
+}
+
 /// A shape's cover, from its distances: its edge is a pixel wide.
 fn draw_plate(title: &Title, width: usize, height: usize) -> Vec<f32> {
     let mut cover = title_distances(title, &[], width, height);
@@ -599,6 +622,26 @@ mod tests {
             let at = 90 * 320 + x;
             assert!((known[at] - worked[at]).abs() < 0.51, "{x}: {} {}", known[at], worked[at]);
         }
+    }
+
+    #[test]
+    fn words_are_taken_hold_of_where_they_are() {
+        let content = |text: &str| title_content(&Title::new(text), (1920, 1080));
+        let [wide, high] = content("and the last");
+        assert!((0.1..0.6).contains(&wide) && (0.05..0.25).contains(&high), "{wide} {high}");
+        // More words, more room; more lines, taller.
+        assert!(content("and the last time")[0] > wide);
+        assert!(content("and\nthe last")[1] > high && content("and\nthe last")[0] < wide);
+        // Words nobody sees can still be taken hold of.
+        let faint = Title { color: [255, 255, 255, 0], ..Title::new("and the last") };
+        assert_eq!(title_content(&faint, (1920, 1080)), [wide, high]);
+        assert!(content("")[0] > 0.05);
+        // All the letters are in it.
+        let title = Title::new("gypsy Quay");
+        let [wide, high] = title_content(&title, (640, 360));
+        let alpha = draw_title(&title, (640, 360)).alpha;
+        let [left, bottom, right, top] = crate::shape::content_box(&alpha, 640, 360).unwrap();
+        assert!(left >= -wide && right <= wide && bottom >= -high && top <= high);
     }
 
     #[test]

@@ -1199,6 +1199,9 @@ struct App {
     typing: Option<ClipId>,
     /// The words box of the selected text clip, kept with its cursor between frames.
     title_editor: Option<(ClipId, text_editor::Content)>,
+    /// How much of the frame's shape the words of titles take up ([`cannotcut_export::title_content`]),
+    /// the one used last at the end.
+    title_contents: Vec<(Title, (u32, u32), [f32; 2])>,
     /// The faces installed on this computer, to pick a text clip's from; empty until listed.
     installed_fonts: combo_box::State<String>,
     /// Titles drawn for the viewer, at the size they were drawn; the one used last at the end.
@@ -1394,6 +1397,9 @@ struct Shown {
     exact: bool,
     hardware: bool,
     size: (u32, u32),
+    /// How much of it there is something in, each way from its middle: the words of a title, a
+    /// shape's box, all of any other picture.
+    content: [f32; 2],
 }
 
 /// One of the pictures at the playhead: a clip on a video track, or one inside a nested
@@ -1522,6 +1528,7 @@ impl App {
             speed_drag: None,
             typing: None,
             title_editor: None,
+            title_contents: Vec::new(),
             installed_fonts: combo_box::State::new(Vec::new()),
             titles: Vec::new(),
             posed_title: None,
@@ -4384,6 +4391,7 @@ impl App {
                     exact: true,
                     hardware: info.hardware,
                     size: info.size,
+                    content: [1.0, 1.0],
                 };
                 let place = playback.ready.partition_point(|(at, ..)| *at <= frame);
                 playback.ready.insert(place, (frame, key, generation, shown));
@@ -4434,6 +4442,7 @@ impl App {
             exact: info.exact,
             hardware: info.hardware,
             size: info.size,
+            content: [1.0, 1.0],
         });
     }
 
@@ -4525,12 +4534,25 @@ impl App {
         Some(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) })
     }
 
-    /// How much of a clip's picture there is something in, each way from its middle: see
+    /// How much of a frame of `size` the words or shape of `title` take up: see
     /// [`gizmo::Gizmo::content`].
-    fn content_of(&self, clip: ClipId) -> [f32; 2] {
-        let found = self.history.timeline().clip(clip);
-        let plate = found.and_then(|(_, clip, _)| clip.media.title.as_ref()?.plate);
-        plate.map_or([1.0, 1.0], |plate| [plate.width, plate.height])
+    fn title_content(&mut self, title: &Title, size: (u32, u32)) -> [f32; 2] {
+        // Whatever their colour.
+        let title = Title { color: [255; 4], ..title.clone() };
+        let place = self.title_contents.iter().position(|(kept, at, _)| *at == size && *kept == title);
+        let entry = match place {
+            Some(place) => self.title_contents.remove(place),
+            None => {
+                let content = cannotcut_export::title_content(&title, size);
+                (title, size, content)
+            }
+        };
+        let content = entry.2;
+        self.title_contents.push(entry);
+        if self.title_contents.len() > DRAWN_TITLES {
+            self.title_contents.remove(0);
+        }
+        content
     }
 
     /// The edit that puts keyframes of `properties` at the playhead on the selected clip,
@@ -5075,7 +5097,7 @@ impl App {
     fn picture_at(&self, at: [f32; 2]) -> Option<ClipId> {
         self.layers.iter().rev().find_map(|layer| {
             let clip = *layer.key.first()?;
-            let placement = gizmo::part_of(self.layer_placement(layer)?, self.content_of(clip));
+            let placement = gizmo::part_of(self.layer_placement(layer)?, layer.shown.as_ref()?.content);
             let [x, y] = gizmo::on_picture(&placement, at)?;
             (x.abs() <= 1.0 && y.abs() <= 1.0).then_some(clip)
         })
@@ -5093,16 +5115,16 @@ impl App {
             .iter()
             .filter(|over| over.key.first() != Some(&clip.id))
             .filter_map(|over| {
-                let content = self.content_of(*over.key.first()?);
-                Some(gizmo::part_of(self.layer_placement(over)?, content))
+                Some(gizmo::part_of(self.layer_placement(over)?, over.shown.as_ref()?.content))
             })
             .collect();
         let frame = self.frame_shape();
-        let picture = if layer.key.len() == 1 {
-            layer.shown.as_ref()?.size
+        let (picture, content) = if layer.key.len() == 1 {
+            let shown = layer.shown.as_ref()?;
+            (shown.size, shown.content)
         } else {
             // A nested project is placed whole, as a picture the shape of the frame.
-            frame
+            (frame, [1.0, 1.0])
         };
         let transform = self
             .transform_drag
@@ -5113,7 +5135,7 @@ impl App {
             view: self.frame_view,
             picture,
             transform,
-            content: self.content_of(clip.id),
+            content,
             apart: clip.media.title.as_ref().is_some_and(|title| title.plate.is_some()),
             handles: true,
             above,
@@ -5293,7 +5315,14 @@ impl App {
     /// The selected clip's title drawn for the viewer, as big as the frame is shown at most;
     /// as `pose` has it when its animators move it. Words that are `styled` need their distance
     /// field, which still words always have.
-    fn title_shown(
+    fn title_shown(&mut self, title: &Title, pose: Option<&cannotcut_timeline::Pose>, styled: bool) -> Shown {
+        let shown = self.title_drawn(title, pose, styled);
+        let content = self.title_content(title, shown.size);
+        Shown { content, ..shown }
+    }
+
+    /// [`title_shown`](Self::title_shown), but for how much of it the words take up.
+    fn title_drawn(
         &mut self,
         title: &Title,
         pose: Option<&cannotcut_timeline::Pose>,
@@ -5316,6 +5345,7 @@ impl App {
                 order: 0,
                 exact: true,
                 hardware: false,
+                content: [1.0, 1.0],
             };
         }
         // The same words in another colour are drawn already.
@@ -5354,6 +5384,7 @@ impl App {
                 order: 0,
                 exact: true,
                 hardware: false,
+                content: [1.0, 1.0],
             };
         }
         let near = self.titles.iter().position(|(drawn, drawn_size, _)| recolored(drawn) && *drawn_size == size);
@@ -5398,6 +5429,7 @@ impl App {
             order: 0,
             exact: true,
             hardware: false,
+            content: [1.0, 1.0],
         }
     }
 

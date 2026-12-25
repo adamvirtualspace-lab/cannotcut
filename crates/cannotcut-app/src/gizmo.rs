@@ -694,6 +694,39 @@ mod tests {
     }
 
     #[test]
+    fn words_are_taken_hold_of_and_what_is_beside_them_is_not() {
+        let title = cannotcut_timeline::Title::new("and the last");
+        let lower = Transform { y: 0.25, ..Transform::IDENTITY };
+        let words = |handles, above| Gizmo {
+            frame: FRAME,
+            view: FrameView::FIT,
+            picture: FRAME,
+            transform: lower,
+            content: cannotcut_export::title_content(&title, FRAME),
+            apart: false,
+            handles,
+            above,
+        };
+        let size = Size::new(960.0, 540.0);
+        let area = FrameView::FIT.area(size, FRAME);
+        let selected = words(true, Vec::new());
+        let grip = |x, y| selected.grip(area, size, Point::new(x, y));
+        assert_eq!(grip(470.0, 405.0), Some(Grip::Move));
+        // The middle of the frame, over them, and far to their side: whatever is there is chosen.
+        for (x, y) in [(480.0, 270.0), (100.0, 405.0), (480.0, 520.0), (20.0, 20.0)] {
+            assert_eq!(grip(x, y), None, "{x}, {y}");
+        }
+        // A clip under them is taken hold of beside them, but not through them.
+        let under = Gizmo {
+            transform: Transform::IDENTITY,
+            content: [1.0, 1.0],
+            ..words(true, vec![selected.placement()])
+        };
+        assert_eq!(under.grip(area, size, Point::new(200.0, 405.0)), Some(Grip::Move));
+        assert_eq!(under.grip(area, size, Point::new(470.0, 405.0)), None);
+    }
+
+    #[test]
     fn moving_follows_the_pointer() {
         let moved = drag(Transform::IDENTITY, Grip::Move, [0.0, 0.0], [0.5, 0.5]);
         // Half the frame's half width right is a quarter of its width; up is negative y.
