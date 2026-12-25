@@ -49,7 +49,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Animate any of those with keyframes, each on its own
 - Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
-- Add boxes and circles in any colour, each corner as round as you like, to cover something or as a background
+- Add boxes and circles, by a click or by dragging them onto the picture or a track, in any colour, each corner as round as you like, to cover something or as a background
 - Pick colours for text, shapes, shadows and outlines on a colour wheel, by RGB values, or with an eyedropper from the picture
 - Add text titles that wrap by themselves, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
 - Set text in any font installed on your PC; arrows, ticks and other symbols a font lacks come from one that has them

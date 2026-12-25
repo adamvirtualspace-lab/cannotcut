@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use cannotcut_media::Waveform;
 use cannotcut_timeline::{
-    Asset, Clip, ClipId, Edge, Edit, Item, Lifted, NewClip, Placement, Rate, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
+    Asset, Clip, ClipId, Edge, Edit, Item, Lifted, NewClip, Placement, Plate, Rate, Title, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
 };
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, text};
@@ -44,6 +44,8 @@ const PAN_SPEED: f32 = 500.0;
 const MOST_PAN_SPEED: f32 = 4000.0;
 /// How near a cut a transition can be dropped to go on it, when not on the clip coming in.
 const CUT_REACH: f32 = 14.0;
+/// How long a shape lasts when it is put in, in seconds.
+pub const SHAPE_SECONDS: f64 = 3.0;
 /// How long a transition dropped on a cut lasts, in seconds.
 const DROPPED_TRANSITION: f64 = 0.5;
 pub const LANE_GAP: f32 = 4.0;
@@ -232,6 +234,8 @@ pub enum Carried {
     Media(Asset),
     /// A transition, by its name.
     Transition(Recipe, String),
+    /// A shape, by its name.
+    Shape(Plate, String),
 }
 
 /// Something being dragged from there.
@@ -672,24 +676,53 @@ impl<Message> TimelinePanel<'_, Message> {
         };
         let wanted = (view.frame(point.x).round() as i64).max(0);
         let found = track.and_then(|index| self.timeline.track(index));
-        let (at, mode, snapped) = match found {
+        let (at, mode, snapped) = self.landing(view, found, wanted, clip.duration);
+        let at = self.timeline.rate().rescale(at, rate);
+        (self.timeline.place_asset(asset, track, at, mode), snapped)
+    }
+
+    /// The edit that puts a shape where it is dragged to, `duration` frames long, and the frame
+    /// it snapped to: on the video track there, or where it goes by itself if there is none.
+    fn bring_shape(&self, view: View, plate: Plate, duration: i64, point: Point) -> (Option<Edit>, Option<i64>) {
+        let wanted = (view.frame(point.x).round() as i64).max(0);
+        let title = Title::shape(plate);
+        let over = self.track_at(point.y).filter(|track| {
+            self.timeline.track(*track).is_some_and(|track| track.kind == TrackKind::Video)
+        });
+        let Some(track) = over else {
+            return (Some(self.timeline.add_shape(title, wanted, duration)), None);
+        };
+        let (at, mode, snapped) = self.landing(view, self.timeline.track(track), wanted, duration);
+        let clip = NewClip::title(title, duration, self.timeline.rate());
+        let edits = vec![Edit::Place { track, at, clip, mode }];
+        (Some(Edit::Many { label: "Add shape", edits }), snapped)
+    }
+
+    /// Where something `duration` frames long brought to frame `wanted` of the track `found`
+    /// (none for a new one) goes, and the frame it snapped to.
+    fn landing(
+        &self,
+        view: View,
+        found: Option<&Track>,
+        wanted: i64,
+        duration: i64,
+    ) -> (i64, Placement, Option<i64>) {
+        match found {
             Some(found) if found.magnetic => {
                 let nearest = found.borders().min_by_key(|border| (border - wanted).abs());
                 (nearest.unwrap_or(0), Placement::Insert, None)
             }
             _ => {
                 let snap = |frame| self.snap(view, self.timeline, frame, |_, _| false);
-                let (at, snapped) = match (snap(wanted), snap(wanted + clip.duration)) {
+                let (at, snapped) = match (snap(wanted), snap(wanted + duration)) {
                     (Some(to), _) => (to, Some(to)),
-                    (None, Some(to)) if to >= clip.duration => (to - clip.duration, Some(to)),
+                    (None, Some(to)) if to >= duration => (to - duration, Some(to)),
                     _ => (wanted, None),
                 };
-                let free = found.map_or(at, |found| found.free_start(at, clip.duration));
+                let free = found.map_or(at, |found| found.free_start(at, duration));
                 (free, Placement::Overwrite, snapped.filter(|_| free == at))
             }
-        };
-        let at = self.timeline.rate().rescale(at, rate);
-        (self.timeline.place_asset(asset, track, at, mode), snapped)
+        }
     }
 
     /// The clips held as they are dragged to `point`, where they are held: those that go
@@ -737,9 +770,10 @@ impl<Message> TimelinePanel<'_, Message> {
         if elsewhere { vec![ghost(to, wanted, clip, kind(from))] } else { Vec::new() }
     }
 
-    /// `asset` where it is dragged to, when `edit` puts it elsewhere: for want of room there, or
-    /// as the track takes no such media.
-    fn asset_ghost(&self, view: View, asset: &Asset, point: Point, edit: Option<&Edit>) -> Option<Ghost> {
+    /// What is brought in, in its `color`, where it is dragged to, when `edit` puts it elsewhere:
+    /// for want of room there, or as the track takes no such thing. `own` is the rate the edit
+    /// counts frames at.
+    fn brought_ghost(&self, view: View, own: Rate, color: Color, point: Point, edit: Option<&Edit>) -> Option<Ghost> {
         let over = self.track_at(point.y)?;
         let Some(Edit::Many { edits, .. }) = edit else {
             return None;
@@ -749,12 +783,11 @@ impl<Message> TimelinePanel<'_, Message> {
             _ => None,
         })?;
         // The first video can change the rate, which its place is then given in.
-        let (own, rate) = (self.timeline.rate_with(asset), self.timeline.rate());
+        let rate = self.timeline.rate();
         let (at, duration) = (own.rescale(at, rate), own.rescale(clip.duration, rate));
         let start = (view.frame(point.x).round() as i64).max(0);
         let far = (at - start).abs() as f32 * view.scale > GHOST_DISTANCE;
         let elsewhere = track != over || (!self.magnetic(over) && far);
-        let color = track_color(asset.track_kind());
         elsewhere.then_some(Ghost { track: over, start, duration, color })
     }
 
@@ -1314,6 +1347,10 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                             let view = self.view(bounds.width);
                             match bringing.what {
                                 Carried::Media(asset) => self.bring(view, asset, inside(bringing.at)),
+                                Carried::Shape(plate, _) => {
+                                    let length = SHAPE_SECONDS * self.timeline.rate().as_f64();
+                                    self.bring_shape(view, *plate, length.round() as i64, inside(bringing.at))
+                                }
                                 Carried::Transition(recipe, _) => {
                                     (self.dress(view, *recipe, inside(bringing.at)), None)
                                 }
@@ -1321,12 +1358,17 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         } else {
                             (None, None)
                         };
-                        let ghost = match bringing.what {
-                            Carried::Media(asset) if !bringing.dropped => {
-                                self.asset_ghost(self.view(bounds.width), asset, inside(bringing.at), edit.as_ref())
+                        let looks = match bringing.what {
+                            Carried::Media(asset) => {
+                                Some((self.timeline.rate_with(asset), track_color(asset.track_kind())))
                             }
-                            _ => None,
+                            Carried::Shape(..) => Some((self.timeline.rate(), SHAPE_CLIP)),
+                            Carried::Transition(..) => None,
                         };
+                        let ghost = looks.filter(|_| !bringing.dropped).and_then(|(own, color)| {
+                            let view = self.view(bounds.width);
+                            self.brought_ghost(view, own, color, inside(bringing.at), edit.as_ref())
+                        });
                         let ghosts: Vec<Ghost> = ghost.into_iter().collect();
                         if ghosts != state.ghosts {
                             state.ghosts = ghosts;
@@ -2463,7 +2505,8 @@ mod tests {
         let ghost = |asset: &Asset, x: f32, y: f32| {
             let (panel, point) = (panel(&timeline, 0), Point::new(x, y));
             let (edit, _) = panel.bring(PLAIN, asset, point);
-            let ghost = panel.asset_ghost(PLAIN, asset, point, edit.as_ref());
+            let color = track_color(asset.track_kind());
+            let ghost = panel.brought_ghost(PLAIN, timeline.rate_with(asset), color, point, edit.as_ref());
             ghost.map(|ghost| (ghost.track, ghost.start, ghost.duration))
         };
         let (main, over) = (lane_y(&timeline, MAIN_TRACK), lane_y(&timeline, 1));
@@ -2474,6 +2517,26 @@ mod tests {
         assert_eq!(ghost(&long, 380.0, over), Some((1, 380, 100)));
         // Over no track, there is nowhere to draw it.
         assert_eq!(ghost(&asset(true), 200.0, main + 2.0 * LANE_STEP), None);
+    }
+
+    #[test]
+    fn a_shape_dragged_in_goes_on_the_track_it_is_let_go_on() {
+        let (timeline, _) = project();
+        let plate = Plate { width: 0.5, height: 0.3, round: [0.0; 4] };
+        let placed = |x: f32, y: f32| {
+            let edit = panel(&timeline, 0).bring_shape(PLAIN, plate, 90, Point::new(x, y)).0.unwrap();
+            let mut edited = timeline.clone();
+            let id = edited.apply(&edit).unwrap().unwrap();
+            let (track, clip, start) = edited.clip(id).unwrap();
+            assert_eq!((clip.duration, clip.media.title.as_ref().unwrap().plate), (90, Some(plate)));
+            (track, start, edited.tracks().len())
+        };
+        assert_eq!(placed(200.0, lane_y(&timeline, 1)), (1, 200, 2));
+        // Clear of the clip there, from 400 to 450; and in between two on the magnetic one.
+        assert_eq!(placed(380.0, lane_y(&timeline, 1)), (1, 310, 2));
+        assert_eq!(placed(120.0, lane_y(&timeline, MAIN_TRACK)), (MAIN_TRACK, 100, 2));
+        // Below the tracks, where the button would put it.
+        assert_eq!(placed(200.0, lane_y(&timeline, MAIN_TRACK) + LANE_STEP), (1, 200, 2));
     }
 
     /// How long a drag of a thousand clips takes to work out: for a look, not a check.

@@ -870,6 +870,20 @@ impl App {
         } else {
             picture.into()
         };
+        // A shape dragged over it, where it would go.
+        let dragged = self.asset_drag.as_ref().filter(|drag| drag.moving && !drag.dropped);
+        let dropping = dragged.and_then(|drag| match drag.what {
+            Carried::Shape(plate, _) => Some(canvas(crate::shape_drop::ShapeDrop {
+                plate,
+                at: drag.at_viewer,
+                frame: self.frame_shape(),
+                view: self.frame_view,
+                told: drag.over_frame,
+            })),
+            _ => None,
+        });
+        let dropping = dropping.map(|dropping| dropping.width(Fill).height(Fill));
+        let picture = Stack::new().push(picture).push(dropping).width(Fill).height(Fill);
         let mut picture: Element<'_, Message> =
             sensor(picture).on_resize(Message::ViewerResized).into();
         if self.viewer.is_none() {
@@ -1159,7 +1173,7 @@ impl App {
         }
         let words = match &drag.what {
             Carried::Media(asset) => self.dragged_words(asset),
-            Carried::Transition(_, name) => name.clone(),
+            Carried::Transition(_, name) | Carried::Shape(_, name) => name.clone(),
         };
         let label = container(ui_text(words).font(theme::small_font()))
             .padding([4, 8])
@@ -1634,7 +1648,10 @@ impl App {
     /// The Shapes tab: putting a box in at the playhead.
     fn shape_list(&self) -> Element<'_, Message> {
         let shape = |which: Icon, words: &'static str, plate: Plate| {
-            button(labelled(which, words, theme::ON_BUTTON)).on_press(Message::ShapeAdded(plate)).into()
+            button(labelled(which, words, theme::ON_BUTTON))
+                .on_down(Message::ShapeGrabbed(plate, words.to_string()))
+                .on_press(Message::ShapeAdded(plate))
+                .into()
         };
         // As wide as it is high, whatever the film's shape.
         let (wide, high) = self.frame_shape();
@@ -1649,9 +1666,9 @@ impl App {
         .spacing(8)
         .wrap()
         .vertical_spacing(8);
-        let about = "Covers something in the picture, or goes behind text. Its size, colour \
+        let about = "Click one, or drag it onto the picture or a track. Covers something in the picture, or goes behind text. Its size, colour \
             and the roundness of each corner are in Details; drag it into place in the viewer, \
-            holding Shift at a corner to keep its proportions. It goes right above the main track: move it up to cover more.";
+            holding Shift at a corner to keep its proportions. Clicked, it goes right above the main track; dropped on the picture, on top of everything.";
         column![
             shapes,
             ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),

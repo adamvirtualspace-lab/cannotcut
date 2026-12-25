@@ -25,6 +25,7 @@ mod panels;
 mod placement;
 mod title_bar;
 mod settings;
+mod shape_drop;
 mod sound_output;
 mod theme;
 mod timeline_panel;
@@ -72,7 +73,7 @@ use settings::Settings;
 use sound_output::{Outputs, SyncTest};
 use theme::{button, ui_text};
 use timeline_panel::{
-    Action, Carried, LANE_GAP, LANE_HEIGHT, NEW_TRACK_HEIGHT, PANEL_HEIGHT, RULER_HEIGHT, View, Waveforms,
+    Action, Carried, LANE_GAP, LANE_HEIGHT, NEW_TRACK_HEIGHT, PANEL_HEIGHT, RULER_HEIGHT, SHAPE_SECONDS, View, Waveforms,
     timecode_base, timeline_panel,
 };
 use viewer::{Composite, YuvPicture, renderer_probe};
@@ -530,6 +531,10 @@ enum Message {
     /// A text clip put in at the playhead, over the clips there.
     TextAdded,
     ShapeAdded(Plate),
+    /// A shape was pressed in its list: it may be dragged from there.
+    ShapeGrabbed(Plate, String),
+    /// The shape dragged is over this place of the viewer's frame, or over none.
+    ShapeOver(Option<[f32; 2]>),
     /// The selected shape, while one of its sliders is dragged: shown, not yet an edit.
     PlateChanged(Plate),
     /// The colour typed for the selected shape, as far as it is.
@@ -917,14 +922,18 @@ struct Adding {
     placed: bool,
 }
 
-/// Media or a transition being dragged from its list towards the timeline.
+/// Media, a transition or a shape being dragged from its list towards the timeline, or for a
+/// shape, the viewer.
 struct AssetDrag {
     what: Carried,
     /// The window it was taken up in, and where.
     window: window::Id,
     from: Option<iced::Point>,
-    /// Where the pointer is, in the window the timeline is in.
+    /// Where the pointer is, in the window the timeline is in, and in the viewer's.
     at: iced::Point,
+    at_viewer: iced::Point,
+    /// Where over the viewer's frame a shape is.
+    over_frame: Option<[f32; 2]>,
     /// Moved far enough to be a drag, not a click.
     moving: bool,
     /// Let go of: the timeline says next whether it was over it.
@@ -1936,11 +1945,11 @@ impl App {
     /// Follows media being dragged to `at` in `window`, which hears of the pointer outside it
     /// too while the button is down.
     fn drag_asset(&mut self, window: window::Id, at: iced::Point) {
-        let over = self.timeline_window();
-        let shift = match (self.window_at.get(&window), self.window_at.get(&over)) {
+        let shift = |over: window::Id| match (self.window_at.get(&window), self.window_at.get(&over)) {
             (Some(from), Some(to)) if window != over => *from - *to,
             _ => iced::Vector::ZERO,
         };
+        let (at_timeline, at_viewer) = (at + shift(self.timeline_window()), at + shift(self.viewer_window()));
         if let Some(drag) = &mut self.asset_drag
             && drag.window == window
             && !drag.dropped
@@ -1948,8 +1957,42 @@ impl App {
             // The press itself does not say where it was; the first move does.
             let from = *drag.from.get_or_insert(at);
             drag.moving |= from.distance(at) >= ASSET_DRAG_THRESHOLD;
-            drag.at = at + shift;
+            drag.at = at_timeline;
+            drag.at_viewer = at_viewer;
+            // Slid out over the viewer, the list makes way for it.
+            if drag.moving && matches!(drag.what, Carried::Shape(..)) {
+                self.drawer = None;
+            }
         }
+    }
+
+    /// Makes the edit that adds a shape, and selects it.
+    fn shape_added(&mut self, edit: &Edit) -> Task<Message> {
+        self.typing = None;
+        match self.history.apply(edit) {
+            Ok(created) => {
+                self.notice = None;
+                self.selected = created.into_iter().collect();
+                self.details_tab = DetailsTab::Clip;
+                self.tab_before_sound = None;
+            }
+            Err(error) => self.notice = Some(error.to_string()),
+        }
+        self.timeline_changed()
+    }
+
+    /// Adds a shape at the playhead, over everything, with its middle at `at` of the frame, in
+    /// the frame's units: one step to undo.
+    fn drop_shape(&mut self, plate: Plate, at: [f32; 2]) -> Task<Message> {
+        let timeline = self.history.timeline();
+        let length = (SHAPE_SECONDS * timeline.rate().as_f64()).round() as i64;
+        let add = timeline.add_shape_on_top(Title::shape(plate), self.playhead, length);
+        // Which clip it will be, for the same edit to place it.
+        let Ok(Some(clip)) = timeline.clone().apply(&add) else {
+            return self.shape_added(&add);
+        };
+        let place = Edit::SetTransform { clip, transform: shape_drop::placed(at) };
+        self.shape_added(&Edit::Many { label: "Add shape", edits: vec![add, place] })
     }
 
     /// Opens the project a clip plays in place of the one it sits in, which waits on the path
@@ -3211,6 +3254,7 @@ impl App {
                     if let (Some(drag), Some(edit)) = (self.asset_drag.take(), edit) {
                         return match &drag.what {
                             Carried::Media(asset) => self.place_asset(asset, &edit),
+                            Carried::Shape(..) => self.shape_added(&edit),
                             Carried::Transition(..) => {
                                 let task = self.edit(&edit);
                                 self.place_again();
@@ -3663,19 +3707,9 @@ impl App {
             Message::TextAdded => return self.add_text(),
             Message::ShapeAdded(plate) => {
                 let timeline = self.history.timeline();
-                let length = (TEXT_SECONDS * timeline.rate().as_f64()).round() as i64;
+                let length = (SHAPE_SECONDS * timeline.rate().as_f64()).round() as i64;
                 let edit = timeline.add_shape(Title::shape(plate), self.playhead, length);
-                self.typing = None;
-                match self.history.apply(&edit) {
-                    Ok(created) => {
-                        self.notice = None;
-                        self.selected = created.into_iter().collect();
-                        self.details_tab = DetailsTab::Clip;
-                        self.tab_before_sound = None;
-                    }
-                    Err(error) => self.notice = Some(error.to_string()),
-                }
-                return self.timeline_changed();
+                return self.shape_added(&edit);
             }
             Message::PlateChanged(plate) => {
                 if let Some(edit) = self.title_edit(|title| title.plate = Some(plate.within())) {
@@ -4038,6 +4072,8 @@ impl App {
                     window: self.main_window,
                     from: None,
                     at: iced::Point::ORIGIN,
+                    at_viewer: iced::Point::ORIGIN,
+                    over_frame: None,
                     moving: false,
                     dropped: false,
                 });
@@ -4049,9 +4085,29 @@ impl App {
                     window: self.main_window,
                     from: None,
                     at: iced::Point::ORIGIN,
+                    at_viewer: iced::Point::ORIGIN,
+                    over_frame: None,
                     moving: false,
                     dropped: false,
                 });
+            }
+            Message::ShapeGrabbed(plate, name) => {
+                self.folder_over = None;
+                self.asset_drag = Some(AssetDrag {
+                    what: Carried::Shape(plate, name),
+                    window: self.main_window,
+                    from: None,
+                    at: iced::Point::ORIGIN,
+                    at_viewer: iced::Point::ORIGIN,
+                    over_frame: None,
+                    moving: false,
+                    dropped: false,
+                });
+            }
+            Message::ShapeOver(over) => {
+                if let Some(drag) = &mut self.asset_drag {
+                    drag.over_frame = over;
+                }
             }
             Message::AssetDragged(window, at) => {
                 // Wherever the press was, the moves that follow come from that window.
@@ -4061,6 +4117,11 @@ impl App {
                 self.drag_asset(window, at);
             }
             Message::AssetReleased => match &mut self.asset_drag {
+                Some(AssetDrag { what: Carried::Shape(plate, _), over_frame: Some(at), .. }) => {
+                    let (plate, at) = (*plate, *at);
+                    self.asset_drag = None;
+                    return self.drop_shape(plate, at);
+                }
                 Some(drag) if drag.moving => {
                     drag.dropped = true;
                     self.asset_clicked = None;

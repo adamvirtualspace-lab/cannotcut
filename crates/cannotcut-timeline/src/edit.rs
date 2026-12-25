@@ -1127,12 +1127,27 @@ impl Timeline {
     /// there when that place is taken.
     pub fn add_shape(&self, shape: Title, at: i64, duration: i64) -> Edit {
         let track = self.main_track().map_or(1, |main| main + 1).min(self.tracks.len());
+        self.shape_on(track, track, shape, at, duration)
+    }
+
+    /// As [`add_shape`](Self::add_shape), but over everything seen: on the top video track, or a
+    /// new one over it when it is the main track, hidden, or taken there.
+    pub fn add_shape_on_top(&self, shape: Title, at: i64, duration: i64) -> Edit {
+        let top = self.tracks().rposition(|track| track.kind == TrackKind::Video);
+        let over = top.map_or(0, |top| top + 1);
+        let usable = top.filter(|top| Some(*top) != self.main_track() && self.tracks[*top].is_seen());
+        self.shape_on(usable.unwrap_or(over), over, shape, at, duration)
+    }
+
+    /// The edit that puts a shape on `track` if there is room, else on a new one at `new`.
+    fn shape_on(&self, track: usize, new: usize, shape: Title, at: i64, duration: i64) -> Edit {
         let clip = NewClip::title(shape, duration, self.rate);
         let free = self.track(track).is_some_and(|track| {
             track.kind == TrackKind::Video
                 && track.clips().all(|(start, clip)| start + clip.duration <= at || start >= at + duration)
         });
         let mut edits = Vec::new();
+        let track = if free { track } else { new };
         if !free {
             let name = "Shapes".to_string();
             edits.push(Edit::AddTrack { index: track, kind: TrackKind::Video, name });
@@ -2111,6 +2126,29 @@ mod tests {
         history.undo();
         assert_eq!(names(history.timeline()), [main.as_str(), "Over", "Under"]);
         assert_eq!(history.apply(&Edit::MoveTrack { from: 0, to: 3 }), Err(EditError::NoSuchTrack(3)));
+    }
+
+    #[test]
+    fn a_shape_put_on_top_is_over_all_that_is_seen() {
+        let mut timeline = Timeline::new("t", RATE);
+        place(&mut timeline, 0, clip(0, 300), Placement::Insert);
+        let plate = crate::Plate { width: 0.5, height: 0.5, round: [0.0; 4] };
+        // Adds one at `at` and says which track it is on, and of how many.
+        let add = |timeline: &mut Timeline, at: i64| {
+            let id = timeline.apply(&timeline.add_shape_on_top(Title::shape(plate), at, 90)).unwrap().unwrap();
+            assert_eq!(timeline.shots_at(at).last().unwrap().key, [id]);
+            (timeline.clip(id).unwrap().0, timeline.tracks().len())
+        };
+        // Never on the main track; then on the same one while there is room.
+        assert_eq!(add(&mut timeline, 0), (1, 2));
+        assert_eq!(add(&mut timeline, 100), (1, 2));
+        assert_eq!(add(&mut timeline, 50), (2, 3));
+        // A hidden track would hide it; an audio track over them all changes nothing.
+        timeline.apply(&Edit::SetHidden { track: 2, hidden: true }).unwrap();
+        let sound = Edit::AddTrack { index: 3, kind: TrackKind::Audio, name: "Sound".to_string() };
+        timeline.apply(&sound).unwrap();
+        assert_eq!(add(&mut timeline, 200), (3, 5));
+        assert_eq!(timeline.track(4).unwrap().kind, TrackKind::Audio);
     }
 
     #[test]
