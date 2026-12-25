@@ -24,7 +24,8 @@ struct Uniforms {
     // The picture's height over its width, and a pixel's width and height in texture units:
     // x, then y and z.
     picture: vec4<f32>,
-    // xy: the way a one-way shape travels, in the frame's units.
+    // xy: the way a one-way shape travels, in the frame's units. zw: where the frame's middle is
+    // in the viewer (-1 to 1 across it, y up).
     mask_travel: vec4<f32>,
     // A colour (rgb) the layer's own go towards, and how far (a).
     wash: vec4<f32>,
@@ -80,7 +81,7 @@ fn vertex(@builtin(vertex_index) index: u32) -> Corner {
         + vec2<f32>(columns.z, columns.w) * across.y
         + uniforms.offset_and_frame.xy;
     var out: Corner;
-    out.position = vec4<f32>(in_frame * uniforms.offset_and_frame.zw, 0.0, 1.0);
+    out.position = vec4<f32>(in_frame * uniforms.offset_and_frame.zw + uniforms.mask_travel.zw, 0.0, 1.0);
     out.uv = vec2<f32>((across.x + 1.0) / 2.0, (1.0 - across.y) / 2.0);
     out.in_frame = in_frame;
     return out;

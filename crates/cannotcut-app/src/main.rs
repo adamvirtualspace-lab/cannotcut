@@ -12,6 +12,7 @@ mod copies;
 mod dock;
 mod fit;
 mod frame_meter;
+mod frame_view;
 mod gizmo;
 mod grade_widgets;
 mod media_panel;
@@ -59,6 +60,7 @@ use iced::{
 use iced::widget::button::{self};
 use iced_runtime::image::{Allocation, allocate};
 use color_wheel::Ink;
+use frame_view::FrameView;
 use about::{ABOUT_SCROLL, AboutPage};
 use dock::Part;
 use fit::{Control, Fitted, button_width, fit, text_width};
@@ -348,6 +350,16 @@ enum Message {
     /// The viewer pressed away from the selected clip's handles, at this point of the frame
     /// (-1 to 1 across, y up): the picture on top there is selected.
     ViewerPressed([f32; 2]),
+    /// The viewer zoomed by this factor about a point of it.
+    ViewZoomedBy(f32, iced::Point),
+    /// Zoomed to this about its middle, 1 being the frame fitted in it.
+    ViewZoomedTo(f32),
+    /// What it shows moved by this.
+    ViewMoved(iced::Vector),
+    /// All of the frame, fitted in it.
+    ViewReset,
+    /// A pixel of the frame for each of the screen; or fitted, if it is so.
+    ViewPixels,
     AddRequested,
     FilesChosen(Vec<PathBuf>),
     /// Start an empty project in place of this one.
@@ -828,17 +840,23 @@ struct Form {
     output: Output,
     /// The viewer's area in physical pixels; pictures are scaled down to fit inside.
     max_size: (u32, u32),
+    /// How many times as large as fitted there the viewer shows the frame, in steps.
+    closer: f32,
 }
 
 impl Form {
     /// For a picture that `framing` shows larger than it fits: as sharp as it is seen there. It
     /// goes in steps, as pictures kept at another size are dropped.
-    fn showing(self, framing: &Framing) -> Self {
-        let larger = (framing.enlarged() * 2.0).ceil().clamp(2.0, 8.0) / 2.0;
+    /// Looked at from closer by while paused, all a 4K picture has to show is there; playing,
+    /// that would be too much to keep up with.
+    fn showing(self, framing: &Framing, playing: bool) -> Self {
+        let larger = (framing.enlarged() * self.closer * 2.0).ceil().clamp(2.0, 16.0) / 2.0;
+        let most = if self.closer > 1.0 && !playing { (3840, 2160) } else { (1920, 1080) };
         let side = |side: u32| (side as f32 * larger) as u32;
         let (width, height) = self.max_size;
         Self {
-            max_size: (side(width).min(width.max(1920)), side(height).min(height.max(1080))),
+            max_size: (side(width).min(width.max(most.0)), side(height).min(height.max(most.1))),
+            closer: 1.0,
             ..self
         }
     }
@@ -1185,6 +1203,8 @@ struct App {
     scale_linked: bool,
     /// Changing how round one corner of a shape is changes them all.
     corners_linked: bool,
+    /// How the viewer looks at the frame.
+    frame_view: FrameView,
     /// Which colour the wheel is open for in Details, and the colour last chosen with it.
     wheel_open: Option<Ink>,
     wheel_color: [f32; 3],
@@ -1477,6 +1497,7 @@ impl App {
             transform_drag: None,
             scale_linked: true,
             corners_linked: true,
+            frame_view: FrameView::FIT,
             wheel_open: None,
             wheel_color: [0.0, 0.0, 1.0],
             color_picking: None,
@@ -1610,6 +1631,7 @@ impl App {
             self.settings.remember_project(path);
         }
         self.selected.clear();
+        self.frame_view = FrameView::FIT;
         self.compound_dialog = false;
         self.selecting = false;
         self.preview = None;
@@ -2185,7 +2207,7 @@ impl App {
             tasks.push(task);
             let source = &mut self.sources[index];
             let generation = source.generation;
-            let request = source.request(wanted.media_frame, form.showing(&wanted.framing), playing);
+            let request = source.request(wanted.media_frame, form.showing(&wanted.framing, playing), playing);
             used.push(generation);
             self.warming.retain(|warming| *warming != generation);
             if let Some(playback) = &mut self.playback {
@@ -2270,8 +2292,8 @@ impl App {
         let after = pictures(cut);
         let before = pictures(cut - 1);
         // As they will be asked for once shown: another size would drop what is got ready here.
-        let forms: Vec<Form> = timeline.shots_at(cut).iter().map(|shot| form.showing(&shot.framing)).collect();
         let playing = self.playback.is_some();
+        let forms: Vec<Form> = timeline.shots_at(cut).iter().map(|shot| form.showing(&shot.framing, playing)).collect();
         let mut at_work = self.layers_at_work();
         let mut tasks = Vec::new();
         for ((key, frame, location), form) in after.into_iter().zip(forms) {
@@ -3105,6 +3127,36 @@ impl App {
                     return Task::none();
                 };
                 return self.number_set(key, (number / f64::from(key.factor())) as f32);
+            }
+            Message::ViewZoomedBy(by, at) => {
+                if let Some(size) = self.viewer_area {
+                    let zoom = self.frame_view.zoom * by;
+                    self.frame_view = self.frame_view.zoomed(zoom, at, size, self.frame_shape());
+                    return self.viewer_changed();
+                }
+            }
+            Message::ViewZoomedTo(zoom) => {
+                if zoom == 1.0 {
+                    return self.update(Message::ViewReset);
+                }
+                if let Some(size) = self.viewer_area {
+                    let middle = iced::Point::new(size.width / 2.0, size.height / 2.0);
+                    self.frame_view = self.frame_view.zoomed(zoom, middle, size, self.frame_shape());
+                    return self.viewer_changed();
+                }
+            }
+            Message::ViewMoved(by) => {
+                if let Some(size) = self.viewer_area {
+                    self.frame_view = self.frame_view.moved(by, size, self.frame_shape());
+                }
+            }
+            Message::ViewReset => {
+                self.frame_view = FrameView::FIT;
+                return self.viewer_changed();
+            }
+            Message::ViewPixels => {
+                let zoom = self.pixel_zoom().filter(|zoom| !self.is_pixel_zoomed(*zoom));
+                return self.update(zoom.map_or(Message::ViewReset, Message::ViewZoomedTo));
             }
             Message::ViewerPressed(at) => {
                 self.typing = None;
@@ -4120,6 +4172,7 @@ impl App {
                     }
                     _ if letter("z") && !modifiers.shift() => Some(Message::Undo),
                     _ if letter("z") || letter("y") => Some(Message::Redo),
+                    _ if letter("0") => Some(Message::ViewReset),
                     _ if letter("b") => Some(Message::Split),
                     _ if letter("c") => Some(Message::Copy),
                     _ if letter("x") => Some(Message::Cut),
@@ -4800,6 +4853,7 @@ impl App {
     fn gizmo(&self) -> gizmo::Gizmo {
         let picker = gizmo::Gizmo {
             frame: self.frame_shape(),
+            view: self.frame_view,
             picture: self.frame_shape(),
             transform: Transform::IDENTITY,
             content: [1.0, 1.0],
@@ -4995,6 +5049,7 @@ impl App {
             .map_or_else(|| clip.transform_at(offset), |(transform, _)| *transform);
         Some(gizmo::Gizmo {
             frame,
+            view: self.frame_view,
             picture,
             transform,
             content: self.content_of(clip.id),
@@ -5046,8 +5101,19 @@ impl App {
         }
         (!layers.is_empty()).then(|| Composite {
             frame: self.frame_shape(),
+            view: self.frame_view,
             layers,
         })
+    }
+
+    /// The zoom at which the viewer shows a pixel of the frame for each of the screen.
+    fn pixel_zoom(&self) -> Option<f32> {
+        let scale = self.scale_factor? * theme::ui_scale();
+        Some(FrameView::pixel_zoom(self.viewer_area?, self.frame_shape(), scale))
+    }
+
+    fn is_pixel_zoomed(&self, zoom: f32) -> bool {
+        (self.frame_view.zoom / zoom - 1.0).abs() < 0.0005
     }
 
     /// The shape of the frame the pictures are placed in: that of the film, which is the canvas
@@ -5669,6 +5735,7 @@ impl App {
                 (area.width * scale).ceil() as u32,
                 (area.height * scale).ceil() as u32,
             ),
+            closer: (self.frame_view.zoom * 2.0).ceil().clamp(2.0, 16.0) / 2.0,
         };
         if self.form == Some(form) {
             return Task::none();

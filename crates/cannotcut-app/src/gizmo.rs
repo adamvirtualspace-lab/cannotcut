@@ -2,7 +2,8 @@
 //! inside it to move it, a corner to scale it (Shift: width and height apart; for a shape the
 //! other way round, Shift keeping its proportions), a side to
 //! stretch it one way (Ctrl: slant it instead), and just outside a corner to turn it (Shift: in
-//! steps of 15 degrees). Esc gives a drag up.
+//! steps of 15 degrees). Esc gives a drag up. The wheel zooms the viewer about the pointer, and
+//! the middle button moves what it shows.
 //!
 //! A drag sends the transform it makes as it goes, as the sliders in Details do, and is one
 //! edit once let go. A press anywhere else on the viewer says where, so that the picture there
@@ -15,11 +16,15 @@ use iced::widget::canvas::{self, Frame, Path, Stroke, Text};
 use iced::{Color, Event, Point, Rectangle, Renderer, Size, Theme, Vector};
 
 use crate::Message;
+use crate::frame_view::FrameView;
 
 /// How near a handle the pointer has to be to take hold of it, in logical pixels.
 const HANDLE_REACH: f32 = 8.0;
 /// How far outside a corner turning reaches.
 const ROTATE_REACH: f32 = 28.0;
+/// How much a notch of the wheel zooms the viewer, and how many pixels of a touchpad are one.
+const WHEEL_ZOOM: f32 = 1.15;
+const WHEEL_PIXELS: f32 = 60.0;
 const CORNER_SIZE: f32 = 9.0;
 const SIDE_SIZE: f32 = 7.0;
 /// The arrows pointing out from the corners: how far out they start, and how long they are.
@@ -37,6 +42,8 @@ pub const MOST_SCALE: f32 = 10.0;
 /// picture of `picture` pixels' shape placed by `transform`.
 pub struct Gizmo {
     pub frame: (u32, u32),
+    /// Where the frame is in the viewer.
+    pub view: FrameView,
     pub picture: (u32, u32),
     pub transform: Transform,
     /// How much of the picture, from its middle, there is something in, each way: a shape's own
@@ -66,6 +73,8 @@ pub enum Grip {
 #[derive(Default)]
 pub struct State {
     drag: Option<Drag>,
+    /// Where the pointer was last while the middle button moves the view.
+    pan: Option<Point>,
     hover: Option<Grip>,
     modifiers: keyboard::Modifiers,
 }
@@ -123,7 +132,7 @@ impl canvas::Program<Message> for Gizmo {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> Option<canvas::Action<Message>> {
-        let area = frame_area(bounds.size(), self.frame);
+        let area = self.view.area(bounds.size(), self.frame);
         match event {
             Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                 state.modifiers = *modifiers;
@@ -161,6 +170,29 @@ impl canvas::Program<Message> for Gizmo {
                     moved: false,
                 });
                 Some(canvas::Action::request_redraw().and_capture())
+            }
+            Event::Mouse(mouse::Event::WheelScrolled { delta }) => {
+                let at = cursor.position_in(bounds)?;
+                let notches = match delta {
+                    mouse::ScrollDelta::Lines { y, .. } => *y,
+                    mouse::ScrollDelta::Pixels { y, .. } => y / WHEEL_PIXELS,
+                };
+                let by = WHEEL_ZOOM.powf(notches);
+                Some(canvas::Action::publish(Message::ViewZoomedBy(by, at)).and_capture())
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)) => {
+                cursor.position_in(bounds)?;
+                state.pan = cursor.position();
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Middle)) => {
+                state.pan.take()?;
+                Some(canvas::Action::request_redraw().and_capture())
+            }
+            Event::Mouse(mouse::Event::CursorMoved { .. }) if state.pan.is_some() => {
+                let now = cursor.land().position()?;
+                let before = state.pan.replace(now)?;
+                Some(canvas::Action::publish(Message::ViewMoved(now - before)).and_capture())
             }
             Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(drag) = &mut state.drag {
@@ -210,7 +242,7 @@ impl canvas::Program<Message> for Gizmo {
         if !self.handles {
             return vec![frame.into_geometry()];
         }
-        let area = frame_area(bounds.size(), self.frame);
+        let area = self.view.area(bounds.size(), self.frame);
         let placement = self.placement();
         let at = |point: [f32; 2]| to_screen(placement.apply(point), area);
         let corners = [[-1.0, 1.0], [1.0, 1.0], [1.0, -1.0], [-1.0, -1.0]];
@@ -305,14 +337,17 @@ impl canvas::Program<Message> for Gizmo {
         bounds: Rectangle,
         cursor: mouse::Cursor,
     ) -> mouse::Interaction {
+        if state.pan.is_some() {
+            return mouse::Interaction::Grabbing;
+        }
         let grip = match state.drag {
             Some(drag) => Some(drag.grip),
             None => cursor.position_in(bounds).and_then(|at| {
-                let area = frame_area(bounds.size(), self.frame);
+                let area = self.view.area(bounds.size(), self.frame);
                 self.grip(area, bounds.size(), at)
             }),
         };
-        let area = frame_area(bounds.size(), self.frame);
+        let area = self.view.area(bounds.size(), self.frame);
         let placement = self.placement();
         let on_screen = |point: [f32; 2]| to_screen(placement.apply(point), area);
         // Which way a handle goes on screen, from the middle.

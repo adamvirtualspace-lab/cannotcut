@@ -11,6 +11,7 @@ use std::cell::Cell;
 
 use super::*;
 use crate::color_wheel::Ink;
+use crate::frame_view::FrameView;
 use crate::dock::Part;
 use crate::timeline_panel::Bringing;
 use crate::number_box::{NumberKey, number_box};
@@ -1052,27 +1053,29 @@ impl App {
                 format!("{position}{length}"),
             )
         };
-        let end: Element<'_, Message> = match pops_out {
+        let small_button = |which: Icon, message: Message| {
+            button(icon(which, POP_OUT_ICON_SIZE, theme::TEXT_DIM))
+                .padding(POP_OUT_PADDING)
+                .style(theme::quiet)
+                .on_press(message)
+        };
+        let mut ends = row![].spacing(2).align_y(Center);
+        ends = ends.push(self.view_control(side));
+        match pops_out {
             Some(part) => {
-                let fill = button(icon(Icon::FullScreen, POP_OUT_ICON_SIZE, theme::TEXT_DIM))
-                    .padding(POP_OUT_PADDING)
-                    .style(theme::quiet)
-                    .on_press(Message::ViewerFullScreen);
-                let ends = row![hint(fill, "Full screen (F11)"), pop_out(part, TRANSPORT_HEIGHT)];
-                container(ends.align_y(Center)).align_right(Fill).into()
+                let fill = small_button(Icon::FullScreen, Message::ViewerFullScreen);
+                ends = ends.push(hint(fill, "Full screen (F11)")).push(pop_out(part, TRANSPORT_HEIGHT));
             }
             // Over the whole screen, the way back; in a window, its title bar has the buttons.
-            None => match self.away.iter().find(|away| away.part == Part::Viewer && away.full_screen) {
-                Some(away) => {
-                    let leave = button(icon(Icon::LeaveFullScreen, POP_OUT_ICON_SIZE, theme::TEXT_DIM))
-                        .padding(POP_OUT_PADDING)
-                        .style(theme::quiet)
-                        .on_press(Message::FullScreenToggled(away.window));
-                    container(hint(leave, "Leave full screen (Esc)")).align_right(Fill).into()
+            None => {
+                let full = self.away.iter().find(|away| away.part == Part::Viewer && away.full_screen);
+                if let Some(away) = full {
+                    let leave = small_button(Icon::LeaveFullScreen, Message::FullScreenToggled(away.window));
+                    ends = ends.push(hint(leave, "Leave full screen (Esc)"));
                 }
-                None => space().width(Fill).into(),
-            },
-        };
+            }
+        }
+        let end = container(ends).align_right(Fill);
         let bar = row![container(time).width(Fill).clip(true), buttons, end]
             .spacing(ROW_SPACING)
             .align_y(Center)
@@ -1087,6 +1090,35 @@ impl App {
                 .into(),
             None => bar.into(),
         }
+    }
+
+    /// What zooms the viewer, at the end of its play bar, where there is `room` for it: less of
+    /// it in a narrow one.
+    fn view_control(&self, room: f32) -> Option<Element<'_, Message>> {
+        if room < VIEW_BUTTONS_ROOM || matches!(self.viewer, Some(crate::ViewerPath::Cpu)) {
+            return None;
+        }
+        let place = self.frame_view.place();
+        let to = |place: f32| Message::ViewZoomedTo(FrameView::zoom_at(place));
+        let end = |which: Icon, by: f32, about: &'static str| {
+            let step = button(icon(which, POP_OUT_ICON_SIZE, theme::TEXT_DIM))
+                .padding(POP_OUT_PADDING)
+                .style(theme::quiet)
+                .on_press(to((place + by).clamp(0.0, 1.0)));
+            hint(step, about)
+        };
+        let slider = (room >= VIEW_SLIDER_ROOM).then(|| zoom_slider(VIEW_SLIDER, place, theme::PANEL, to, None));
+        let at_pixels = self.pixel_zoom().is_some_and(|zoom| self.is_pixel_zoomed(zoom));
+        let small = theme::default_text_size() * TRANSPORT_SCALE;
+        let pixels = button(ui_text("1:1").size(small).wrapping(text::Wrapping::None))
+            .padding([3, 6])
+            .style(if at_pixels { theme::on } else { theme::quiet })
+            .on_press(Message::ViewPixels);
+        let control = row![end(Icon::ZoomOut, -ZOOM_STEP, "Zoom out (mouse wheel)")]
+            .push(slider)
+            .push(end(Icon::ZoomIn, ZOOM_STEP, "Zoom in (mouse wheel; middle button moves it)"))
+            .push(hint(pixels, "Actual pixels: one of the video for each of the screen (Ctrl+0 fits it again)"));
+        Some(control.spacing(4).align_y(Center).into())
     }
 
     /// The panel left of the viewer: the media the project uses, and later text, transitions
@@ -2944,6 +2976,11 @@ fn color_swatches<'a>(ink: Ink, chosen: [u8; 3]) -> [Element<'a, Message>; TITLE
 
 /// Speeds a clip can be given with one press.
 const SPEED_PRESETS: [f64; 7] = [0.25, 0.5, 1.0, 1.5, 2.0, 4.0, 8.0];
+/// The slider that zooms the viewer, and how much room beside the play buttons it takes, with
+/// the time or without the slider.
+const VIEW_SLIDER: f32 = 90.0;
+const VIEW_SLIDER_ROOM: f32 = 290.0;
+const VIEW_BUTTONS_ROOM: f32 = 190.0;
 /// The colour wheel, across.
 const COLOR_WHEEL: f32 = 136.0;
 /// The side of a colour swatch.

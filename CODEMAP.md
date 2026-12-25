@@ -130,6 +130,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | `timeline_panel.rs` | 1670 | `TimelinePanel`: draws ruler, lanes, clips and waveforms; turns the pointer into `Action`s (`Gesture`, `Hit`, `snap`, `trim`, `relocate`, `relocate_all` for a selection (`Edit::MoveTogether`), `bring` for media dragged in, `pan` when a drag reaches an edge, `ghosts` for clips held where there is no room). `View` is the zoom; `zoom_level` / `at_zoom_level` tie it to the slider (`zoom_control` in `panels.rs`). |
 | `lane_bar.rs` | 346 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. `TrackGrips`: the handles that move tracks. |
 | `viewer.rs` / `viewer.wgsl` | 755 / 445 | The GPU viewer: `YuvPicture`, `Composite` (all layers), `Pipeline`; `renderer_probe` tells if the GPU path works. |
+| `frame_view.rs` | 150 | `FrameView`: how the viewer looks at the frame (zoom, pan, pixel for pixel); used by `Composite` and `Gizmo`. `Form::closer` asks decoders for sharper pictures when zoomed in. |
 | `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. `Gizmo::apart`: a shape's corners resize freely, and in proportion with Shift; other pictures the other way round. |
 | `number_box.rs` | 297 | Typed values with sums; `NumberKey` names each value (set in `App::number_set`). |
 | `color_wheel.rs` | 235 | `ColorWheel` (`color_controls` in `panels.rs`), `Ink`: which of a clip's colours it is for (words or shape, shadows, lines), HSV and back, and the eyedropper (`under_pointer`). |

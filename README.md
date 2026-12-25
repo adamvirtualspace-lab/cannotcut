@@ -93,6 +93,8 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 | <kbd>Ctrl</kbd>+mouse wheel | Zoom the timeline |
 | <kbd>Shift</kbd>+mouse wheel | Scroll the tracks up and down |
 | <kbd>Shift</kbd>+drag a corner in the viewer | Shapes: keep the proportions. Videos and text: stretch freely |
+| Mouse wheel / middle-button drag in the viewer | Zoom the picture / move it around |
+| <kbd>Ctrl</kbd>+<kbd>0</kbd> | Fit the picture in the viewer again |
 | <kbd>F11</kbd> | Show the viewer full screen (<kbd>Esc</kbd> to leave) |
 
 ## Let an AI agent edit

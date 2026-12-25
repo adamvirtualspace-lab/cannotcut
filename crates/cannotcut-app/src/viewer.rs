@@ -6,6 +6,7 @@ use std::fmt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::frame_view::FrameView;
 use cannotcut_media::{Colors, Matrix};
 use cannotcut_timeline::{Drawn, Framing, Plate, RGB_UNIFORMS, Reveal, shadow_offset};
 use iced::advanced::widget::Tree;
@@ -169,6 +170,8 @@ impl fmt::Debug for YuvPicture {
 #[derive(Clone, Debug)]
 pub struct Composite {
     pub frame: (u32, u32),
+    /// Where the frame is in the viewer.
+    pub view: FrameView,
     pub layers: Vec<(YuvPicture, Framing, Reveal)>,
 }
 
@@ -192,16 +195,31 @@ impl shader::Primitive for Composite {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
-        let frame_share = covered(self.frame, bounds.size());
+        let scale = viewport.scale_factor() as f32;
+        let mut area = self.view.area(bounds.size(), self.frame) * scale;
+        // Shown pixel for pixel it is put on whole ones, or each would be a blend of two.
+        if (area.width - self.frame.0 as f32).abs() < 0.5 {
+            let (left, top) = (bounds.x * scale, bounds.y * scale);
+            area = Rectangle {
+                x: (left + area.x).round() - left,
+                y: (top + area.y).round() - top,
+                width: self.frame.0 as f32,
+                height: self.frame.1 as f32,
+            };
+        }
+        let whole = Size::new((bounds.width * scale).max(1.0), (bounds.height * scale).max(1.0));
+        let frame_share = [area.width / whole.width, area.height / whole.height];
+        let frame_at = [area.center_x() / whole.width * 2.0 - 1.0, 1.0 - area.center_y() / whole.height * 2.0];
         let aspect = self.frame.0 as f32 / self.frame.1.max(1) as f32;
         // A pixel of the viewer, as a share of the frame's height there.
-        let pixel = 1.0 / (bounds.height * frame_share[1] * viewport.scale_factor()).max(1.0);
+        let pixel = 1.0 / area.height.max(1.0);
         for (slot, (picture, framing, reveal)) in self.layers.iter().enumerate() {
             let corners = framing.corners(self.frame, (picture.0.width, picture.0.height)).0;
             let size = (picture.0.width, picture.0.height);
             let field = picture.0.field.is_some() || picture.0.plate.is_some();
             let placed = Placed {
                 frame_share,
+                frame_at,
                 corners,
                 opacity: framing.opacity() * reveal.fade,
                 see_through: framing.2.see_through,
@@ -223,18 +241,13 @@ impl shader::Primitive for Composite {
         }
         pipeline.drawn = self.layers.len();
         // Pictures moved out of the frame are cut off at its edges, as they are in a film.
-        let scale = viewport.scale_factor() as f32;
-        let (width, height) = (
-            bounds.width * frame_share[0] * scale,
-            bounds.height * frame_share[1] * scale,
-        );
-        let left = bounds.x * scale + (bounds.width * scale - width) / 2.0;
-        let top = bounds.y * scale + (bounds.height * scale - height) / 2.0;
+        // And at the viewer's, where it is looked at from closer by.
+        let (left, top) = (bounds.x * scale, bounds.y * scale);
         let target = viewport.physical_size();
-        let x = left.max(0.0).floor() as u32;
-        let y = top.max(0.0).floor() as u32;
-        let right = ((left + width).ceil() as u32).min(target.width);
-        let bottom = ((top + height).ceil() as u32).min(target.height);
+        let x = (left + area.x.max(0.0)).max(0.0).floor() as u32;
+        let y = (top + area.y.max(0.0)).max(0.0).floor() as u32;
+        let right = ((left + (area.x + area.width).min(whole.width)).ceil().max(0.0) as u32).min(target.width);
+        let bottom = ((top + (area.y + area.height).min(whole.height)).ceil().max(0.0) as u32).min(target.height);
         pipeline.frame_area = (x < right && y < bottom).then_some((x, y, right - x, bottom - y));
     }
 
@@ -256,6 +269,8 @@ impl shader::Primitive for Composite {
 struct Placed {
     /// The share of the viewer the frame covers once fitted inside it.
     frame_share: [f32; 2],
+    /// Where its middle is, -1 to 1 across the viewer, y up.
+    frame_at: [f32; 2],
     /// Where the picture's corners go: a 2x2 matrix, column by column, and an offset, taking a
     /// corner from -1 to 1 across the picture to -1 to 1 across the frame (y up).
     corners: [f32; 6],
@@ -510,6 +525,7 @@ impl Pipeline {
         let (width, height) = (picture.width.max(1) as f32, picture.height.max(1) as f32);
         uniforms[40..43].copy_from_slice(&[height / width, 1.0 / width, 1.0 / height]);
         uniforms[44..46].copy_from_slice(&placed.travel);
+        uniforms[46..48].copy_from_slice(&placed.frame_at);
         uniforms[48..52].copy_from_slice(&placed.wash);
         uniforms[52..84].copy_from_slice(&placed.style);
         uniforms[84..84 + RGB_UNIFORMS].copy_from_slice(&placed.grade_rgb);
@@ -654,17 +670,6 @@ fn upload(
             depth_or_array_layers: 1,
         },
     );
-}
-
-/// The share of `bounds` a picture covers when it is scaled to fit inside without distortion.
-fn covered(picture: (u32, u32), bounds: Size) -> [f32; 2] {
-    let picture_aspect = picture.0 as f32 / picture.1.max(1) as f32;
-    let bounds_aspect = bounds.width / bounds.height.max(1.0);
-    if picture_aspect > bounds_aspect {
-        [1.0, bounds_aspect / picture_aspect]
-    } else {
-        [picture_aspect / bounds_aspect, 1.0]
-    }
 }
 
 /// The matrix taking (Y, Cb, Cr, 1), as sampled from 8-bit textures, to gamma-encoded RGB.
@@ -826,13 +831,6 @@ mod tests {
         };
         assert_close(convert(bt601, [81, 90, 240]), [1.0, 0.0, 0.0]);
     }
-
-    #[test]
-    fn pictures_are_fitted_inside_the_viewer() {
-        assert_eq!(covered((1920, 1080), Size::new(1600.0, 900.0)), [1.0, 1.0]);
-        assert_eq!(covered((1920, 1080), Size::new(1600.0, 1800.0)), [1.0, 0.5]);
-        assert_eq!(covered((1080, 1920), Size::new(1920.0, 1920.0)), [0.5625, 1.0]);
-    }
 }
 
 #[cfg(test)]
@@ -883,13 +881,50 @@ mod drawing_tests {
             let shot = timeline.shot_at(0).unwrap();
             let picture = YuvPicture::shape(SIZE, title.color, plate);
             let layers = vec![(picture, shot.framing.clone(), shot.reveal)];
-            let composite = Composite { frame: SIZE, layers };
+            let composite = Composite { frame: SIZE, view: FrameView::FIT, layers };
             let drawn = draw(&composite, &mut pipeline, &device, &queue, format);
             for (at, wanted) in wanted.iter().enumerate() {
                 // White over black: what is seen of it is its brightness.
                 let off = i32::from(drawn[at * 4]) - i32::from(*wanted);
                 let (x, y) = (at as u32 % SIZE.0, at as u32 / SIZE.0);
                 assert!(off.abs() <= 6, "{plate:?} at {x}, {y}: {} not {wanted}", drawn[at * 4]);
+            }
+        }
+    }
+
+    /// Looked at from closer by and moved, the frame goes where the handles take it to be.
+    #[test]
+    fn a_zoomed_frame_is_drawn_where_it_is_said_to_be() {
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU to try it on");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
+        let plate = Plate { width: 1.0, height: 1.0, round: [0.0; 4] };
+        let title = Title { color: [255, 255, 255, 255], ..Title::shape(plate) };
+        let mut timeline = Timeline::new("t", Rate::new(30, 1));
+        let clip = NewClip::title(title.clone(), 30, Rate::new(30, 1));
+        timeline.apply(&Edit::Place { track: 0, at: 0, clip, mode: Placement::Insert }).unwrap();
+        let shot = timeline.shot_at(0).unwrap();
+        let size = Size::new(SIZE.0 as f32, SIZE.1 as f32);
+        let by = iced::Vector::new(200.0, 90.0);
+        for zoom in [0.5, 2.0] {
+            let middle = iced::Point::new(320.0, 180.0);
+            let view = FrameView::FIT.zoomed(zoom, middle, size, SIZE).moved(by, size, SIZE);
+            let area = view.area(size, SIZE);
+            let layers = vec![(YuvPicture::shape(SIZE, title.color, plate), shot.framing.clone(), shot.reveal)];
+            let drawn = draw(&Composite { frame: SIZE, view, layers }, &mut pipeline, &device, &queue, format);
+            for (at, pixel) in drawn.chunks_exact(4).enumerate() {
+                let (x, y) = ((at as u32 % SIZE.0) as f32 + 0.5, (at as u32 / SIZE.0) as f32 + 0.5);
+                let out = [area.x - x, x - area.x - area.width, area.y - y, y - area.y - area.height];
+                let out = out.into_iter().fold(f32::MIN, f32::max);
+                // Clear of the edge, which can be blended.
+                if out.abs() > 1.5 {
+                    assert_eq!(pixel[0] > 128, out < 0.0, "zoom {zoom} at {x}, {y}");
+                }
             }
         }
     }
@@ -914,7 +949,7 @@ mod drawing_tests {
         let white = YuvPicture::words(SIZE, title.color, wanted.clone(), None);
         for (picture, ink) in [(white.clone(), [1.0, 1.0, 1.0]), (white.recolored([255, 0, 0, 255]), [1.0, 0.0, 0.0])] {
             let layers = vec![(picture, shot.framing.clone(), shot.reveal)];
-            let drawn = draw(&Composite { frame: SIZE, layers }, &mut pipeline, &device, &queue, format);
+            let drawn = draw(&Composite { frame: SIZE, view: FrameView::FIT, layers }, &mut pipeline, &device, &queue, format);
             for (pixel, wanted) in drawn.chunks_exact(4).zip(&wanted) {
                 for (channel, ink) in pixel.iter().zip(ink) {
                     assert!((f32::from(*channel) - f32::from(*wanted) * ink).abs() <= 6.0, "{pixel:?} {wanted}");
