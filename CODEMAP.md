@@ -133,6 +133,7 @@ A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`
 | `frame_view.rs` | 150 | `FrameView`: how the viewer looks at the frame (zoom, pan, pixel for pixel); used by `Composite` and `Gizmo`. `Form::closer` asks decoders for sharper pictures when zoomed in. |
 | `shape_drop.rs` | 130 | `ShapeDrop`: a shape dragged from its list over the viewer (`Carried::Shape`, `App::drop_shape`); over the tracks `TimelinePanel::bring_shape` takes it. |
 | `gizmo.rs` | 737 | Handles on the picture: move, scale, stretch, slant, turn. `Gizmo::apart`: a shape's corners resize freely, and in proportion with Shift; other pictures the other way round. |
+| `together.rs` | 175 | Several selected clips changed at once: `selected_clip` is the first, which Details shows; `App::each_selected` makes the edit for all, `with_*` carry only what changed. `sole_clip` is for what needs exactly one (handles, words, keyframes). |
 | `number_box.rs` | 297 | Typed values with sums; `NumberKey` names each value (set in `App::number_set`). |
 | `color_wheel.rs` | 235 | `ColorWheel` (`color_controls` in `panels.rs`), `Ink`: which of a clip's colours it is for (words or shape, shadows, lines), HSV and back, and the eyedropper (`under_pointer`). |
 | `grade_widgets.rs` | 349 | Curve editor and colour wheels. |

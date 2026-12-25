@@ -1203,8 +1203,7 @@ impl App {
     /// Across the top of the details panel: the selected clip's tabs, or its name.
     fn details_title(&self) -> Element<'_, Message> {
         let timeline = self.history.timeline();
-        let one_clip = self.selected.len() == 1
-            && self.selected_clip().and_then(|id| timeline.clip(id)).is_some();
+        let one_clip = self.selected_clip().and_then(|id| timeline.clip(id)).is_some();
         if one_clip {
             tab_row(DetailsTab::ALL.map(|tab| {
                 (tab.name(), tab == self.details_tab, Message::DetailsTabChosen(tab))
@@ -1223,33 +1222,39 @@ impl App {
     fn details_body(&self) -> Element<'_, Message> {
         let timeline = self.history.timeline();
         let selected = self.selected_clip().and_then(|id| timeline.clip(id));
-        match (self.selected.len(), selected) {
-            (1, Some((track, clip, start))) => match self.details_tab {
-                DetailsTab::Clip => {
-                    let video = timeline
-                        .track(track)
-                        .is_some_and(|track| track.kind == TrackKind::Video);
-                    self.clip_details(clip, start, video)
-                }
-                DetailsTab::Audio => self.clip_sound(clip, track),
-                DetailsTab::Speed => self.speed_controls(clip),
-                DetailsTab::Colour => self.grade_controls(clip),
-                DetailsTab::Style => self.style_controls(clip),
-            },
-            (0, _) => self.project_details(),
-            (count, _) => {
-                let about = column![
-                    section(format!("{count} clips selected")),
-                    ui_text("Compound makes them one clip, which can be stepped inside.")
-                        .size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font())
-                        .color(theme::TEXT_DIM),
-                    button(theme::display("Compound")).on_press(Message::CompoundOpened),
-                ]
-                .spacing(PANEL_PADDING)
-                .padding(PANEL_PADDING);
-                about.into()
+        let Some((track, clip, start)) = selected else {
+            return self.project_details();
+        };
+        let body = match self.details_tab {
+            DetailsTab::Clip => {
+                let video = timeline
+                    .track(track)
+                    .is_some_and(|track| track.kind == TrackKind::Video);
+                self.clip_details(clip, start, video)
             }
-        }
+            DetailsTab::Audio => self.clip_sound(clip, track),
+            DetailsTab::Speed => self.speed_controls(clip),
+            DetailsTab::Colour => self.grade_controls(clip),
+            DetailsTab::Style => self.style_controls(clip),
+        };
+        let count = self.selected.len();
+        let head = (count > 1).then(|| {
+            let name = clip.media.title.as_ref().map_or_else(|| clip.name.clone(), |title| title.label());
+            let compound = hint(
+                button(theme::display("Compound")).on_press(Message::CompoundOpened),
+                "Makes them one clip, which can be stepped inside",
+            );
+            column![
+                row![section(format!("{count} clips selected")), space().width(Fill), compound].align_y(Center),
+                ui_text(format!("Values are of \"{name}\". What you change is changed on all of them."))
+                    .size(theme::text_size(DETAIL_TEXT_SIZE))
+                    .font(theme::small_font())
+                    .color(theme::TEXT_DIM),
+            ]
+            .spacing(8)
+            .padding(Padding { bottom: 0.0, ..Padding::new(PANEL_PADDING) })
+        });
+        column![].push(head).push(body).into()
     }
 
     /// What the selected clip is, and, for one on a video track, where its picture sits.
@@ -1271,14 +1276,17 @@ impl App {
             .file(self.project_folder.as_deref())
             .and_then(|path| self.picture_sizes.get(&file_key(&path)))
             .map(|(width, height)| format!("{width} x {height}"));
-        let mut rows = column![
-            section(clip.name.clone()),
-            detail("File", source),
-            detail("Starts at", timecode(start, rate)),
-            detail("Length", timecode(clip.duration, rate)),
-        ]
-        .spacing(8);
-        if let Some(size) = size {
+        // What is one clip's alone is not shown for several.
+        let several = self.selected.len() > 1;
+        let mut rows = column![].spacing(8);
+        if !several {
+            rows = rows
+                .push(section(clip.name.clone()))
+                .push(detail("File", source))
+                .push(detail("Starts at", timecode(start, rate)))
+                .push(detail("Length", timecode(clip.duration, rate)));
+        }
+        if let Some(size) = size.filter(|_| !several) {
             rows = rows.push(detail("Picture", size));
         }
         let see_through = clip
@@ -1314,7 +1322,7 @@ impl App {
                 ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
             );
         }
-        if clip.media.project.is_some() {
+        if clip.media.project.is_some() && !several {
             let inside = Message::StepInside(clip.id);
             rows = rows.push(button(theme::display("Step inside")).on_press(inside));
         }
@@ -1372,7 +1380,7 @@ impl App {
             .spacing(8)
             .align_y(Center),
             Row::with_children(presets).spacing(4).wrap(),
-            detail("Length", timecode(length, rate)),
+            detail(if self.selected.len() > 1 { "Its length" } else { "Length" }, timecode(length, rate)),
             ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
         ]
         .spacing(8)
@@ -1410,6 +1418,7 @@ impl App {
                 here: clip.grade_keys.key_at(property, here).is_some(),
                 before: self.next_grade_key(property, false).is_some(),
                 after: self.next_grade_key(property, true).is_some(),
+            offered: self.selected.len() == 1,
             };
             grade_row(property, grade, keying, self.number_draft.as_ref())
         };
@@ -1844,6 +1853,8 @@ impl App {
                 .into(),
             None => ui_text(title.text.clone()).into(),
         };
+        // Each has its own.
+        let words = (self.selected.len() == 1).then(|| row![label("Words"), words].spacing(8));
         let faces = TitleFont::ALL.map(|font| {
             let lit = title.font == font;
             button(ui_text(font.name().to_string()).size(theme::text_size(DETAIL_TEXT_SIZE)))
@@ -1943,9 +1954,7 @@ impl App {
         }
         let wrap = wrap_row;
         let color = self.selected_clip().map(|clip| self.fill_controls(clip, title));
-        column![
-            section("Text".to_string()),
-            row![label("Words"), words].spacing(8),
+        let look = column![
             row![label("Face"), Row::with_children(faces).spacing(4)].spacing(8).align_y(Center),
             row![label(""), installed_row].spacing(8).align_y(Center),
             row![
@@ -1957,7 +1966,8 @@ impl App {
             .align_y(Center),
             wrap,
         ]
-        .push(color)
+        .spacing(8);
+        column![section("Text".to_string())].push(words).push(look).push(color)
         .spacing(8)
         .into()
     }
@@ -2191,6 +2201,7 @@ impl App {
                 here: clip.keyframes.key_at(property, here).is_some(),
                 before: self.next_key(Some(property), false).is_some(),
                 after: self.next_key(Some(property), true).is_some(),
+            offered: self.selected.len() == 1,
             };
             transform_row(property, label, range, step, now, shown, keying, linked, self.number_draft.as_ref())
         };
@@ -2295,6 +2306,7 @@ impl App {
             here: clip.style_keys.key_at(property, here).is_some(),
             before: self.next_style_key(property, false).is_some(),
             after: self.next_style_key(property, true).is_some(),
+            offered: self.selected.len() == 1,
         };
         let percent = |share: f32| format!("{:.0}%", share * 100.0);
         // Sizes are shares of the frame's height, shown as such to a tenth of a percent.
@@ -2566,6 +2578,7 @@ impl App {
                 here: clip.animation_keys.key_at(property, here).is_some(),
                 before: self.next_animation_key(property, false).is_some(),
                 after: self.next_animation_key(property, true).is_some(),
+            offered: self.selected.len() == 1,
             };
             let value = field.of(&animator);
             let (words, shown_value) = match field {
@@ -2608,6 +2621,7 @@ impl App {
             here: clip.volume_keys.key_at(VolumeProperty, clip.source_at(offset)).is_some(),
             before: self.next_volume_key(false).is_some(),
             after: self.next_volume_key(true).is_some(),
+            offered: self.selected.len() == 1,
         };
         let volume = self.volume_drag.unwrap_or_else(|| clip.volume_at(offset));
         rows = rows.push(volume_row(volume, keying, self.number_draft.as_ref()));
@@ -2616,12 +2630,12 @@ impl App {
         } else {
             "Click the diamond to key the volume here; key it again elsewhere to fade or dip it."
         };
-        rows = rows.push(
+        rows = rows.push(keying.offered.then(|| {
             ui_text(about)
                 .size(theme::text_size(DETAIL_TEXT_SIZE))
                 .font(theme::small_font())
-                .color(theme::TEXT_DIM),
-        );
+                .color(theme::TEXT_DIM)
+        }));
         let choices = Vocals::ALL.map(|vocals| {
             let words = match vocals {
                 Vocals::Keep => "Off",
@@ -2631,7 +2645,7 @@ impl App {
             button(ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)))
                 .padding([4, 8])
                 .style(if clip.vocals == vocals { theme::on } else { theme::quiet })
-                .on_press(Message::VocalsChosen(clip.id, vocals))
+                .on_press(Message::VocalsChosen(vocals))
                 .into()
         });
         rows = rows
@@ -2647,7 +2661,9 @@ impl App {
                 .font(theme::small_font())
                 .color(theme::TEXT_DIM),
             );
-        rows = rows.push(rule()).push(section("Track".to_string())).push(mute);
+        if self.selected.len() == 1 {
+            rows = rows.push(rule()).push(section("Track".to_string())).push(mute);
+        }
         container(rows).padding(PANEL_PADDING).into()
     }
 
@@ -3023,6 +3039,14 @@ struct Keying {
     /// It has one before the playhead, and after it, in the clip.
     before: bool,
     after: bool,
+    /// Whether to show the way to keyframes: not for several clips, which are at different
+    /// places under the playhead.
+    offered: bool,
+}
+
+/// The keyframe diamond before a number, with a word on what it does.
+fn key_diamond<'a>(keying: Keying, diamond: crate::motion::Button<'a, Message>, words: &'a str) -> Element<'a, Message> {
+    if keying.offered { hint(diamond, words) } else { space().width(KEY_BUTTON_WIDTH).into() }
 }
 
 /// A list to pick one of a way in's settings from, `now` as it is in `recipe`: picking one
@@ -3072,11 +3096,12 @@ fn animation_row<'a>(
         (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
         (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
     };
-    let diamond = hint(
+    let diamond = key_diamond(
+        keying,
         key_button(diamond, ink).on_press(Message::AnimationKeyToggled(property)),
         words,
     );
-    let steps: Element<'a, Message> = if keying.keyed {
+    let steps: Element<'a, Message> = if keying.keyed && keying.offered {
         let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
             hint(
                 key_button(which, crate::icons::ink(can))
@@ -3146,11 +3171,12 @@ fn grade_row<'a>(
         (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
         (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
     };
-    let diamond = hint(
+    let diamond = key_diamond(
+        keying,
         key_button(diamond, ink).on_press(Message::GradeKeyToggled(property)),
         words,
     );
-    let steps: Element<'a, Message> = if keying.keyed {
+    let steps: Element<'a, Message> = if keying.keyed && keying.offered {
         let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
             hint(
                 key_button(which, crate::icons::ink(can))
@@ -3247,11 +3273,12 @@ fn style_row<'a>(
         (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
         (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
     };
-    let diamond = hint(
+    let diamond = key_diamond(
+        keying,
         key_button(diamond, ink).on_press(Message::StyleKeyToggled(property)),
         words,
     );
-    let steps: Element<'a, Message> = if keying.keyed {
+    let steps: Element<'a, Message> = if keying.keyed && keying.offered {
         let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
             hint(
                 key_button(which, crate::icons::ink(can))
@@ -3294,8 +3321,8 @@ fn volume_row<'a>(volume: f32, keying: Keying, draft: Option<&(NumberKey, String
         (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
         (false, false) => (Icon::Key, theme::TEXT_DIM, "Key the volume here, to change it over time"),
     };
-    let diamond = hint(key_button(diamond, ink).on_press(Message::VolumeKeyToggled), words);
-    let steps: Element<'a, Message> = if keying.keyed {
+    let diamond = key_diamond(keying, key_button(diamond, ink).on_press(Message::VolumeKeyToggled), words);
+    let steps: Element<'a, Message> = if keying.keyed && keying.offered {
         let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
             hint(
                 key_button(which, crate::icons::ink(can))
@@ -3398,11 +3425,12 @@ fn transform_row<'a>(
         (false, true) => (Icon::Key, theme::TEXT, "Add a keyframe here"),
         (false, false) => (Icon::Key, theme::TEXT_DIM, "Key this value here, to change it over time"),
     };
-    let diamond = hint(
+    let diamond = key_diamond(
+        keying,
         key_button(diamond, ink).on_press(Message::KeyToggled(property)),
         words,
     );
-    let steps: Element<'a, Message> = if keying.keyed {
+    let steps: Element<'a, Message> = if keying.keyed && keying.offered {
         let step = |which: Icon, forward: bool, can: bool, words: &'static str| {
             hint(
                 key_button(which, crate::icons::ink(can))

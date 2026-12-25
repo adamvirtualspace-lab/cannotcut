@@ -29,6 +29,7 @@ mod shape_drop;
 mod sound_output;
 mod theme;
 mod timeline_panel;
+mod together;
 mod viewer;
 mod web_search;
 
@@ -478,7 +479,7 @@ enum Message {
     /// Take a track's pictures out of the film, or show them again.
     ToggleHidden(usize),
     /// What is heard of the selected clip's sound.
-    VocalsChosen(ClipId, Vocals),
+    VocalsChosen(Vocals),
     /// A track's clips made to keep together, or to go where they are put.
     ToggleMagnetic(usize),
     /// The volume slider of the selected clip is being dragged.
@@ -2578,7 +2579,7 @@ impl App {
     /// Keeps the words box showing the selected text clip's words: a fresh box when another
     /// clip is selected, or when its words changed other than by typing there (undo, redo).
     fn follow_title_editor(&mut self) {
-        let wanted = self.selected_clip().and_then(|id| {
+        let wanted = self.sole_clip().and_then(|id| {
             let (_, clip, _) = self.history.timeline().clip(id)?;
             Some((id, clip.media.title.as_ref()?.text.clone()))
         });
@@ -3161,8 +3162,9 @@ impl App {
             Message::Exported(event) => self.export_event(event),
             Message::Control(request) => return self.control(request),
             Message::TransparencyToggled(on) => {
-                if let Some(clip) = self.selected_clip() {
-                    let task = self.edit(&Edit::SetTransparency { clip, on });
+                let edit = self.each_selected("Transparency", |clip, _| Some(Edit::SetTransparency { clip: clip.id, on }));
+                if let Some(edit) = edit {
+                    let task = self.edit(&edit);
                     self.place_again();
                     return task;
                 }
@@ -3412,8 +3414,13 @@ impl App {
                     return self.edit(&Edit::SetMagnetic { track, magnetic });
                 }
             }
-            Message::VocalsChosen(clip, vocals) => {
-                return self.sound_edit(&Edit::SetVocals { clip, vocals });
+            Message::VocalsChosen(vocals) => {
+                let edit = self.each_selected("Vocals", |clip, _| {
+                    clip.media.title.is_none().then_some(Edit::SetVocals { clip: clip.id, vocals })
+                });
+                if let Some(edit) = edit {
+                    return self.sound_edit(&edit);
+                }
             }
             Message::ToggleMute(track) => {
                 let muted = self.history.timeline().track(track).map(|track| !track.muted);
@@ -3616,25 +3623,30 @@ impl App {
                 }
             }
             Message::TransitionChosen(recipe) => {
-                let Some((clip, ..)) = self.clip_at_playhead() else {
+                let timeline = self.history.timeline();
+                let usual = (TRANSITION_SECONDS * timeline.rate().as_f64()).round() as i64;
+                // Only pictures and crossfades have a way in.
+                let pictured = |id: ClipId| {
+                    let track = timeline.clip(id).and_then(|(track, ..)| timeline.track(track));
+                    track.is_some_and(|track| track.kind == TrackKind::Video)
+                };
+                let only = self.selected.len() == 1;
+                let edit = self.each_selected("Transition", |clip, _| {
+                    let way = clip.transition_in;
+                    (only || way.is_some() || pictured(clip.id)).then(|| Edit::SetTransition {
+                        clip: clip.id,
+                        transition: Some(Transition {
+                            recipe,
+                            duration: way.map_or(usual, |way| way.duration).clamp(1, clip.duration.max(1)),
+                            overlap: way.is_some_and(|way| way.overlap),
+                        }),
+                    })
+                });
+                let Some(edit) = edit else {
                     self.notice = Some(
                         "Select the clip a transition brings in, then pick it again".to_string(),
                     );
                     return Task::none();
-                };
-                let rate = self.history.timeline().rate().as_f64();
-                let length = clip
-                    .transition_in
-                    .map_or((TRANSITION_SECONDS * rate).round() as i64, |way| way.duration)
-                    .clamp(1, clip.duration.max(1));
-                let transition = Some(Transition {
-                    recipe,
-                    duration: length,
-                    overlap: clip.transition_in.is_some_and(|way| way.overlap),
-                });
-                let edit = Edit::SetTransition {
-                    clip: clip.id,
-                    transition,
                 };
                 let task = self.edit(&edit);
                 self.place_again();
@@ -3697,16 +3709,16 @@ impl App {
                 self.transition_drag = Some((f64::from(seconds) * rate).round().max(1.0) as i64);
             }
             Message::TransitionLengthReleased => {
-                let length = self.transition_drag.take();
-                let way = self
-                    .clip_at_playhead()
-                    .and_then(|(clip, ..)| Some((clip.id, clip.transition_in?, clip.duration)));
-                if let (Some(length), Some((clip, way, most))) = (length, way) {
-                    let transition = Some(Transition {
-                        duration: length.clamp(1, most),
-                        ..way
-                    });
-                    let task = self.edit(&Edit::SetTransition { clip, transition });
+                let Some(length) = self.transition_drag.take() else {
+                    return Task::none();
+                };
+                let edit = self.each_selected("Transition", |clip, _| {
+                    let way = clip.transition_in?;
+                    let transition = Some(Transition { duration: length.clamp(1, clip.duration), ..way });
+                    Some(Edit::SetTransition { clip: clip.id, transition })
+                });
+                if let Some(edit) = edit {
+                    let task = self.edit(&edit);
                     self.place_again();
                     return task;
                 }
@@ -3719,7 +3731,7 @@ impl App {
                 return self.shape_added(&edit);
             }
             Message::PlateChanged(plate) => {
-                if let Some(edit) = self.title_edit(|title| title.plate = Some(plate.within())) {
+                if let Some(edit) = self.plate_edit(plate.within()) {
                     let mut timeline = self.history.timeline().clone();
                     if timeline.apply(&edit).is_ok() {
                         self.title_drag = Some(edit);
@@ -3825,9 +3837,14 @@ impl App {
                 }
             }
             Message::SpeedChosen(speed) => {
-                if let Some(clip) = self.selected_clip() {
-                    let speed = speed.clamp(*SPEEDS.start(), *SPEEDS.end());
-                    let task = self.edit(&Edit::SetSpeed { clip, speed });
+                let speed = speed.clamp(*SPEEDS.start(), *SPEEDS.end());
+                // Words go at a speed only along with other words.
+                let words = self.clip_at_playhead().is_some_and(|(clip, ..)| clip.media.title.is_some());
+                let edit = self.each_that_can("Speed", |clip, _| {
+                    (words || clip.media.title.is_none()).then_some(Edit::SetSpeed { clip: clip.id, speed })
+                });
+                if let Some(edit) = edit {
+                    let task = self.edit(&edit);
                     return Task::batch([task, self.show_playhead()]);
                 }
             }
@@ -3843,8 +3860,11 @@ impl App {
                 }
             }
             Message::TitleTextChanged(text) => {
-                let typing = self.selected_clip();
-                if let Some(edit) = self.title_edit(|title| title.text = text) {
+                let typing = self.sole_clip();
+                if typing.is_none() {
+                    return Task::none();
+                }
+                if let Some(edit) = self.title_edit(|title| title.text = text.clone()) {
                     let carries_on = typing.is_some() && self.typing == typing;
                     let applied = if carries_on {
                         self.history.apply_onto_last(&edit)
@@ -3948,30 +3968,21 @@ impl App {
                 }
             }
             Message::TransitionRemoved => {
-                if let Some(clip) = self.selected_clip() {
-                    let task = self.edit(&Edit::SetTransition {
-                        clip,
-                        transition: None,
-                    });
+                let edit = self.each_selected("Transition", |clip, _| {
+                    clip.transition_in?;
+                    Some(Edit::SetTransition { clip: clip.id, transition: None })
+                });
+                if let Some(edit) = edit {
+                    let task = self.edit(&edit);
                     self.place_again();
                     return task;
                 }
             }
             Message::TransformReset => {
-                if let Some(clip) = self.selected_clip() {
-                    let reset = Edit::Many {
-                        label: "Reset transform",
-                        edits: vec![
-                            Edit::SetKeyframes {
-                                clip,
-                                keyframes: Keyframes::default(),
-                            },
-                            Edit::SetTransform {
-                                clip,
-                                transform: Transform::IDENTITY,
-                            },
-                        ],
-                    };
+                let reset = self.each_selected("Reset transform", |clip, _| {
+                    Some(placement_edit(clip.id, "Reset transform", Transform::IDENTITY, Keyframes::default()))
+                });
+                if let Some(reset) = reset {
                     let task = self.edit(&reset);
                     self.place_again();
                     return task;
@@ -4474,17 +4485,24 @@ impl App {
     /// Shows the selected words or shape as they are in the preview, the other pictures left alone: asking
     /// for them again at every step of a drag would make it stutter.
     fn title_again(&mut self) -> Task<Message> {
-        let found = self.selected_clip().and_then(|id| {
-            let place = self.layers.iter().position(|layer| layer.key == [id])?;
-            let shots = self.preview.as_ref()?.timeline.shots_at(self.playhead);
-            let shot = shots.into_iter().find(|shot| shot.key == [id])?;
-            Some((place, shot.clip.media.title.clone()?, shot.pose, shot.framing.2.is_on()))
-        });
-        let Some((place, title, pose, styled)) = found else {
-            return self.show_frame(self.playhead);
+        let shots = match &self.preview {
+            Some(preview) => preview.timeline.shots_at(self.playhead),
+            None => Vec::new(),
         };
-        let shown = self.title_shown(&title, pose.as_ref(), styled);
-        self.layers[place].shown = Some(shown);
+        let found: Vec<_> = (self.layers.iter().enumerate())
+            .filter_map(|(place, layer)| {
+                let [id] = layer.key.as_slice() else { return None };
+                let shot = shots.iter().find(|shot| shot.key == layer.key).filter(|_| self.selected.contains(id))?;
+                Some((place, shot.clip.media.title.clone()?, shot.pose.clone(), shot.framing.2.is_on()))
+            })
+            .collect();
+        if found.is_empty() {
+            return self.show_frame(self.playhead);
+        }
+        for (place, title, pose, styled) in found {
+            let shown = self.title_shown(&title, pose.as_ref(), styled);
+            self.layers[place].shown = Some(shown);
+        }
         self.place_again();
         Task::none()
     }
@@ -4499,22 +4517,11 @@ impl App {
     /// The edit that gives the selected clip `transform` at the playhead. Each number that
     /// changes goes in a keyframe there if it has keyframes, else in the clip's own transform.
     fn transform_edit(&self, transform: Transform) -> Option<Edit> {
-        let (clip, _, offset) = self.clip_at_playhead()?;
-        let now = clip.transform_at(offset);
-        let at = clip.source_at(offset);
-        let (mut own, mut keyframes) = (clip.transform, clip.keyframes.clone());
-        for property in Property::ALL {
-            let value = property.of(&transform);
-            if value == property.of(&now) {
-                continue;
-            }
-            if keyframes.is_keyed(property) {
-                keyframes.put(property, at, value);
-            } else {
-                property.set(&mut own, value);
-            }
-        }
-        Some(placement_edit(clip.id, "Transform", own, keyframes))
+        let (lead, _, offset) = self.clip_at_playhead()?;
+        let was = lead.transform_at(offset);
+        self.each_selected("Transform", |clip, offset| {
+            transform_edit_on(clip, offset, together::with_transform(&was, &transform, clip.transform_at(offset)))
+        })
     }
 
     /// The edit a drag of the selected shape's handles to `transform` makes when it changes its
@@ -4606,14 +4613,23 @@ impl App {
 
     /// Gives one of the selected clip's colours `color`: one step to undo.
     fn color_set(&mut self, ink: Ink, color: [u8; 3]) -> Task<Message> {
-        if let Some(style) = self.style_inked(ink, color) {
-            return self.update(Message::StyleSet(style));
-        }
-        let [red, green, blue] = color;
-        match self.title_edit(|title| title.color = [red, green, blue, 255]) {
-            Some(edit) => self.edit(&edit),
-            None => Task::none(),
-        }
+        // On all of them, also when the first has it already.
+        let edit = if ink == Ink::Fill {
+            let [red, green, blue] = color;
+            self.title_edit(|title| title.color = [red, green, blue, 255])
+        } else {
+            self.each_selected("Shadow and lines", |clip, offset| {
+                let mut style = clip.style_at(offset);
+                *ink.in_style(&mut style)? = color;
+                style_edit_on(clip, offset, style)
+            })
+        };
+        let Some(edit) = edit else {
+            return Task::none();
+        };
+        let task = self.edit(&edit);
+        self.place_again();
+        task
     }
 
     /// One of the selected clip's colours as it is.
@@ -4630,29 +4646,10 @@ impl App {
     /// goes in a keyframe there if it has keyframes, else in the clip's own style; the rest
     /// (what is on, colours, which way shadows follow) in the clip's own.
     fn style_edit(&self, style: Style) -> Option<Edit> {
-        let (clip, _, offset) = self.clip_at_playhead()?;
-        let now = clip.style_at(offset);
-        let at = clip.source_at(offset);
-        let mut own = style;
-        for property in StyleProperty::ALL {
-            property.set(&mut own, property.of(&clip.style));
-        }
-        let mut keyframes = clip.style_keys.clone();
-        for property in StyleProperty::ALL {
-            let value = property.of(&style);
-            if value == property.of(&now) {
-                continue;
-            }
-            if keyframes.is_keyed(property) {
-                keyframes.put(property, at, value);
-            } else {
-                property.set(&mut own, value);
-            }
-        }
-        Some(Edit::SetStyle {
-            clip: clip.id,
-            style: own,
-            keyframes,
+        let (lead, _, offset) = self.clip_at_playhead()?;
+        let was = lead.style_at(offset);
+        self.each_selected("Shadow and lines", |clip, offset| {
+            style_edit_on(clip, offset, together::with_style(&was, &style, clip.style_at(offset)))
         })
     }
 
@@ -4660,44 +4657,10 @@ impl App {
     /// that changes goes in a keyframe there if it has keyframes, else in the clip's own
     /// animators, as does the rest (which animators there are, their units, orders and curves).
     fn animation_edit(&self, animation: TextAnimation) -> Option<Edit> {
-        let (clip, _, offset) = self.clip_at_playhead()?;
-        clip.media.title.as_ref()?;
-        let now = clip.animation_at(offset);
-        let at = clip.source_at(offset);
-        let mut own = animation;
-        let mut keyframes = clip.animation_keys.clone();
-        for property in TEXT_PROPERTIES {
-            let (Some(mut made), Some(was)) = (own.get(property.slot), clip.animation.get(property.slot)) else {
-                continue;
-            };
-            // The clip's own numbers, unless changed below.
-            property.field.set(&mut made, property.field.of(&was));
-            own.set(property.slot, Some(made));
-        }
-        for property in TEXT_PROPERTIES {
-            let Some(wanted) = animation.get(property.slot) else {
-                // An animator taken away takes its keyframes with it.
-                keyframes.clear(property);
-                continue;
-            };
-            let value = property.field.of(&wanted);
-            let unchanged = now
-                .get(property.slot)
-                .is_some_and(|now| property.field.of(&now) == value);
-            if unchanged && clip.animation.get(property.slot).is_some() {
-                continue;
-            }
-            if keyframes.is_keyed(property) {
-                keyframes.put(property, at, value);
-            } else if let Some(mut made) = own.get(property.slot) {
-                property.field.set(&mut made, value);
-                own.set(property.slot, Some(made));
-            }
-        }
-        Some(Edit::SetAnimation {
-            clip: clip.id,
-            animation: own,
-            keyframes,
+        let (lead, _, offset) = self.clip_at_playhead()?;
+        let was = lead.animation_at(offset);
+        self.each_selected("Text animation", |clip, offset| {
+            animation_edit_on(clip, offset, together::with_animation(&was, &animation, clip.animation_at(offset)))
         })
     }
 
@@ -4748,39 +4711,14 @@ impl App {
     /// goes in a keyframe there if it has keyframes, else in the clip's own colour, as does
     /// what is not on a slider (the wheels' colours, the curves).
     fn grade_edit(&self, grade: cannotcut_timeline::Grade) -> Option<Edit> {
-        let (clip, _, offset) = self.clip_at_playhead()?;
-        let now = clip.grade_at(offset);
-        let at = clip.source_at(offset);
-        let mut own = grade;
-        for property in cannotcut_timeline::GRADE_PROPERTIES {
-            let setting = property.setting();
-            own = setting.set(&own, setting.get(&clip.grade));
-        }
-        let mut keyframes = clip.grade_keys.clone();
-        for property in cannotcut_timeline::GRADE_PROPERTIES {
-            let setting = property.setting();
-            let value = setting.get(&grade);
-            if value == setting.get(&now) {
-                continue;
+        let (lead, _, offset) = self.clip_at_playhead()?;
+        let was = lead.grade_at(offset);
+        self.each_selected("Colour", |clip, offset| {
+            // Words keep the colour picked for them.
+            if clip.media.title.is_some() {
+                return None;
             }
-            if keyframes.is_keyed(property) {
-                keyframes.put(property, at, value);
-            } else {
-                own = setting.set(&own, value);
-            }
-        }
-        Some(Edit::Many {
-            label: "Colour",
-            edits: vec![
-                Edit::SetGrade {
-                    clip: clip.id,
-                    grade: own,
-                },
-                Edit::SetGradeKeys {
-                    clip: clip.id,
-                    keyframes,
-                },
-            ],
+            grade_edit_on(clip, offset, together::with_grade(&was, &grade, clip.grade_at(offset)))
         })
     }
 
@@ -4835,13 +4773,17 @@ impl App {
     /// The edit that makes the selected clip as loud as `volume` at the playhead: in a keyframe
     /// there when its volume has keyframes, else throughout.
     fn volume_edit(&self, volume: f32) -> Option<Edit> {
-        let (clip, _, offset) = self.clip_at_playhead()?;
-        if !clip.volume_keys.is_keyed(VolumeProperty) {
-            return Some(Edit::SetVolume { clip: clip.id, volume });
-        }
-        let mut keyframes = clip.volume_keys.clone();
-        keyframes.put(VolumeProperty, clip.source_at(offset), volume);
-        Some(Edit::SetVolumeKeys { clip: clip.id, keyframes })
+        self.each_selected("Volume", |clip, offset| {
+            if clip.media.title.is_some() {
+                return None;
+            }
+            if !clip.volume_keys.is_keyed(VolumeProperty) {
+                return Some(Edit::SetVolume { clip: clip.id, volume });
+            }
+            let mut keyframes = clip.volume_keys.clone();
+            keyframes.put(VolumeProperty, clip.source_at(offset), volume);
+            Some(Edit::SetVolumeKeys { clip: clip.id, keyframes })
+        })
     }
 
     /// The edit that puts a keyframe of the selected clip's volume at the playhead, holding it as
@@ -4923,11 +4865,12 @@ impl App {
     /// The edit that gives the selected clip's way in `recipe`, keeping its length; None when
     /// it has none.
     fn recipe_edit(&self, recipe: Recipe) -> Option<Edit> {
-        let (clip, ..) = self.clip_at_playhead()?;
-        let way = clip.transition_in?;
-        Some(Edit::SetTransition {
-            clip: clip.id,
-            transition: Some(Transition { recipe, ..way }),
+        self.each_selected("Transition", |clip, _| {
+            let way = clip.transition_in?;
+            Some(Edit::SetTransition {
+                clip: clip.id,
+                transition: Some(Transition { recipe, ..way }),
+            })
         })
     }
 
@@ -5107,6 +5050,7 @@ impl App {
         if self.playback.is_some() {
             return None;
         }
+        self.sole_clip()?;
         let (clip, _, offset) = self.clip_at_playhead()?;
         // Its picture, or that of a clip in the project it plays: on screen at the playhead.
         let place = self.layers.iter().position(|layer| layer.key.first() == Some(&clip.id))?;
@@ -5244,16 +5188,25 @@ impl App {
         self.project_folder = folder;
     }
 
-    /// The selected clip, when exactly one is.
-    /// The edit that changes the selected text clip's title by `change`; None when no text
-    /// clip is selected.
-    fn title_edit(&self, change: impl FnOnce(&mut Title)) -> Option<Edit> {
-        let (_, clip, _) = self.history.timeline().clip(self.selected_clip()?)?;
-        let mut title = clip.media.title.clone()?;
-        change(&mut title);
-        Some(Edit::SetMedia {
-            clip: clip.id,
-            media: Arc::new(clip.media.with_title(title)),
+    /// The edit that changes the selected clips' titles by `change`; None when no text clip or
+    /// shape is selected.
+    fn title_edit(&self, change: impl Fn(&mut Title)) -> Option<Edit> {
+        self.each_selected("Text", |clip, _| {
+            let mut title = clip.media.title.clone()?;
+            change(&mut title);
+            Some(Edit::SetMedia {
+                clip: clip.id,
+                media: Arc::new(clip.media.with_title(title)),
+            })
+        })
+    }
+
+    /// The edit that makes the selected shape `plate`, and changes others selected as much.
+    fn plate_edit(&self, plate: Plate) -> Option<Edit> {
+        let (lead, ..) = self.clip_at_playhead()?;
+        let was = lead.media.title.as_ref()?.plate?;
+        self.title_edit(|title| {
+            title.plate = title.plate.map(|own| together::with_plate(&was, &plate, own));
         })
     }
 
@@ -5433,11 +5386,35 @@ impl App {
         }
     }
 
+    /// The selected clip Details shows; with several, the first of them, which the others are
+    /// changed along with (see [`each_selected`](Self::each_selected)).
     fn selected_clip(&self) -> Option<ClipId> {
-        match self.selected.as_slice() {
-            [clip] => Some(*clip),
-            _ => None,
-        }
+        self.selected.first().copied()
+    }
+
+    /// The selected clip, when it is the only one.
+    fn sole_clip(&self) -> Option<ClipId> {
+        self.selected_clip().filter(|_| self.selected.len() == 1)
+    }
+
+    /// The edits `make` makes for each selected clip, told how far into it the playhead is (or
+    /// the end of it nearer to that), as one called `label`; None when it makes none.
+    fn each_selected(
+        &self,
+        label: &'static str,
+        make: impl Fn(&cannotcut_timeline::Clip, i64) -> Option<Edit>,
+    ) -> Option<Edit> {
+        together::each(self.history.timeline(), &self.selected, self.playhead, label, make)
+    }
+
+    /// As [`each_selected`](Self::each_selected), leaving out clips that cannot take the change,
+    /// for want of room say, as long as one can.
+    fn each_that_can(
+        &self,
+        label: &'static str,
+        make: impl Fn(&cannotcut_timeline::Clip, i64) -> Option<Edit>,
+    ) -> Option<Edit> {
+        Some(together::able(self.history.timeline(), self.each_selected(label, make)?))
     }
 
     /// A name for a new compound clip: the first "Compound N" no clip here has.
@@ -5542,7 +5519,7 @@ impl App {
             (offset > 0).then_some(track)
         };
         let selected = self
-            .selected_clip()
+            .sole_clip()
             .and_then(|id| timeline.clip(id))
             .filter(|(_, clip, start)| (start + 1..start + clip.duration).contains(&self.playhead))
             .map(|(track, ..)| track);
@@ -6562,7 +6539,7 @@ impl App {
 
     /// A way into the selected clip's project, for when double-clicking is not at hand.
     fn step_inside_control(&self) -> Option<Control<'_, Message>> {
-        let clip = self.selected_clip().filter(|clip| {
+        let clip = self.sole_clip().filter(|clip| {
             let found = self.history.timeline().clip(*clip);
             found.is_some_and(|(_, clip, _)| clip.media.project.is_some())
         })?;
@@ -6952,6 +6929,131 @@ impl App {
         }
         parts.join("   ")
     }
+}
+
+/// The edit that gives `clip` `transform`, `offset` frames into it: see `App::transform_edit`.
+fn transform_edit_on(clip: &cannotcut_timeline::Clip, offset: i64, transform: Transform) -> Option<Edit> {
+    let now = clip.transform_at(offset);
+    let at = clip.source_at(offset);
+    let (mut own, mut keyframes) = (clip.transform, clip.keyframes.clone());
+    for property in Property::ALL {
+        let value = property.of(&transform);
+        if value == property.of(&now) {
+            continue;
+        }
+        if keyframes.is_keyed(property) {
+            keyframes.put(property, at, value);
+        } else {
+            property.set(&mut own, value);
+        }
+    }
+    Some(placement_edit(clip.id, "Transform", own, keyframes))
+}
+
+/// The edit that gives `clip` `style`, `offset` frames into it: see `App::style_edit`.
+fn style_edit_on(clip: &cannotcut_timeline::Clip, offset: i64, style: Style) -> Option<Edit> {
+    let now = clip.style_at(offset);
+    let at = clip.source_at(offset);
+    let mut own = style;
+    for property in StyleProperty::ALL {
+        property.set(&mut own, property.of(&clip.style));
+    }
+    let mut keyframes = clip.style_keys.clone();
+    for property in StyleProperty::ALL {
+        let value = property.of(&style);
+        if value == property.of(&now) {
+            continue;
+        }
+        if keyframes.is_keyed(property) {
+            keyframes.put(property, at, value);
+        } else {
+            property.set(&mut own, value);
+        }
+    }
+    Some(Edit::SetStyle {
+        clip: clip.id,
+        style: own,
+        keyframes,
+    })
+}
+
+/// The edit that gives `clip` `animation`, `offset` frames into it: see `App::animation_edit`.
+fn animation_edit_on(clip: &cannotcut_timeline::Clip, offset: i64, animation: TextAnimation) -> Option<Edit> {
+    clip.media.title.as_ref()?;
+    let now = clip.animation_at(offset);
+    let at = clip.source_at(offset);
+    let mut own = animation;
+    let mut keyframes = clip.animation_keys.clone();
+    for property in TEXT_PROPERTIES {
+        let (Some(mut made), Some(was)) = (own.get(property.slot), clip.animation.get(property.slot)) else {
+            continue;
+        };
+        // The clip's own numbers, unless changed below.
+        property.field.set(&mut made, property.field.of(&was));
+        own.set(property.slot, Some(made));
+    }
+    for property in TEXT_PROPERTIES {
+        let Some(wanted) = animation.get(property.slot) else {
+            // An animator taken away takes its keyframes with it.
+            keyframes.clear(property);
+            continue;
+        };
+        let value = property.field.of(&wanted);
+        let unchanged = now
+            .get(property.slot)
+            .is_some_and(|now| property.field.of(&now) == value);
+        if unchanged && clip.animation.get(property.slot).is_some() {
+            continue;
+        }
+        if keyframes.is_keyed(property) {
+            keyframes.put(property, at, value);
+        } else if let Some(mut made) = own.get(property.slot) {
+            property.field.set(&mut made, value);
+            own.set(property.slot, Some(made));
+        }
+    }
+    Some(Edit::SetAnimation {
+        clip: clip.id,
+        animation: own,
+        keyframes,
+    })
+}
+
+/// The edit that gives `clip` `grade`, `offset` frames into it: see `App::grade_edit`.
+fn grade_edit_on(clip: &cannotcut_timeline::Clip, offset: i64, grade: cannotcut_timeline::Grade) -> Option<Edit> {
+    let now = clip.grade_at(offset);
+    let at = clip.source_at(offset);
+    let mut own = grade;
+    for property in cannotcut_timeline::GRADE_PROPERTIES {
+        let setting = property.setting();
+        own = setting.set(&own, setting.get(&clip.grade));
+    }
+    let mut keyframes = clip.grade_keys.clone();
+    for property in cannotcut_timeline::GRADE_PROPERTIES {
+        let setting = property.setting();
+        let value = setting.get(&grade);
+        if value == setting.get(&now) {
+            continue;
+        }
+        if keyframes.is_keyed(property) {
+            keyframes.put(property, at, value);
+        } else {
+            own = setting.set(&own, value);
+        }
+    }
+    Some(Edit::Many {
+        label: "Colour",
+        edits: vec![
+            Edit::SetGrade {
+                clip: clip.id,
+                grade: own,
+            },
+            Edit::SetGradeKeys {
+                clip: clip.id,
+                keyframes,
+            },
+        ],
+    })
 }
 
 /// One edit giving a clip its own transform and keyframes.
