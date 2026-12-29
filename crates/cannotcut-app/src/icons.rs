@@ -47,6 +47,7 @@ macro_rules! icons {
 icons! {
     AddTrack = "row-insert-bottom",
     Ascending = "arrow-up",
+    Camera = "camera",
     Compound = "stack-2",
     Copy = "copy",
     Delete = "trash",

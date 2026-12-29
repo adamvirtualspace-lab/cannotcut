@@ -42,7 +42,12 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Hide a whole track with its eye button, or mute it with the speaker
 - Add tracks above or below the others with the + buttons beside them; drag a track by the dots at its left to move it up or down
 - Select several clips and change them all at once in *Details*: text font and size, colour, position, shadows, speed, volume and more
-- Undo and redo (up to 500 steps)
+- Right-click a clip or media to put another file in its place; its length, look and keyframes stay
+- See all captions in the *Subtitles* tab: find and replace words, import and export `.srt`
+- Take time out of every track at once, or add some: <kbd>Shift</kbd>+drag on the ruler, then right-click it
+- Tighten the pauses in a voice, shown on the timeline before anything is cut
+- Put markers on the ruler (<kbd>M</kbd>), and copy them as YouTube chapters
+- Undo and redo (up to 500 steps); work is saved to a spare copy each minute, in case of a crash
 
 **Make it look good**
 - Layer videos and move, resize, stretch, rotate, slant or fade each one, by dragging handles on the picture or in *Details*
@@ -50,20 +55,24 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Animate any of those with keyframes, each on its own
 - Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
-- Add boxes and circles, by a click or by dragging them onto the picture or a track, in any colour, each corner as round as you like, to cover something or as a background
+- Add boxes and circles, by a click or by dragging them onto the picture or a track, in any colour, each corner as round as you like, to cover something or as a background; or have them blur what is under them
+- Copy a clip and paste only its look, or parts of it, onto others
 - Pick colours for text, shapes, shadows and outlines on a colour wheel, by RGB values, or with an eyedropper from the picture
 - Add text titles that wrap by themselves, and transitions from about 40 presets (dissolves, pushes, zooms, spins, shapes, flashes); tweak them and save your own
 - Set text in any font installed on your PC; arrows, ticks and other symbols a font lacks come from one that has them
 - Speed clips up or slow them down (0.1× to 10×)
 - See how loud it plays on a level meter beside the timeline; a red light says when it gets too loud
 - Set how loud each clip is, up to 400%, and key it to fade or to dip music under talk
+- Change a clip's pitch, or undo what its speed did to it
+- Match how loud clips are, fade them by their corners, and dip music under a voice by itself
 - Take the vocals out of a stereo song, or keep only them (works best when the singer is in the middle of the mix)
 - Grade colour: exposure, shadows to highlights, hue and vibrance, HSL per colour, lift/gamma/gain wheels and curves, plus blur, sharpen and vignette; every slider keyable
 - Start from a ready-made look: black & white, warm, cool, vivid, faded, film or dream
 
 **Finish**
 - Pick the canvas (16:9, 9:16, 4:5, 1:1 or any size) and scale landscape clips to fill a portrait film; they stay sharp
-- Export to MP4, up to 4K
+- Export to MP4, up to 4K, and see how loud the film is first
+- Save a frame as a picture with the camera button, for a thumbnail
 - Save projects as `.otio` files, which other editors can open too
 - Go back to a recent project from *Menu → Recent projects*
 
@@ -87,9 +96,11 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 | <kbd>←</kbd> <kbd>→</kbd> | Step one frame |
 | <kbd>Ctrl</kbd>+<kbd>B</kbd> | Split the clip at the playhead |
 | <kbd>Delete</kbd> | Delete selected clips |
+| <kbd>M</kbd> | Put a marker at the playhead; again to name it |
+| <kbd>I</kbd> / <kbd>O</kbd> | Start / end a range at the playhead |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> / <kbd>X</kbd> / <kbd>V</kbd> | Copy / cut selected clips, paste them at the playhead |
 | <kbd>Ctrl</kbd>+<kbd>Z</kbd> / <kbd>Ctrl</kbd>+<kbd>Y</kbd> | Undo / redo |
-| <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save |
+| <kbd>Ctrl</kbd>+<kbd>S</kbd> | Save (with <kbd>Shift</kbd>: as the next version) |
 | <kbd>Ctrl</kbd>+<kbd>[</kbd> / <kbd>]</kbd> | Hide or show the left / right panel |
 | <kbd>Ctrl</kbd>+mouse wheel | Zoom the timeline |
 | <kbd>Shift</kbd>+mouse wheel | Scroll the tracks up and down |

@@ -385,6 +385,11 @@ impl<P: Keyed> Keyframes<P> {
         Some(keys.remove(index).value)
     }
 
+    /// Moves every key `by` frames later in the media.
+    pub fn shift(&mut self, by: i64) {
+        self.0.iter_mut().flatten().for_each(|key| key.at += by);
+    }
+
     /// Takes away all of `property`'s keys.
     pub fn clear(&mut self, property: P) {
         self.0[property.place()].clear();

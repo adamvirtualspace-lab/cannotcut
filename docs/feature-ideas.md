@@ -1,6 +1,7 @@
 # Feature ideas for the editor
 
-Written on 29 December 2026, after cutting two devlogs with cannotcut. Nothing here is built yet.
+Written on 29 December 2026, after cutting two devlogs with cannotcut. All of it was built that
+day; "Built differently" at the end says what turned out otherwise. "Now" below means before.
 These are things an agent did by hand or with scripts that would be as useful as a button. What is
 only for agents is in [mcp-plan.md](mcp-plan.md); numbers like "MCP 6" below are its sections.
 
@@ -10,7 +11,7 @@ Most useful first.
 
 | # | Feature | Where | Size | Needs |
 |---|---|---|---|---|
-| 1 | Keep pitch, and a pitch control | Speed and Audio tabs | medium | MCP 1 |
+| 1 | Pitch control, with the pitch that undoes the speed | Audio tab | medium | MCP 1 |
 | 2 | Subtitle panel | Right panel | medium | |
 | 3 | Autosave, and save as next version | Menu | small | MCP 3 |
 | 4 | Match loudness | Audio tab | medium | MCP 6 |
@@ -28,9 +29,7 @@ blur shape (MCP 9).
 
 1 needs MCP 1 because an older MCP server would drop the pitch from a file as it saves.
 
-Good to start with: 1, 2, 3 and 7. 3 guards against lost work, and 7 is nearly there.
-
-## 1. Keep pitch, and a pitch control
+## 1. Pitch control, with the pitch that undoes the speed
 
 Now: `resampled` in `cannotcut-audio/src/mixer.rs` plays a clip's sound faster by reading it
 faster, so its pitch goes up with it. The Speed tab says so.
@@ -38,13 +37,36 @@ faster, so its pitch goes up with it. The Speed tab says so.
 Why: 142 of the 153 main clips in the two devlogs have their speed changed. Most are silent, with
 a voice over them, but any that is heard comes out higher or lower than it was.
 
-- **Speed tab:** a "Keep pitch" switch under the slider.
-- **Audio tab:** a "Pitch" slider from -12 to +12 semitones, with a typed value and a double-click
-  back to 0. It works at any speed, 1x too.
-- `Clip` gets `keep_pitch: bool` and `pitch: f32`.
+```
+ Pitch   [-------|-------]   0.0
+ At 1.5x this sounds 7.0 higher.   [ Use -7.0 ]
+```
+
+- **Speed stays as it is:** it changes the pitch as now. There is no "Keep pitch" switch; the pitch
+  is put right with the slider, wholly, partly or not at all.
+- **Audio tab:** a "Pitch" slider from -24 to +24 semitones, with a typed value and a double-click
+  back to 0. It works at any speed, 1x too, and comes on top of what the speed does.
+- **The recommended pitch**, under the slider when the speed is not 1x: `-12 * log2(speed)`, shown
+  to one decimal, with a button that sets it exactly.
+
+  | Speed | Recommended |
+  |---|---|
+  | 0.5x | +12.0 |
+  | 0.75x | +5.0 |
+  | 1.25x | -3.9 |
+  | 1.5x | -7.0 |
+  | 2x | -12.0 |
+
+- When the speed changes later, the pitch set is left alone, as it may be meant. The line shows the
+  new number, and the button sets it.
+- -24 to +24 puts right any speed from 0.25x to 4x. Clips go from 0.1x to 10x; past that range the
+  line says it cannot be put right wholly.
+- With several clips selected, the button gives each the pitch for its own speed.
+- `Clip` gets `pitch: f32`, 0 in projects made before, which sound as they do now.
+- In a compound clip speeds multiply and pitches add up, so `Sound` gets the sum.
 - In the mixer: the sound is stretched in time without changing its pitch, then read faster or
-  slower by `resampled` as now, which gives the pitch asked for. At pitch 0 without "Keep pitch"
-  nothing changes from today.
+  slower by `resampled` as now, which gives the pitch asked for. At pitch 0 it goes the way it does
+  today, with no stretching.
 - Playing and exporting use the same `Mixer`, so they sound the same.
 - For the stretching:
   - Our own (WSOLA: short overlapping pieces, each placed where it fits the last one best). Small,
@@ -53,10 +75,11 @@ a voice over them, but any that is heard comes out higher or lower than it was.
   - FFmpeg's `atempo`, but that needs its filter library, which we do not build with now.
   - Not Rubber Band: it is GPL, and cannotcut is MIT.
 - It needs some sound from before the first sample wanted, as `Splitter` does with `LEAD`.
-- A voice moved more than about 3 semitones sounds like a cartoon. That is fine as an effect.
-- MCP: `set_clip` gets `pitch` and `keep_pitch`.
-- Test: a 440 Hz tone at 1.5x stays 440 Hz with the switch on, is 660 Hz with it off, and 12
-  semitones up is 880 Hz.
+- A voice that ends up more than about 3 semitones from its own pitch sounds like a cartoon. That
+  is fine as an effect. Large corrections can sound rough.
+- MCP: `set_clip` gets `pitch`, and `get_clip` gives the recommended one.
+- Test: a 440 Hz tone at 1.5x is 660 Hz at pitch 0 and 440 Hz at the recommended pitch; at 1x, 12
+  semitones up is 880 Hz. In a compound clip the same holds for the speeds and pitches together.
 
 ## 2. Subtitle panel
 
@@ -206,12 +229,19 @@ clip's end the fade is no longer at the end.
   or feeling the app. You have undo and your eyes.
 - **Keeping unknown data on save:** nothing to see. It should just work.
 
-## To decide
+## Decided
 
-1. Pitch: should "Keep pitch" be on for new speed changes? It is what most people expect. Clips in
-   projects made before should sound as they do now either way.
-2. Fades: on sound only at first, or on pictures too?
-3. Autosave: how often, and how many to keep?
-4. Subtitles: what does a click on a line do? Suggested: one click moves the playhead there and
-   selects the clip, a double-click changes the words in the list itself.
-5. Subtitles: numbers from 0 in the list, but an `.srt` starts at 1. Fine to differ?
+1. Pitch: speed goes on changing it, and the Audio tab recommends the pitch that undoes that, with
+   a button to set it. No "Keep pitch" switch (see 1).
+2. Fades: on sound only at first. Pictures and text can be faded with a transition or by opacity.
+3. Autosave: each minute there are changes, and the last 10 of a project are kept.
+4. Subtitles: one click moves the playhead and selects the clip, a double-click changes the words.
+5. Subtitles: numbers start at 0 in the list, and at 1 in an `.srt`, as its readers expect.
+
+## Built differently
+
+- **6:** a plain drag on the ruler still moves the playhead, so a range is marked with Shift held,
+  or with `I` and `O` at the playhead. What to do with it is in the ruler's right-click menu.
+- **6:** a track is music when its name says so, or a clip on it was dipped under a voice; or
+  right-click its buttons, "Use as music".
+- **10:** "Copy as chapters" is in the ruler's right-click menu.

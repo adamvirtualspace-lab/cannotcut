@@ -4,28 +4,55 @@ use std::sync::Arc;
 
 use cannotcut_timeline::{
     CANVAS_SIDES, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME,
-    NewClip, Placement, Property, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
+    NewClip, PITCHES, Part, Placement, Property, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
     TextAnimation, TextProperty, Timeline, Plate, Title, TitleFont, ToneCurve, Track, TrackKind,
-    Transform, Transition, Vocals, VolumeProperty, Unit, Order, Curve, Field, presets, text_presets,
+    Transform, Transition, Vocals, VolumeProperty, Unit, Order, Curve, Field, Fit, Hide, HideWay, presets, text_presets,
 };
 use serde_json::{Map, Value, json};
 
 use crate::args::{Args, find};
-use crate::{Host, import, read, resolve};
+use crate::{Host, captions, import, read, resolve, sound};
 
 /// How long a text clip lasts unless asked otherwise, as in the editor.
 const TEXT_SECONDS: f64 = 3.0;
-const SHAPE_ARGUMENTS: [&str; 7] =
-    ["width", "height", "round", "round_top_left", "round_top_right", "round_bottom_right", "round_bottom_left"];
+const SHAPE_ARGUMENTS: [&str; 9] =
+    ["fill", "strength", "width", "height", "round", "round_top_left", "round_top_right", "round_bottom_right", "round_bottom_left"];
 /// How long a transition lasts unless asked otherwise.
 const TRANSITION_SECONDS: f64 = 1.0;
+
+/// The tools that make one edit each, which a batch can take.
+pub const EDITS: [&str; 29] = [
+    "add_media", "add_shape", "add_text", "add_track", "remove_track", "move_track", "set_track", "move_clip",
+    "trim_clip", "split_clip", "delete_clips", "set_clip", "set_transform", "set_grade", "set_style",
+    "set_text_animation", "set_transition", "set_keyframe", "remove_keyframe", "set_canvas", "set_light",
+    "replace_media", "replace_words", "import_captions",
+    "match_loudness", "dip_music", "set_marker", "paste_look", "ripple_time",
+];
 
 pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String> {
     if tool == "add_media" {
         return add_media(host, args);
     }
+    let counted = match tool {
+        "replace_words" => Some(("replaced", captions::replace(host.timeline(), args)?)),
+        "import_captions" => Some(("lines", captions::import(host, args)?)),
+        "match_loudness" => Some(("clips", sound::match_loudness(host, args)?)),
+        "replace_media" => Some(("clips", replace_media(host, args)?)),
+        _ => None,
+    };
+    if tool == "ripple_time" {
+        return ripple_time(host, args);
+    }
+    if let Some((what, (edit, count))) = counted {
+        let mut answer = finish(host, &edit)?;
+        answer[what] = json!(count);
+        return Ok(answer);
+    }
     let timeline = host.timeline();
     let edit = match tool {
+        "dip_music" => sound::dip(host, args)?,
+        "set_marker" => set_marker(timeline, args)?,
+        "paste_look" => paste_look(timeline, args)?,
         "add_shape" => add_shape(timeline, host.state().playhead, args)?,
         "add_text" => add_text(timeline, host.state().playhead, args)?,
         "add_track" => add_track(timeline, args)?,
@@ -52,6 +79,88 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String
         _ => return Err(format!("there is no tool \"{tool}\"")),
     };
     finish(host, &edit)
+}
+
+fn ripple_time(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
+    let before = host.timeline().clone();
+    let tracks = |name: &str| -> Result<Vec<usize>, String> {
+        let wrong = || format!("\"{name}\" must be a list of track indexes the project has");
+        let Some(list) = args.get(name) else {
+            return Ok(Vec::new());
+        };
+        let list = list.as_array().ok_or_else(wrong)?;
+        let there = |index: &Value| index.as_u64().map(|index| index as usize).filter(|index| before.track(*index).is_some());
+        list.iter().map(|index| there(index).ok_or_else(wrong)).collect()
+    };
+    let keep = tracks("keep_tracks")?;
+    let mut edits: Vec<Edit> =
+        tracks("music_tracks")?.into_iter().map(|track| Edit::SetMusic { track, on: Some(true) }).collect();
+    let fit = match args.text("fit")? {
+        None | Some("cut") => Fit::Cut,
+        Some("speed") => Fit::Speed { drift: args.int("drift")?.unwrap_or(20).clamp(1, 1000) },
+        Some(other) => return Err(format!("fit \"{other}\" is not one: \"cut\" or \"speed\"")),
+    };
+    match (args.get("remove"), args.int("insert_at")?) {
+        (Some(ranges), None) => {
+            let wrong = "\"remove\" must be a list of [from, to] frames, each to after its from";
+            let read = |range: &Value| {
+                let (from, to) = (range.get(0)?.as_i64()?, range.get(1)?.as_i64()?);
+                (from >= 0 && to > from).then_some((from, to))
+            };
+            // What find_silences has nothing to take of comes as null.
+            let list = ranges.as_array().ok_or(wrong)?.iter().filter(|range| !range.is_null());
+            let ranges: Vec<(i64, i64)> = list.map(read).collect::<Option<_>>().filter(|list: &Vec<_>| !list.is_empty()).ok_or(wrong)?;
+            edits.push(Edit::RemoveTime { ranges, keep, fit });
+        }
+        (None, Some(at)) => edits.push(Edit::InsertTime { at, frames: args.need_int("frames")?, keep }),
+        _ => return Err("give \"remove\", or \"insert_at\" and \"frames\"".to_string()),
+    }
+    let label = edits.last().map_or("Time", Edit::label);
+    let mut answer = finish(host, &Edit::Many { label, edits })?;
+    let after = host.timeline();
+    answer["duration_frames"] = json!(after.duration());
+    let sped: Vec<u64> = after.sped_since(&before).into_iter().map(ClipId::number).collect();
+    if !sped.is_empty() {
+        answer["sped_up"] = json!(sped);
+        answer["about"] = json!("these play faster, so any sound they have is higher: mute them, or set_clip with their recommended_pitch");
+    }
+    Ok(answer)
+}
+
+fn set_marker(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
+    let frame = args.need_int("frame")?;
+    let there = timeline.markers().into_iter().find(|marker| marker.frame == frame);
+    if args.flag("remove")?.unwrap_or(false) {
+        there.ok_or_else(|| format!("there is no marker at frame {frame}"))?;
+        return Ok(Edit::SetMarker { frame, name: None });
+    }
+    if let Some(to) = args.int("to")? {
+        there.ok_or_else(|| format!("there is no marker at frame {frame}"))?;
+        return Ok(Edit::MoveMarker { from: frame, to });
+    }
+    let name = args.text("name")?.map(str::to_string).or(there.map(|marker| marker.name)).unwrap_or_default();
+    Ok(Edit::SetMarker { frame, name: Some(name) })
+}
+
+fn paste_look(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
+    let from = find(timeline, args.clip_named("from")?)?.1;
+    let known = || Part::ALL.map(Part::key).join(", ");
+    let parts = args.get("parts").and_then(Value::as_array).filter(|parts| !parts.is_empty());
+    let parts: Vec<Part> = parts
+        .ok_or_else(|| format!("\"parts\" must list some of {}", known()))?
+        .iter()
+        .map(|part| {
+            part.as_str().and_then(Part::from_key).ok_or_else(|| format!("{part} is not a part: {}", known()))
+        })
+        .collect::<Result<_, _>>()?;
+    let mut edits = Vec::new();
+    for id in args.clip_ids("clips")? {
+        edits.extend(cannotcut_timeline::paste_look(from, find(timeline, id)?.1, &parts));
+    }
+    if edits.is_empty() {
+        return Err("none of that is something both clips have".to_string());
+    }
+    Ok(Edit::Many { label: "Paste look", edits })
 }
 
 fn set_canvas(args: &Args) -> Result<Edit, String> {
@@ -122,8 +231,42 @@ fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     }
     let at = args.int("at")?.unwrap_or_else(|| found.map_or(0, Track::duration));
     let mode = found.map_or(Ok(Placement::Overwrite), |found| placement(args, found))?;
-    let edit = timeline.place_asset(&asset, track, at, mode).ok_or(short)?;
+    let start = args.number("from")?;
+    if start.is_some_and(|start| start < 0.0) {
+        return Err("\"from\" cannot be below 0".to_string());
+    }
+    let end = match (args.number("to")?, args.number("duration")?) {
+        (Some(_), Some(_)) => return Err("give \"to\" or \"duration\", not both".to_string()),
+        (to, duration) => to.or(duration.map(|duration| start.unwrap_or(0.0) + duration)),
+    };
+    let part = (start.is_some() || end.is_some()).then(|| start.unwrap_or(0.0)..end.unwrap_or(f64::MAX));
+    if part.as_ref().is_some_and(|part| part.end <= part.start) {
+        return Err("the part ends before it begins".to_string());
+    }
+    let short = if part.is_some() { "the file is over before that part begins, or it is shorter than one frame" } else { short };
+    let edit = timeline.place_part(&asset, part, track, at, mode).ok_or(short)?;
     finish(host, &edit)
+}
+
+/// The edit that puts another file in a clip, or in every clip that plays the same one; and how
+/// many clips that is.
+fn replace_media(host: &dyn Host, args: &Args) -> Result<(Edit, usize), String> {
+    let timeline = host.timeline();
+    let (_, clip, _) = find(timeline, args.clip_id()?)?;
+    if clip.media.title.is_some() {
+        return Err("that is a text clip or shape: it plays no file".to_string());
+    }
+    let path = resolve(host, args.need_text("path")?)?;
+    let with = import(&path, timeline.rate())?;
+    let start = args.number("from")?.map(|seconds| (seconds * timeline.rate().as_f64()).round() as i64);
+    let everywhere = args.flag("everywhere")?.unwrap_or(false);
+    let (clips, old) = if everywhere {
+        (timeline.clips_of(&clip.media), Some(clip.media.clone()))
+    } else {
+        (vec![clip.id], None)
+    };
+    let count = clips.len();
+    Ok((Edit::Replace { clips, old, with, start }, count))
 }
 
 /// Why `font` cannot be had, with the faces it may have meant.
@@ -207,6 +350,25 @@ fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
                 changed = true;
             }
         }
+        if let Some(fill) = args.text("fill")? {
+            let size = plate.hides.map_or(Hide::USUAL, |hide| hide.size);
+            let way = HideWay::ALL.into_iter().find(|way| way.key() == fill);
+            if way.is_none() && fill != "color" {
+                return Err(format!("fill \"{fill}\" is not one: \"color\", \"blur\" or \"pixels\""));
+            }
+            plate.hides = way.map(|way| Hide { way, size });
+            changed = true;
+        }
+        if let Some(strength) = args.number("strength")? {
+            let Some(hide) = &mut plate.hides else {
+                return Err("strength is for a shape whose fill is \"blur\" or \"pixels\"".to_string());
+            };
+            if !Hide::SIZES.contains(&(strength as f32)) {
+                return Err(format!("strength must be from {} to {}", Hide::SIZES.start(), Hide::SIZES.end()));
+            }
+            hide.size = strength as f32;
+            changed = true;
+        }
         // All of them, then any on its own.
         let corners = ["round", "round_top_left", "round_top_right", "round_bottom_right", "round_bottom_left"];
         for (index, name) in corners.into_iter().enumerate() {
@@ -227,7 +389,7 @@ fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
 
 fn add_shape(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<Edit, String> {
     let rate = timeline.rate();
-    let (shape, _) = titled(Title::shape(Plate { width: 0.5, height: 0.3, round: [0.0; 4] }), args)?;
+    let (shape, _) = titled(Title::shape(Plate { width: 0.5, height: 0.3, round: [0.0; 4], hides: None }), args)?;
     let at = args.int("at")?.or(playhead).unwrap_or(0).max(0);
     let duration = args.int("duration")?.unwrap_or_else(|| (TEXT_SECONDS * rate.as_f64()).round() as i64);
     if duration < 1 {
@@ -238,6 +400,10 @@ fn add_shape(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<
             let track = track_at(timeline, index)?.0;
             let clip = NewClip::title(shape, duration, rate);
             Ok(Edit::Place { track, at, clip, mode: Placement::Overwrite })
+        }
+        // One that hides what is under it has to be over all of it.
+        None if shape.plate.is_some_and(|plate| plate.hides.is_some()) => {
+            Ok(timeline.add_shape_on_top(shape, at, duration))
         }
         None => Ok(timeline.add_shape(shape, at, duration)),
     }
@@ -310,7 +476,10 @@ fn set_track(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     if let Some(magnetic) = args.flag("magnetic")? {
         edits.push(Edit::SetMagnetic { track, magnetic });
     }
-    one_or_many("Track", edits, "give \"muted\", \"hidden\" or \"magnetic\"")
+    if let Some(on) = args.flag("subtitles")? {
+        edits.push(Edit::SetSubtitles { track, on: Some(on) });
+    }
+    one_or_many("Track", edits, "give \"muted\", \"hidden\", \"magnetic\" or \"subtitles\"")
 }
 
 fn one_or_many(label: &'static str, mut edits: Vec<Edit>, none: &str) -> Result<Edit, String> {
@@ -406,6 +575,23 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         let vocals = Vocals::from_key(name).ok_or("vocals must be keep, remove or only")?;
         edits.push(Edit::SetVocals { clip: clip.id, vocals });
     }
+    if let Some(pitch) = args.number("pitch")? {
+        if !PITCHES.contains(&(pitch as f32)) {
+            return Err(format!("pitch must be from {} to {} semitones", PITCHES.start(), PITCHES.end()));
+        }
+        edits.push(Edit::SetPitch { clip: clip.id, pitch: pitch as f32 });
+    }
+    if args.has("fade_in") || args.has("fade_out") {
+        let fade_in = args.int("fade_in")?.unwrap_or(clip.fade_in);
+        let fade_out = args.int("fade_out")?.unwrap_or(clip.fade_out);
+        if fade_in < 0 || fade_out < 0 || fade_in + fade_out > clip.duration {
+            return Err(format!("the fades must be 0 or more frames, and together no more than the clip's {}", clip.duration));
+        }
+        edits.push(Edit::SetFades { clip: clip.id, fade_in, fade_out });
+    }
+    if let Some(on) = args.flag("limit_peaks")? {
+        edits.push(Edit::SetLimit { clip: clip.id, on });
+    }
     if let Some(on) = args.flag("transparency")? {
         edits.push(Edit::SetTransparency { clip: clip.id, on });
     }
@@ -424,7 +610,7 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         let (title, _) = titled(title, args)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }
-    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, transparency, text, font, size, color, wrap")
+    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, pitch, fade_in, fade_out, limit_peaks, transparency, text, font, size, color, wrap")
 }
 
 /// Refuses changing numbers that go by their keyframes: their own value would not be seen.

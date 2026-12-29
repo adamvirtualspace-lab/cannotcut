@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::frame_view::FrameView;
 use cannotcut_media::{Colors, Matrix};
-use cannotcut_timeline::{Drawn, Framing, Plate, RGB_UNIFORMS, Reveal, shadow_offset};
+use cannotcut_timeline::{HideWay, Drawn, Framing, Plate, RGB_UNIFORMS, Reveal, shadow_offset};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Rectangle, Size, mouse, wgpu};
 
 /// A 4x4 matrix and four vectors of four; see `Uniforms` in the shader.
-const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS + 8;
+const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS + 12;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * size_of::<f32>();
 /// The value 8-bit chroma samples take for "no colour", as sampled from a texture.
 const NEUTRAL_CHROMA: f32 = 128.0 / 255.0;
@@ -143,7 +143,8 @@ impl YuvPicture {
             cover: serial,
             plain: true,
             field: None,
-            plate: Some((plate, f32::from(opacity) / 255.0)),
+            // One that hides what is under it hides it wholly, whatever its colour.
+            plate: Some((plate, if plate.hides.is_some() { 1.0 } else { f32::from(opacity) / 255.0 })),
             colors: Colors { matrix: Matrix::Bt709, full_range: false },
         }))
     }
@@ -213,6 +214,19 @@ impl shader::Primitive for Composite {
         let aspect = self.frame.0 as f32 / self.frame.1.max(1) as f32;
         // A pixel of the viewer, as a share of the frame's height there.
         let pixel = 1.0 / area.height.max(1.0);
+        let (left, top) = (bounds.x * scale, bounds.y * scale);
+        let hide_of = |picture: &YuvPicture| picture.0.plate.and_then(|(plate, _)| plate.hides);
+        let hiding = self.layers.iter().any(|(picture, ..)| hide_of(picture).is_some());
+        // Where the viewer is in the picture hidden things are read from: as far into a pixel as
+        // it is in the window.
+        let inset = [left - left.floor(), top - top.floor()];
+        pipeline.stage_for(device, hiding.then(|| {
+            [(whole.width + inset[0]).ceil() as u32, (whole.height + inset[1]).ceil() as u32]
+        }));
+        if let Some(stage) = &pipeline.stage {
+            queue.write_buffer(&stage.uniforms, 0, &bytes_of(&[0.0, 0.0, 0.0, 0.0, left.floor(), top.floor(), 0.0, 0.0]));
+        }
+        pipeline.viewer_in_stage = [inset[0], inset[1], whole.width, whole.height];
         for (slot, (picture, framing, reveal)) in self.layers.iter().enumerate() {
             let corners = framing.corners(self.frame, (picture.0.width, picture.0.height)).0;
             let size = (picture.0.width, picture.0.height);
@@ -236,13 +250,29 @@ impl shader::Primitive for Composite {
                 grade: framing.1.uniforms(),
                 style: style_uniforms(&framing.2, corners, size, field, aspect, pixel),
                 grade_rgb: framing.1.rgb_uniforms(),
+                hide: hide_of(picture).map(|hide| {
+                    let cell = hide.size * area.height;
+                    HidePlace {
+                        uniforms: [if hide.way == HideWay::Blur { 1.0 } else { 2.0 }, hide.size, aspect, 0.0],
+                        cells: ((aspect / hide.size).ceil().max(1.0) as u32, (1.0 / hide.size).ceil().max(1.0) as u32),
+                        average: [
+                            inset[0] + area.x,
+                            inset[1] + area.y,
+                            area.width,
+                            area.height,
+                            cell,
+                            cell,
+                            f32::from(u8::from(pipeline.linear_target)),
+                            0.0,
+                        ],
+                    }
+                }),
             };
             pipeline.load(device, queue, slot, &picture.0, placed);
         }
         pipeline.drawn = self.layers.len();
         // Pictures moved out of the frame are cut off at its edges, as they are in a film.
         // And at the viewer's, where it is looked at from closer by.
-        let (left, top) = (bounds.x * scale, bounds.y * scale);
         let target = viewport.physical_size();
         let x = (left + area.x.max(0.0)).max(0.0).floor() as u32;
         let y = (top + area.y.max(0.0)).max(0.0).floor() as u32;
@@ -252,6 +282,9 @@ impl shader::Primitive for Composite {
     }
 
     fn draw(&self, pipeline: &Pipeline, render_pass: &mut wgpu::RenderPass<'_>) -> bool {
+        if pipeline.stage.is_some() {
+            return false;
+        }
         let Some((x, y, width, height)) = pipeline.frame_area else {
             return true;
         };
@@ -263,6 +296,103 @@ impl shader::Primitive for Composite {
         }
         true
     }
+
+    /// With shapes that hide what is under them: the layers go into a picture of their own, which
+    /// each such shape reads what is under it from, and that then goes into the window.
+    fn render(
+        &self,
+        pipeline: &Pipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        clip_bounds: &Rectangle<u32>,
+    ) {
+        let (Some(stage), Some((x, y, width, height))) = (&pipeline.stage, pipeline.frame_area) else {
+            return;
+        };
+        let slots = &pipeline.slots[..pipeline.drawn.min(pipeline.slots.len())];
+        let mut load = wgpu::LoadOp::Clear(wgpu::Color::BLACK);
+        let mut from = 0;
+        while from < slots.len() {
+            // The means of what is there so far, for the shape that is next, if one is.
+            if let Some(cells) = &slots[from].cells {
+                let mut pass = pass_onto(encoder, &cells.view, wgpu::LoadOp::Clear(wgpu::Color::BLACK));
+                pass.set_pipeline(&pipeline.average);
+                pass.set_bind_group(0, &cells.bind_group, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let next = (from + 1..slots.len()).find(|at| slots[*at].cells.is_some()).unwrap_or(slots.len());
+            let mut pass = pass_onto(encoder, &stage.view, load);
+            let [left, top, wide, high] = pipeline.viewer_in_stage;
+            pass.set_viewport(left, top, wide, high, 0.0, 1.0);
+            pass.set_pipeline(&pipeline.render);
+            for slot in &slots[from..next] {
+                pass.set_bind_group(0, &slot.bind_group, &[]);
+                pass.draw(0..4, 0..1);
+            }
+            load = wgpu::LoadOp::Load;
+            from = next;
+        }
+        let (right, bottom) = (
+            (x + width).min(clip_bounds.x + clip_bounds.width),
+            (y + height).min(clip_bounds.y + clip_bounds.height),
+        );
+        let (x, y) = (x.max(clip_bounds.x), y.max(clip_bounds.y));
+        if x < right && y < bottom {
+            let mut pass = pass_onto(encoder, target, wgpu::LoadOp::Load);
+            pass.set_scissor_rect(x, y, right - x, bottom - y);
+            pass.set_pipeline(&pipeline.put);
+            pass.set_bind_group(0, &stage.bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+    }
+}
+
+fn pass_onto<'a>(
+    encoder: &'a mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    load: wgpu::LoadOp<wgpu::Color>,
+) -> wgpu::RenderPass<'a> {
+    encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("cannotcut viewer hiding"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            depth_slice: None,
+            resolve_target: None,
+            ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+        })],
+        ..wgpu::RenderPassDescriptor::default()
+    })
+}
+
+/// Floats as a uniform buffer holds them.
+fn bytes_of(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|value| value.to_ne_bytes()).collect()
+}
+
+/// A shape that hides what is under it, for the shaders.
+struct HidePlace {
+    /// See `hide` in `viewer.wgsl`.
+    uniforms: [f32; 4],
+    /// How many cells the frame has, across and down.
+    cells: (u32, u32),
+    /// See `Uniforms` in `hide.wgsl`.
+    average: [f32; 8],
+}
+
+/// The picture the layers go into while a shape among them hides what is under it.
+struct Stage {
+    size: [u32; 2],
+    view: wgpu::TextureView,
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+/// The means of what is under such a shape.
+struct Cells {
+    size: (u32, u32),
+    view: wgpu::TextureView,
+    uniforms: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 /// Where a layer goes, worked out on the CPU for the shader.
@@ -289,12 +419,23 @@ struct Placed {
     grade_rgb: [f32; RGB_UNIFORMS],
     /// Its colour and filters, as `Grade::uniforms` gives them.
     grade: [f32; 8],
+    /// Set when it hides what is under it.
+    hide: Option<HidePlace>,
 }
 
 /// GPU state of the viewer. iced keeps one for all pictures, which is right while there is a
 /// single viewer; a second one would need textures of its own.
 pub struct Pipeline {
     render: wgpu::RenderPipeline,
+    /// Those of `hide.wgsl`: averaging what is under a shape, and putting it all in the window.
+    average: wgpu::RenderPipeline,
+    put: wgpu::RenderPipeline,
+    hide_layout: wgpu::BindGroupLayout,
+    format: wgpu::TextureFormat,
+    /// There while a layer hides what is under it.
+    stage: Option<Stage>,
+    /// Where in it the viewer is: left, top, width, height.
+    viewer_in_stage: [f32; 4],
     layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     /// The window's surface stores linear light, so the gamma that video RGB carries has to come
@@ -317,6 +458,8 @@ struct Slot {
     alpha: wgpu::Texture,
     alpha_size: (u32, u32),
     see_through: bool,
+    /// For a shape that hides what is under it, in place of `luma`.
+    cells: Option<Cells>,
     uniforms: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
     /// Serial of the picture the textures hold.
@@ -405,8 +548,68 @@ impl shader::Pipeline for Pipeline {
             min_filter: wgpu::FilterMode::Linear,
             ..wgpu::SamplerDescriptor::default()
         });
+        let hide_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("cannotcut viewer hiding"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                texture(1),
+            ],
+        });
+        let hide_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("cannotcut viewer hiding"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("hide.wgsl").into()),
+        });
+        let hide_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("cannotcut viewer hiding"),
+            bind_group_layouts: &[&hide_layout],
+            push_constant_ranges: &[],
+        });
+        let over_all = |entry: &str, format| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("cannotcut viewer hiding"),
+                layout: Some(&hide_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &hide_module,
+                    entry_point: Some("everywhere"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[],
+                },
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &hide_module,
+                    entry_point: Some(entry),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let average = over_all("average", CELL_FORMAT);
+        let put = over_all("put", format);
         Self {
             render,
+            average,
+            put,
+            hide_layout,
+            format,
+            stage: None,
+            viewer_in_stage: [0.0; 4],
             layout,
             sampler,
             linear_target: format.is_srgb(),
@@ -418,6 +621,41 @@ impl shader::Pipeline for Pipeline {
 }
 
 impl Pipeline {
+    /// Has the picture of its own for the layers be of `size`, or not be there.
+    fn stage_for(&mut self, device: &wgpu::Device, size: Option<[u32; 2]>) {
+        if self.stage.as_ref().map(|stage| stage.size) == size {
+            return;
+        }
+        // Those that read from the one before are made anew.
+        for slot in self.slots.iter_mut().filter(|slot| slot.cells.is_some()) {
+            slot.size = (0, 0);
+        }
+        self.stage = size.map(|size| {
+            let view = drawn_texture(device, self.format, size);
+            let (uniforms, bind_group) = self.reading(device, &view);
+            Stage { size, view, uniforms, bind_group }
+        });
+    }
+
+    /// What a pass of `hide.wgsl` reading `from` is given.
+    fn reading(&self, device: &wgpu::Device, from: &wgpu::TextureView) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("cannotcut viewer hiding"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("cannotcut viewer hiding"),
+            layout: &self.hide_layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: uniforms.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(from) },
+            ],
+        });
+        (uniforms, bind_group)
+    }
+
     /// Gets `picture` onto the GPU in layer `slot`, unless it is there already, and places it.
     fn load(
         &mut self,
@@ -433,7 +671,10 @@ impl Pipeline {
         // How much is seen, and how far from the edge of what is seen.
         let alpha_size = if see_through { (picture.width, picture.height) } else { (1, 1) };
         let fits = |held: &Slot| {
-            held.size == size && held.see_through == see_through && held.alpha_size == alpha_size
+            held.size == size
+                && held.see_through == see_through
+                && held.alpha_size == alpha_size
+                && held.cells.as_ref().map(|cells| cells.size) == placed.hide.as_ref().map(|hide| hide.cells)
         };
         if self.slots.get(slot).is_none_or(|held| !fits(held)) {
             let luma = plane_texture(device, wgpu::TextureFormat::R8Unorm, size);
@@ -451,6 +692,12 @@ impl Pipeline {
             let view = |texture: &wgpu::Texture| {
                 texture.create_view(&wgpu::TextureViewDescriptor::default())
             };
+            let cells = placed.hide.as_ref().zip(self.stage.as_ref()).map(|(hide, stage)| {
+                let (uniforms, bind_group) = self.reading(device, &stage.view);
+                let view = drawn_texture(device, CELL_FORMAT, hide.cells.into());
+                Cells { size: hide.cells, view, uniforms, bind_group }
+            });
+            let luma_view = cells.as_ref().map_or_else(|| view(&luma), |cells| cells.view.clone());
             let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("cannotcut viewer"),
                 layout: &self.layout,
@@ -461,7 +708,7 @@ impl Pipeline {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view(&luma)),
+                        resource: wgpu::BindingResource::TextureView(&luma_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
@@ -484,6 +731,7 @@ impl Pipeline {
                 alpha,
                 alpha_size,
                 see_through,
+                cells,
                 uniforms,
                 bind_group,
                 holds: None,
@@ -533,7 +781,11 @@ impl Pipeline {
             let half = [plate.width * width / 2.0, plate.height * height / 2.0];
             let shape = &mut uniforms[84 + RGB_UNIFORMS..];
             shape[..4].copy_from_slice(&[half[0], half[1], 1.0, opacity]);
-            shape[4..].copy_from_slice(&plate.round);
+            shape[4..8].copy_from_slice(&plate.round);
+        }
+        if let (Some(hide), Some(cells)) = (&placed.hide, &held.cells) {
+            uniforms[84 + RGB_UNIFORMS + 8..].copy_from_slice(&hide.uniforms);
+            queue.write_buffer(&cells.uniforms, 0, &bytes_of(&hide.average));
         }
         let mut bytes = [0; UNIFORM_BYTES];
         for (chunk, value) in bytes.chunks_exact_mut(size_of::<f32>()).zip(uniforms) {
@@ -541,6 +793,24 @@ impl Pipeline {
         }
         queue.write_buffer(&held.uniforms, 0, &bytes);
     }
+}
+
+/// How the means of cells are kept: as gamma-encoded colours, as they are averaged.
+const CELL_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
+
+/// A texture to draw into and read from.
+fn drawn_texture(device: &wgpu::Device, format: wgpu::TextureFormat, [width, height]: [u32; 2]) -> wgpu::TextureView {
+    let texture = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("cannotcut viewer hiding"),
+        size: wgpu::Extent3d { width: width.max(1), height: height.max(1), depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+        view_formats: &[],
+    });
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
 fn plane_texture(
@@ -837,7 +1107,7 @@ mod tests {
 mod shader_tests {
     #[test]
     fn the_shader_is_valid_wgsl() {
-        let source = include_str!("viewer.wgsl");
+        for source in [include_str!("viewer.wgsl"), include_str!("hide.wgsl")] {
         let module = naga::front::wgsl::parse_str(source)
             .unwrap_or_else(|error| panic!("{}", error.emit_to_string(source)));
         naga::valid::Validator::new(
@@ -846,6 +1116,7 @@ mod shader_tests {
         )
         .validate(&module)
         .unwrap_or_else(|error| panic!("{error:?}"));
+        }
     }
 }
 
@@ -860,6 +1131,7 @@ mod drawing_tests {
     /// A shape drawn on the GPU over nothing covers what it does in a film.
     #[test]
     fn the_shader_draws_shapes_as_a_film_has_them() {
+        let _alone = crate::alone_on_the_gpu();
         let instance = wgpu::Instance::default();
         let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU to try it on");
@@ -869,9 +1141,9 @@ mod drawing_tests {
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
         for plate in [
-            Plate { width: 0.5, height: 0.4, round: [0.0, 0.3, 1.0, 0.6] },
-            Plate { width: 0.225, height: 0.4, round: [1.0; 4] },
-            Plate { width: 1.0, height: 1.0, round: [0.0; 4] },
+            Plate { width: 0.5, height: 0.4, round: [0.0, 0.3, 1.0, 0.6], hides: None },
+            Plate { width: 0.225, height: 0.4, round: [1.0; 4], hides: None },
+            Plate { width: 1.0, height: 1.0, round: [0.0; 4], hides: None },
         ] {
             let title = Title { color: [255, 255, 255, 255], ..Title::shape(plate) };
             let wanted = cannotcut_export::draw_title(&title, SIZE).alpha;
@@ -892,9 +1164,10 @@ mod drawing_tests {
         }
     }
 
-    /// Looked at from closer by and moved, the frame goes where the handles take it to be.
+    /// A shape hides what is under it on the GPU as it does in a film, and shows nothing of it.
     #[test]
-    fn a_zoomed_frame_is_drawn_where_it_is_said_to_be() {
+    fn a_shape_hides_what_is_under_it_as_in_a_film() {
+        let _alone = crate::alone_on_the_gpu();
         let instance = wgpu::Instance::default();
         let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU to try it on");
@@ -903,7 +1176,59 @@ mod drawing_tests {
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
         let format = wgpu::TextureFormat::Rgba8Unorm;
         let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
-        let plate = Plate { width: 1.0, height: 1.0, round: [0.0; 4] };
+        let words = Title { size: 0.06, ..Title::new("a secret nobody should read, of 1234 5678") };
+        for way in HideWay::ALL {
+            let hides = Some(cannotcut_timeline::Hide::new(way));
+            let plate = Plate { width: 0.6, height: 0.5, round: [0.3, 0.0, 1.0, 0.0], hides };
+            let mut timeline = Timeline::new("t", Rate::new(30, 1));
+            timeline.apply(&Edit::SetCanvas { size: Some(SIZE) }).unwrap();
+            for (track, title) in [(0, words.clone()), (1, Title::shape(plate))] {
+                if track > 0 {
+                    let kind = cannotcut_timeline::TrackKind::Video;
+                    timeline.apply(&Edit::AddTrack { index: track, kind, name: "b".to_string() }).unwrap();
+                }
+                let clip = NewClip::title(title, 30, Rate::new(30, 1));
+                timeline.apply(&Edit::Place { track, at: 0, clip, mode: Placement::Overwrite }).unwrap();
+            }
+            let shots = timeline.shots_at(0);
+            assert_eq!(shots.len(), 2);
+            let drawn_words = cannotcut_export::draw_title(&words, SIZE).alpha;
+            let pictures = [YuvPicture::words(SIZE, words.color, drawn_words, None), YuvPicture::shape(SIZE, [255; 4], plate)];
+            let layers: Vec<_> =
+                pictures.into_iter().zip(&shots).map(|(picture, shot)| (picture, shot.framing.clone(), shot.reveal)).collect();
+            let composite = Composite { frame: SIZE, view: FrameView::FIT, layers };
+            let drawn = draw(&composite, &mut pipeline, &device, &queue, format);
+            let (width, height, film) = cannotcut_export::frame_rgb(&timeline, None, 0).unwrap();
+            assert_eq!((width, height), SIZE);
+            let (mut sum, mut most) = (0, 0);
+            for (at, (drawn, film)) in drawn.chunks_exact(4).zip(film.chunks_exact(3)).enumerate() {
+                let off = (i32::from(drawn[0]) - i32::from(film[0])).abs();
+                sum += off;
+                let (x, y) = (at as f32 % 640.0 - 320.0, (at / 640) as f32 - 180.0);
+                if plate.distance([x, y], 0.6 * 640.0, 0.5 * 360.0) < -2.0 {
+                    assert!(off <= 8, "{way:?} at {x}, {y}: {} not {}", drawn[0], film[0]);
+                    most = most.max(film[0]);
+                }
+            }
+            assert!(sum < 640 * 360, "{way:?}: {sum} off in all");
+            // White words are no more than a grey smear.
+            assert!((20..190).contains(&most), "{way:?}: {most}");
+        }
+    }
+
+    /// Looked at from closer by and moved, the frame goes where the handles take it to be.
+    #[test]
+    fn a_zoomed_frame_is_drawn_where_it_is_said_to_be() {
+        let _alone = crate::alone_on_the_gpu();
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU to try it on");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
+        let plate = Plate { width: 1.0, height: 1.0, round: [0.0; 4], hides: None };
         let title = Title { color: [255, 255, 255, 255], ..Title::shape(plate) };
         let mut timeline = Timeline::new("t", Rate::new(30, 1));
         let clip = NewClip::title(title.clone(), 30, Rate::new(30, 1));
@@ -932,6 +1257,7 @@ mod drawing_tests {
     /// Words, and the same in another colour without their cover sent again.
     #[test]
     fn words_drawn_and_recoloured_cover_what_they_do_in_a_film() {
+        let _alone = crate::alone_on_the_gpu();
         let instance = wgpu::Instance::default();
         let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
             eprintln!("no GPU to try it on");
@@ -989,7 +1315,7 @@ mod drawing_tests {
         });
         let view = target.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
-        {
+        let direct = {
             let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                 color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                     view: &view,
@@ -1002,7 +1328,11 @@ mod drawing_tests {
                 })],
                 ..wgpu::RenderPassDescriptor::default()
             });
-            shader::Primitive::draw(composite, pipeline, &mut pass);
+            shader::Primitive::draw(composite, pipeline, &mut pass)
+        };
+        if !direct {
+            let all = Rectangle { x: 0, y: 0, width: SIZE.0, height: SIZE.1 };
+            shader::Primitive::render(composite, pipeline, &mut encoder, &view, &all);
         }
         encoder.copy_texture_to_buffer(
             target.as_image_copy(),

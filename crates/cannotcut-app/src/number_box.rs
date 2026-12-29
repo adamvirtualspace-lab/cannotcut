@@ -5,6 +5,8 @@
 //! What is typed is a number in the units shown (a percent, degrees, seconds), with + - * /
 //! and brackets; the units' own marks (%, °, s, x) are passed over, so `120%*2` is `120*2`.
 
+use crate::film_tools::PauseNumber;
+use crate::sound_tab::DipNumber;
 use cannotcut_timeline::{Field, GradeProperty, MOST_BLUR, Property, StyleProperty, TextProperty};
 use iced::advanced::layout;
 use iced::advanced::renderer;
@@ -35,6 +37,12 @@ pub enum NumberKey {
     Saturation(Ink),
     Brightness(Ink),
     Volume,
+    Pitch,
+    FadeIn,
+    FadeOut,
+    Loudness,
+    Dip(DipNumber),
+    Pause(PauseNumber),
     CanvasWidth,
     CanvasHeight,
     Speed,
@@ -65,6 +73,8 @@ impl NumberKey {
             Self::PlateWidth | Self::PlateHeight | Self::PlateRound(_) | Self::Saturation(_) | Self::Brightness(_) => 100.0,
             Self::Channel(..) => 1.0,
             Self::TransitionBlur => 100.0 / MOST_BLUR,
+            Self::Dip(DipNumber::Under | DipNumber::Between) => 100.0,
+            Self::Pitch | Self::FadeIn | Self::FadeOut | Self::Loudness | Self::Dip(_) | Self::Pause(_) => 1.0,
             Self::Speed | Self::TransitionLength | Self::Light | Self::CanvasWidth | Self::CanvasHeight => 1.0,
         }
     }

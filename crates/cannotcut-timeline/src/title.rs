@@ -67,6 +67,44 @@ pub struct Title {
     pub plate: Option<Plate>,
 }
 
+/// A shape that hides what is under it, rather than covering it with its colour. What is under
+/// it is averaged in square cells, so that nothing smaller than one is left to be read.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hide {
+    pub way: HideWay,
+    /// A cell's side, as a share of the frame's height.
+    pub size: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HideWay {
+    /// The cells run into each other.
+    Blur,
+    /// Each cell is one big pixel.
+    Pixels,
+}
+
+impl Hide {
+    /// The smallest and largest cells: never so small that words could be made out.
+    pub const SIZES: std::ops::RangeInclusive<f32> = 0.03..=0.2;
+    pub const USUAL: f32 = 0.05;
+
+    pub fn new(way: HideWay) -> Self {
+        Self { way, size: Self::USUAL }
+    }
+}
+
+impl HideWay {
+    pub const ALL: [Self; 2] = [Self::Blur, Self::Pixels];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Blur => "blur",
+            Self::Pixels => "pixels",
+        }
+    }
+}
+
 /// A box with rounded corners, in the middle of the frame until the clip's transform moves it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Plate {
@@ -76,6 +114,8 @@ pub struct Plate {
     /// How round each corner is, from 0, square, to 1, as round as goes: half the shorter side.
     /// Top left, top right, bottom right, bottom left.
     pub round: [f32; 4],
+    /// Hides what is under it; its colour is not seen then.
+    pub hides: Option<Hide>,
 }
 
 impl Plate {
@@ -86,7 +126,11 @@ impl Plate {
     pub fn within(self) -> Self {
         let side = |side: f32| if side.is_finite() { side.clamp(*Self::SIDES.start(), 1.0) } else { 0.3 };
         let round = |round: f32| if round.is_finite() { round.clamp(0.0, 1.0) } else { 0.0 };
-        Self { width: side(self.width), height: side(self.height), round: self.round.map(round) }
+        let within = |hide: Hide| {
+            let size = if hide.size.is_finite() { hide.size } else { Hide::USUAL };
+            Hide { size: size.clamp(*Hide::SIZES.start(), *Hide::SIZES.end()), ..hide }
+        };
+        Self { width: side(self.width), height: side(self.height), round: self.round.map(round), hides: self.hides.map(within) }
     }
 
     /// How far a point is from its edge, below nought inside it. The point is from its middle,
@@ -105,7 +149,11 @@ impl Plate {
     }
 
     fn value(&self) -> Value {
-        json!({ "width": self.width, "height": self.height, "round": self.round })
+        let mut value = json!({ "width": self.width, "height": self.height, "round": self.round });
+        if let Some(hide) = self.hides {
+            value["hides"] = json!({ "way": hide.way.key(), "size": hide.size });
+        }
+        value
     }
 
     fn from_value(value: &Value) -> Self {
@@ -116,6 +164,11 @@ impl Plate {
         Self {
             width: number(value.get("width"), 0.3),
             height: number(value.get("height"), 0.3),
+            hides: value.get("hides").and_then(|hide| {
+                let way = hide.get("way").and_then(Value::as_str)?;
+                let way = HideWay::ALL.into_iter().find(|known| known.key() == way)?;
+                Some(Hide { way, size: number(hide.get("size"), Hide::USUAL) })
+            }),
             round: std::array::from_fn(|corner| number(round.and_then(|round| round.get(corner)), 0.0)),
         }
         .within()
@@ -151,8 +204,13 @@ impl Title {
 
     /// A short name for the clip it is on: its first line.
     pub fn label(&self) -> String {
-        if self.plate.is_some() {
-            return "Shape".to_string();
+        if let Some(plate) = &self.plate {
+            return match plate.hides.map(|hide| hide.way) {
+                None => "Shape",
+                Some(HideWay::Blur) => "Blur",
+                Some(HideWay::Pixels) => "Pixels",
+            }
+            .to_string();
         }
         let first = self.text.lines().find(|line| !line.trim().is_empty());
         first.unwrap_or("Text").trim().to_string()
@@ -238,10 +296,10 @@ mod tests {
 
     #[test]
     fn a_shape_survives_a_project_file_and_each_corner_is_its_own() {
-        let plate = Plate { width: 0.5, height: 0.25, round: [0.0, 1.0, 0.5, 0.25] };
+        let plate = Plate { width: 0.5, height: 0.25, round: [0.0, 1.0, 0.5, 0.25], hides: Some(Hide { way: HideWay::Pixels, size: 0.125 }) };
         let shape = Title { color: [10, 20, 30, 255], ..Title::shape(plate) };
         assert_eq!(Title::from_value(&shape.value()), shape);
-        assert_eq!(shape.label(), "Shape");
+        assert_eq!(shape.label(), "Pixels");
         // 200 by 100: corners are as round as 50 at most.
         let at = |x: f32, y: f32| plate.distance([x, y], 200.0, 100.0);
         assert_eq!(at(0.0, 0.0), -50.0);
@@ -251,7 +309,7 @@ mod tests {
         let (top_right, bottom_right, bottom_left) = (at(100.0, -50.0), at(100.0, 50.0), at(-100.0, 50.0));
         assert!(top_right > bottom_right && bottom_right > bottom_left && bottom_left > 0.0);
         assert!((top_right - 50.0 * (2.0f32.sqrt() - 1.0)).abs() < 0.001);
-        let wild = Plate { width: 9.0, height: f32::NAN, round: [-1.0, 2.0, 0.5, 0.0] }.within();
+        let wild = Plate { width: 9.0, height: f32::NAN, round: [-1.0, 2.0, 0.5, 0.0], hides: None }.within();
         assert_eq!((wild.width, wild.height, wild.round), (1.0, 0.3, [0.0, 1.0, 0.5, 0.0]));
     }
 

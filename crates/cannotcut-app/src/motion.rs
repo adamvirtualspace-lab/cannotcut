@@ -886,6 +886,7 @@ mod tests {
         use iced_runtime::user_interface::{Cache, UserInterface};
 
         assert!(on(), "there are only splashes with motion on");
+        let _alone = crate::alone_on_the_gpu();
         let made = <iced::Renderer as Headless>::new(
             iced::Font::DEFAULT,
             iced::Pixels(16.0),

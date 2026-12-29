@@ -465,6 +465,7 @@ dependencies = [
  "cannotcut-export",
  "cannotcut-media",
  "cannotcut-timeline",
+ "clipboard-win",
  "iced",
  "iced_runtime",
  "memory-stats",
@@ -490,6 +491,7 @@ dependencies = [
 name = "cannotcut-control"
 version = "0.1.0"
 dependencies = [
+ "cannotcut-audio",
  "cannotcut-export",
  "cannotcut-media",
  "cannotcut-timeline",

@@ -9,7 +9,7 @@ use crate::title::Title;
 use crate::animate::{Pose, TEXT_PROPERTIES, TextAnimation, TextProperty, pose};
 use crate::grade::{GRADE_PROPERTIES, GradeProperty};
 use crate::style::{Style, StyleProperty};
-use crate::transform::{Keyed, Keyframes, Transform, transform_at};
+use crate::transform::{Key, Keyed, Keyframes, Transform, transform_at};
 use crate::transition::{Phase, Transition, progress};
 
 /// No timeline is longer than this many frames; keeps frame arithmetic far from overflowing.
@@ -151,6 +151,11 @@ impl Media {
             project: None,
             title: Some(title),
         }
+    }
+
+    /// Whether the two are the same file.
+    pub fn is_same(&self, other: &Self) -> bool {
+        self.target.is_some() && self.target == other.target
     }
 
     /// The same media showing other words: what a text clip edited plays.
@@ -380,11 +385,45 @@ pub struct Clip {
     pub transparency: bool,
     /// Whether the voice in its sound is heard, and the rest.
     pub vocals: Vocals,
+    /// How many semitones its sound is raised, or lowered, on top of what its speed does.
+    pub pitch: f32,
+    /// For how many frames from its start its sound comes up, and before its end goes down. As
+    /// they go by its edges, trimming leaves them there. More than fits is shared out: see
+    /// [`fades`](Self::fades).
+    pub fade_in: i64,
+    pub fade_out: i64,
+    /// Whether moments that would be too loud once raised are turned down.
+    pub limit: bool,
+    /// How its volume was last made to go down under a voice, if it was.
+    pub dips: Option<Dips>,
     pub extras: Extras,
 }
 
-/// The loudest the volume slider and the agent's tools go: 4 is 400%. A file may say more.
-pub const MOST_VOLUME: f32 = 4.0;
+/// Music turned down under a voice by volume keyframes: how, and which those are.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Dips {
+    /// The track the voice is on.
+    pub voice: usize,
+    /// The volume while somebody speaks, and while nobody does.
+    pub under: f32,
+    pub between: f32,
+    /// How long, in seconds, nobody has to speak for it to come up again, and how long that
+    /// takes.
+    pub pause: f64,
+    pub change: f64,
+    /// The keyframes made, as they were made: one no longer so was changed by hand.
+    pub made: Vec<Key>,
+}
+
+impl Dips {
+    pub const USUAL: Self = Self { voice: 0, under: 0.08, between: 0.3, pause: 1.5, change: 0.5, made: Vec::new() };
+}
+
+/// The loudest a clip is made: 40 is 32 dB. A file may say more.
+pub const MOST_VOLUME: f32 = 40.0;
+
+/// How far a clip's pitch goes, in semitones.
+pub const PITCHES: std::ops::RangeInclusive<f32> = -24.0..=24.0;
 
 /// A clip's volume, as a number that can have keyframes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -498,10 +537,46 @@ impl Clip {
         style
     }
 
+    /// The pitch that undoes what the clip's speed does to its sound, as far as it can.
+    pub fn counter_pitch(&self) -> f32 {
+        // Not -0 at the usual speed.
+        ((-12.0 * self.speed.log2()) as f32 + 0.0).clamp(*PITCHES.start(), *PITCHES.end())
+    }
+
+    /// How long its fades are in this many frames: as set, or less where both do not fit.
+    pub fn fades(&self) -> (i64, i64) {
+        let (fade_in, fade_out) = (self.fade_in.clamp(0, self.duration), self.fade_out.clamp(0, self.duration));
+        let both = fade_in + fade_out;
+        if both <= self.duration {
+            return (fade_in, fade_out);
+        }
+        let first = fade_in * self.duration / both;
+        (first, self.duration - first)
+    }
+
     /// Where in the media the clip is `offset` timeline frames in, as `source_start` counts:
     /// timeline frames of the media as recorded. Its keyframes are placed in the same count.
     pub fn source_at(&self, offset: i64) -> i64 {
         self.source_start + (offset as f64 * self.speed).round() as i64
+    }
+
+    /// Has the clip begin at `source` in its media; its keyframes stay where they are in it.
+    pub(crate) fn start_from(&mut self, source: i64) {
+        let by = source - self.source_start;
+        self.source_start = source;
+        self.shift_keys(by);
+    }
+
+    /// Moves every keyframe the clip has `by` frames later in the media.
+    pub(crate) fn shift_keys(&mut self, by: i64) {
+        self.volume_keys.shift(by);
+        if let Some(dips) = &mut self.dips {
+            dips.made.iter_mut().for_each(|key| key.at += by);
+        }
+        self.keyframes.shift(by);
+        self.grade_keys.shift(by);
+        self.style_keys.shift(by);
+        self.animation_keys.shift(by);
     }
 
     /// How many timeline frames into the clip the media gets to `source` (as `source_at`
@@ -563,15 +638,18 @@ impl Item {
                 Self::Gap(rest)
             }
             Self::Clip(clip) => {
-                // The second part follows straight on: the first keeps the way in.
+                // The second part follows straight on: the first keeps the way in, the second
+                // the fade at the end.
                 let rest = Clip {
                     id: new_id(next_id),
                     source_start: clip.source_at(at),
                     duration: clip.duration - at,
                     transition_in: None,
+                    fade_in: 0,
                     ..clip.clone()
                 };
                 clip.duration = at;
+                clip.fade_out = 0;
                 Self::Clip(rest)
             }
         }
@@ -604,6 +682,12 @@ pub struct Track {
     /// one taken out or shortened closes the gap. Otherwise clips go where they are put, with
     /// gaps between them. The main track starts so.
     pub magnetic: bool,
+    /// Said to hold subtitles, or not to; None leaves it to how it looks (see
+    /// `Timeline::subtitle_tracks`).
+    pub subtitles: Option<bool>,
+    /// Said to hold music, or not to; None leaves it to how it looks (see
+    /// `Timeline::music_tracks`).
+    pub music: Option<bool>,
     pub extras: Extras,
     pub(crate) items: Vec<Item>,
 }
@@ -617,6 +701,8 @@ impl Track {
             muted: false,
             hidden: false,
             magnetic: false,
+            subtitles: None,
+            music: None,
             extras: Extras::default(),
             items: Vec::new(),
         }
@@ -803,6 +889,8 @@ pub struct Timeline {
     /// The media panel's folders by their paths, those in others too, with every folder on the
     /// way to one. They sort only the panel, not the files on disk.
     pub(crate) folders: Vec<String>,
+    /// Read from a file a newer cannotcut wrote, which is not to be saved over.
+    pub(crate) newer: bool,
 }
 
 /// The smallest and largest a side of the canvas can be.
@@ -826,6 +914,7 @@ impl Timeline {
             canvas: None,
             assets: Vec::new(),
             folders: Vec::new(),
+            newer: false,
         }
     }
 

@@ -25,7 +25,9 @@ use live::Live;
 const PROTOCOL_VERSION: &str = "2025-06-18";
 const KNOWN_VERSIONS: [&str; 4] = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
-const INSTRUCTIONS: &str = "Edits video in cannotcut. Call get_project first: it lists the tracks and clips with their numbers, and times in frames. Each change is one undo step. Use render_frame to look at the result. When cannotcut's window is open the changes show up there live and are left for the user to save; otherwise a project file is edited and saved after each change (open_project or new_project picks it).";
+const INSTRUCTIONS: &str = "Edits video in cannotcut. Call get_project first: it lists the tracks and clips with their numbers, and times in frames. Each change is one undo step. Use batch for several changes at once. Use render_frame to look at the result, and render_frames to see motion. When cannotcut's window is open the changes show up there live and are left for the user to save; otherwise a project file is edited and saved after each change (open_project or new_project picks it).";
+
+const OTHER_VERSION: &str = "the cannotcut that is open and this MCP server are of different versions: some tools may be missing or refused. Rebuild or update both, then start them again.";
 
 /// Which way the tools reach a project.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,7 +52,15 @@ impl Server {
             }
             if let Some(live) = &mut self.live {
                 match live.call(tool, args) {
-                    Ok(answer) => return answer,
+                    Ok(answer) => {
+                        let differs = live.differs && tool == "get_project";
+                        return answer.map(|mut answer| {
+                            if let Some(answer) = answer.as_object_mut().filter(|_| differs) {
+                                answer.insert("warning".to_string(), json!(OTHER_VERSION));
+                            }
+                            answer
+                        });
+                    }
                     // Gone while asked: closed, most likely. What was asked was meant for the
                     // project in its window, so it is not carried out on a file instead; the
                     // next request finds the editor again, or goes to a file.
@@ -70,7 +80,7 @@ impl Server {
         self.files.refresh();
         match cannotcut_control::run(&mut self.files, tool, args)? {
             Reply::Done(answer) => Ok(answer),
-            Reply::Render(job) => job.run(),
+            Reply::Work(work) => work(),
         }
     }
 }

@@ -124,6 +124,7 @@ pub fn with_plate(was: &Plate, made: &Plate, own: Plate) -> Plate {
         width: changed(was.width, made.width, own.width),
         height: changed(was.height, made.height, own.height),
         round: std::array::from_fn(|corner| changed(was.round[corner], made.round[corner], own.round[corner])),
+        hides: if made.hides == was.hides { own.hides } else { made.hides },
     }
 }
 
@@ -246,7 +247,7 @@ mod tests {
         let own = Grade { saturation: 0.0, ..Grade::NEUTRAL };
         let result = with_grade(&was, &made, own);
         assert_eq!((result.exposure, result.saturation, result.wheels[1].x), (1.0, 0.0, 0.5));
-        let plate = |width, round| Plate { width, height: 0.3, round };
+        let plate = |width, round| Plate { width, height: 0.3, round, hides: None };
         let result = with_plate(&plate(0.5, [0.0; 4]), &plate(0.5, [0.0, 1.0, 0.0, 0.0]), plate(0.2, [0.4; 4]));
         assert_eq!(result, plate(0.2, [0.4, 1.0, 0.4, 0.4]));
     }

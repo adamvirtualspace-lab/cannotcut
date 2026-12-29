@@ -28,6 +28,8 @@ naga = { version = "27.0.3", features = ["wgsl-in"] }
 [target.'cfg(windows)'.dependencies]
 # To colour the window's title bar to match the app.
 raw-window-handle.workspace = true
+# To copy a frame as a picture: iced's clipboard, which uses it too, has text alone.
+clipboard-win = "5.4.1"
 
 [target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true

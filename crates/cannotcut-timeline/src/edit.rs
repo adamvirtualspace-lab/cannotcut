@@ -1,15 +1,16 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 use std::path::Path;
 use std::sync::Arc;
 
 use crate::Grade;
 use crate::model::{
-    Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MAX_FRAMES, Media, Rate, SPEEDS, Timeline, Track, TrackKind,
+    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MAX_FRAMES, Media, PITCHES, Rate, SPEEDS, Timeline, Track, TrackKind,
     Vocals, VolumeProperty, is_in_folder, new_id, parent_folder, tidy_folder,
 };
 use crate::nest::Projects;
+use crate::ripple::Fit;
 use crate::animate::{TextAnimation, TextProperty};
 use crate::grade::GradeProperty;
 use crate::style::{Style, StyleProperty};
@@ -180,6 +181,27 @@ pub enum Edit {
         clip: ClipId,
         vocals: Vocals,
     },
+    /// Raises a clip's sound by some semitones, or lowers it, on top of what its speed does.
+    SetPitch {
+        clip: ClipId,
+        pitch: f32,
+    },
+    /// Sets for how many frames a clip's sound comes up at its start and goes down at its end.
+    SetFades {
+        clip: ClipId,
+        fade_in: i64,
+        fade_out: i64,
+    },
+    /// Turns down moments of a clip that would be too loud once raised, or leaves them.
+    SetLimit {
+        clip: ClipId,
+        on: bool,
+    },
+    /// Notes how a clip's volume keyframes were made to turn it down under a voice.
+    SetDips {
+        clip: ClipId,
+        dips: Option<Dips>,
+    },
     /// Sets how loud a clip's sound plays: 1 as recorded, 0 silent.
     SetVolume {
         clip: ClipId,
@@ -260,6 +282,38 @@ pub enum Edit {
         track: usize,
         magnetic: bool,
     },
+    /// Puts a marker at a frame, or names the one there; without a name, takes it away.
+    SetMarker {
+        frame: i64,
+        name: Option<String>,
+    },
+    MoveMarker {
+        from: i64,
+        to: i64,
+    },
+    /// Takes time out of the film on every track but those kept (see the `ripple` module). The
+    /// ranges can be many, in any order.
+    RemoveTime {
+        ranges: Vec<(i64, i64)>,
+        keep: Vec<usize>,
+        fit: Fit,
+    },
+    /// Puts empty time in at a frame, on every track but those kept.
+    InsertTime {
+        at: i64,
+        frames: i64,
+        keep: Vec<usize>,
+    },
+    /// Says that a track holds music, or that it does not, or leaves it to how it looks.
+    SetMusic {
+        track: usize,
+        on: Option<bool>,
+    },
+    /// Says that a track holds subtitles, or that it does not, or leaves it to how it looks.
+    SetSubtitles {
+        track: usize,
+        on: Option<bool>,
+    },
     /// Turns clips into one that plays them: a compound clip. `media` is the project made of
     /// them by [`Timeline::compound`], kept inside this one or saved as a file of its own. The
     /// clips are taken off and the compound clip covers the time from the first one's start
@@ -272,6 +326,17 @@ pub enum Edit {
     SetMedia {
         clip: ClipId,
         media: Arc<Media>,
+    },
+    /// Makes clips play another file. All else of them stays: where they are, their length, the
+    /// place in the file they start from, speed, keyframes, looks and transitions. Refused
+    /// where the new file ends before a clip does. In the project's media the new file is added
+    /// or, with `old`, takes the place of that one.
+    Replace {
+        clips: Vec<ClipId>,
+        old: Option<Arc<Media>>,
+        with: Asset,
+        /// Where in the new file they start instead, as `Clip::source_start` counts.
+        start: Option<i64>,
     },
     /// Puts media at hand in the project without placing it; what is there already stays once.
     AddAssets {
@@ -328,6 +393,10 @@ impl Edit {
             Self::Cross { .. } => "Crossfade",
             Self::SetVolume { .. } => "Volume",
             Self::SetVocals { .. } => "Vocals",
+            Self::SetPitch { .. } => "Pitch",
+            Self::SetFades { .. } => "Fades",
+            Self::SetLimit { .. } => "Limit peaks",
+            Self::SetDips { .. } => "Dip under voice",
             Self::SetTransparency { on: true, .. } => "Use transparency",
             Self::SetTransparency { on: false, .. } => "Ignore transparency",
             Self::SetMuted { muted: true, .. } => "Mute",
@@ -347,8 +416,16 @@ impl Edit {
             Self::SetGrade { .. } => "Colour",
             Self::SetMagnetic { magnetic: true, .. } => "Magnetic track",
             Self::SetMagnetic { magnetic: false, .. } => "Free track",
+            Self::SetSubtitles { .. } => "Subtitles",
+            Self::SetMusic { .. } => "Music",
+            Self::RemoveTime { .. } => "Take out time",
+            Self::InsertTime { .. } => "Add time",
+            Self::SetMarker { name: Some(_), .. } => "Marker",
+            Self::SetMarker { name: None, .. } => "Remove marker",
+            Self::MoveMarker { .. } => "Move marker",
             Self::Compound { .. } => "Compound clip",
             Self::SetMedia { .. } => "Edit inside",
+            Self::Replace { .. } => "Replace file",
             Self::AddAssets { .. } => "Import",
             Self::RemoveAsset { .. } => "Remove from media",
             Self::MoveAssets { .. } => "Move media",
@@ -453,6 +530,11 @@ pub enum EditError {
     TrimTooFar { allowed: RangeInclusive<i64> },
     /// An edit of chosen clips was given none.
     NoClips,
+    /// The file to put in ends before a clip does: by how many frames at most, and for how many
+    /// clips.
+    TooShort { frames: i64, clips: usize },
+    /// The file to put in has sound alone, and a clip is on a video track.
+    NoPictures,
     /// This clip stands where the compound clip would go, and is not one of its clips.
     InTheWay(ClipId),
 }
@@ -475,6 +557,14 @@ impl fmt::Display for EditError {
                 allowed.end()
             ),
             Self::NoClips => f.write_str("no clips are selected"),
+            Self::TooShort { frames, clips: 1 } => {
+                write!(f, "that file is {frames} frames too short for the clip: trim the clip first")
+            }
+            Self::TooShort { frames, clips } => write!(
+                f,
+                "that file is too short for {clips} of the clips, by up to {frames} frames: trim them first"
+            ),
+            Self::NoPictures => f.write_str("that file has only sound, and the clip is on a video track"),
             Self::InTheWay(_) => f.write_str("another clip is in the way on that track"),
         }
     }
@@ -547,6 +637,11 @@ impl Timeline {
                     animation_keys: Keyframes::default(),
                     transparency: true,
                     vocals: Vocals::Keep,
+                    pitch: 0.0,
+                    fade_in: 0,
+                    fade_out: 0,
+                    limit: false,
+                    dips: None,
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -665,6 +760,20 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::SetPitch { clip, pitch } => {
+                if !PITCHES.contains(pitch) {
+                    return Err(EditError::OutOfBounds);
+                }
+                self.alter(*clip, |clip| clip.pitch = *pitch)
+            }
+            Edit::SetFades { clip, fade_in, fade_out } => {
+                if !(0..=MAX_FRAMES).contains(fade_in) || !(0..=MAX_FRAMES).contains(fade_out) {
+                    return Err(EditError::OutOfBounds);
+                }
+                self.alter(*clip, |clip| (clip.fade_in, clip.fade_out) = (*fade_in, *fade_out))
+            }
+            Edit::SetDips { clip, dips } => self.alter(*clip, |clip| clip.dips = dips.clone()),
+            Edit::SetLimit { clip, on } => self.alter(*clip, |clip| clip.limit = *on),
             Edit::SetTransparency { clip, on } => {
                 let (track, index) = self.locate(*clip)?;
                 if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
@@ -908,6 +1017,36 @@ impl Timeline {
                 Arc::make_mut(track).magnetic = *magnetic;
                 Ok(None)
             }
+            Edit::SetMusic { track, on } => {
+                let track = self.tracks.get_mut(*track).ok_or(EditError::NoSuchTrack(*track))?;
+                Arc::make_mut(track).music = *on;
+                Ok(None)
+            }
+            Edit::RemoveTime { ranges, keep, fit } => self.remove_time(ranges, keep, *fit).map(|()| None),
+            Edit::InsertTime { at, frames, keep } => self.insert_time(*at, *frames, keep).map(|()| None),
+            Edit::SetMarker { frame, name } => {
+                if !(0..=MAX_FRAMES).contains(frame) {
+                    return Err(EditError::OutOfBounds);
+                }
+                self.set_marker(*frame, name.as_deref());
+                Ok(None)
+            }
+            Edit::MoveMarker { from, to } => {
+                if !(0..=MAX_FRAMES).contains(to) {
+                    return Err(EditError::OutOfBounds);
+                }
+                // One already there makes way.
+                if from != to {
+                    self.set_marker(*to, None);
+                }
+                self.move_markers(|frame| Some(if frame == *from { *to } else { frame }));
+                Ok(None)
+            }
+            Edit::SetSubtitles { track, on } => {
+                let track = self.tracks.get_mut(*track).ok_or(EditError::NoSuchTrack(*track))?;
+                Arc::make_mut(track).subtitles = *on;
+                Ok(None)
+            }
             Edit::Compound { clips, media } => {
                 let (track, start, duration) = self.compound_place(clips)?;
                 let mut taken = Vec::new();
@@ -942,6 +1081,11 @@ impl Timeline {
                     animation_keys: Keyframes::default(),
                     transparency: true,
                     vocals: Vocals::Keep,
+                    pitch: 0.0,
+                    fade_in: 0,
+                    fade_out: 0,
+                    limit: false,
+                    dips: None,
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -955,6 +1099,10 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::Replace { clips, old, with, start } => {
+                self.replace(clips, old.as_ref(), with, *start)?;
+                Ok(None)
+            }
             Edit::Many { edits, .. } => {
                 let mut created = None;
                 for edit in edits {
@@ -963,6 +1111,82 @@ impl Timeline {
                 Ok(created)
             }
         }
+    }
+
+    /// Changes a clip where it is.
+    fn alter(&mut self, id: ClipId, change: impl FnOnce(&mut Clip)) -> Result<Option<ClipId>, EditError> {
+        let (track, index) = self.locate(id)?;
+        if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
+            change(clip);
+        }
+        Ok(None)
+    }
+
+    /// The clips that play `media`, whatever part of it.
+    pub fn clips_of(&self, media: &Media) -> Vec<ClipId> {
+        self.tracks()
+            .flat_map(|track| track.clips())
+            .filter(|(_, clip)| clip.media.is_same(media))
+            .map(|(_, clip)| clip.id)
+            .collect()
+    }
+
+    /// See [`Edit::Replace`].
+    fn replace(&mut self, clips: &[ClipId], old: Option<&Arc<Media>>, with: &Asset, start: Option<i64>) -> Result<(), EditError> {
+        let rate = self.rate;
+        let new = NewClip::from_asset(with, rate).ok_or(EditError::OutOfBounds)?;
+        let mut short = Vec::new();
+        for id in clips {
+            let (track, index) = self.locate(*id)?;
+            let track = Arc::make_mut(&mut self.tracks[track]);
+            if with.sound && track.kind == TrackKind::Video {
+                return Err(EditError::NoPictures);
+            }
+            let Item::Clip(clip) = &mut track.items[index] else {
+                return Err(EditError::NoSuchClip(*id));
+            };
+            // A name of its own is kept; the file's makes way for the new file's.
+            let file = clip.media.path();
+            if file.is_none_or(|file| file.file_stem().is_some_and(|stem| stem.to_string_lossy() == clip.name)) {
+                clip.name = new.name.clone();
+            }
+            clip.media = new.media.clone();
+            if let Some(start) = start {
+                if start < 0 {
+                    return Err(EditError::OutOfBounds);
+                }
+                clip.start_from(start);
+            }
+            let left = (new.duration - clip.source_start) as f64 / clip.speed;
+            let longest = if left >= 1.0 {
+                clip.longest_at(clip.speed, rate).unwrap_or(clip.duration)
+            } else {
+                left.floor() as i64
+            };
+            if clip.duration > longest {
+                short.push(clip.duration - longest);
+            }
+        }
+        if let Some(frames) = short.iter().max() {
+            return Err(EditError::TooShort { frames: *frames, clips: short.len() });
+        }
+        let known = self.assets.iter().position(|asset| asset.is_same(&with.media));
+        let place = old.and_then(|old| self.assets.iter().position(|asset| asset.is_same(old)));
+        match (place, known) {
+            // The new file was at hand elsewhere: once is enough.
+            (Some(place), Some(known)) if place != known => drop(self.assets.remove(place)),
+            (Some(place), _) => {
+                self.assets[place] = Asset { folder: self.assets[place].folder.clone(), ..with.clone() };
+            }
+            (None, Some(known)) => {
+                self.assets[known] = Asset { folder: self.assets[known].folder.clone(), ..with.clone() };
+            }
+            (None, None) => {
+                self.add_folder(&with.folder);
+                self.assets.push(with.clone());
+            }
+        }
+        Ok(())
     }
 
     /// Where a compound clip of `clips` goes: the lowest track they are on, and the frames from
@@ -1011,6 +1235,8 @@ impl Timeline {
             copy.muted = track.muted;
             copy.hidden = track.hidden;
             copy.magnetic = track.magnetic;
+            copy.subtitles = track.subtitles;
+            copy.music = track.music;
             let mut end = 0;
             for (at, clip) in chosen {
                 let at = at - start;
@@ -1095,8 +1321,30 @@ impl Timeline {
         at: i64,
         mode: Placement,
     ) -> Option<Edit> {
+        self.place_part(asset, None, track, at, mode)
+    }
+
+    /// As [`place_asset`](Self::place_asset), but only `part` of it, in seconds of the file; what
+    /// is before and after stays behind the clip's edges. None too when the file is over before
+    /// the part begins.
+    pub fn place_part(
+        &self,
+        asset: &Asset,
+        part: Option<Range<f64>>,
+        track: Option<usize>,
+        at: i64,
+        mode: Placement,
+    ) -> Option<Edit> {
         let rate = self.rate_with(asset);
-        let clip = NewClip::from_asset(asset, rate)?;
+        let mut clip = NewClip::from_asset(asset, rate)?;
+        if let Some(part) = part {
+            let frame = |seconds: f64| (seconds * rate.as_f64()).round() as i64;
+            let (start, end) = (frame(part.start).max(0), frame(part.end).min(clip.duration));
+            if end <= start {
+                return None;
+            }
+            (clip.source_start, clip.duration) = (start, end - start);
+        }
         let mut edits = vec![Edit::AddAssets { assets: vec![asset.clone()] }];
         if rate != self.rate {
             edits.push(Edit::SetRate { rate });
@@ -1556,6 +1804,16 @@ impl History {
         }
     }
 
+    /// Makes the relative paths in every state full ones, as `Timeline::anchored` does. Not an
+    /// edit: nothing is added to undo.
+    pub fn anchor(&mut self, folder: &Path) {
+        let mut done = HashMap::new();
+        let states = self.undo.iter_mut().chain(self.redo.iter_mut()).map(|(_, state)| state);
+        for timeline in std::iter::once(&mut self.timeline).chain(states) {
+            timeline.anchor(folder, &mut done);
+        }
+    }
+
     /// Name of the edit [`undo`](Self::undo) would take back.
     pub fn undo_label(&self) -> Option<&'static str> {
         self.undo.last().map(|(label, _)| *label)
@@ -1629,6 +1887,113 @@ mod tests {
             })
             .collect();
         described.join(" ")
+    }
+
+    fn file_of(path: &str, frames: i64, sound: bool) -> Asset {
+        Asset::new(Arc::new(Media::from_path(Path::new(path), RATE, frames)), sound)
+    }
+
+    #[test]
+    fn a_clip_plays_another_file_and_keeps_all_else() {
+        let mut timeline = Timeline::new("test", RATE);
+        let first = place(&mut timeline, 0, clip(10, 40), Placement::Insert);
+        let second = place(&mut timeline, 40, clip(100, 60), Placement::Insert);
+        timeline.apply(&Edit::SetVolume { clip: first, volume: 0.5 }).unwrap();
+        timeline.apply(&Edit::SetSpeed { clip: first, speed: 2.0 }).unwrap();
+        let before = timeline.clip(first).unwrap().1.clone();
+        let with = file_of("/clips/b.mp4", 50, false);
+        let mut history = History::new(timeline);
+        history.apply(&Edit::Replace { clips: vec![first], old: None, with: with.clone(), start: None }).unwrap();
+        let after = history.timeline().clip(first).unwrap().1.clone();
+        assert_eq!(after, Clip { name: "b".to_string(), media: with.media.clone(), ..before });
+        assert_eq!(layout(history.timeline(), 0), "c10+20 c100+60");
+        assert_eq!(history.timeline().clip(second).unwrap().1.name, "a");
+        assert_eq!(history.timeline().assets(), [with]);
+        assert!(history.undo());
+        assert!(history.timeline().assets().is_empty());
+        assert_eq!(history.timeline().clips_of(&media(1000)), [first, second]);
+    }
+
+    #[test]
+    fn a_file_is_replaced_wherever_it_plays_and_in_the_media() {
+        let mut timeline = Timeline::new("test", RATE);
+        let first = place(&mut timeline, 0, clip(0, 40), Placement::Insert);
+        let second = place(&mut timeline, 40, NewClip { name: "mine".to_string(), ..clip(20, 60) }, Placement::Insert);
+        let old = Asset { folder: "Shots".to_string(), ..file_of("/clips/a.mp4", 1000, false) };
+        let other = file_of("/clips/c.mp4", 10, false);
+        timeline.apply(&Edit::AddAssets { assets: vec![old.clone(), other.clone()] }).unwrap();
+        let clips = timeline.clips_of(&old.media);
+        let with = file_of("/clips/b.mp4", 80, false);
+        let edit = Edit::Replace { clips: clips.clone(), old: Some(old.media.clone()), with: with.clone(), start: None };
+        timeline.apply(&edit).unwrap();
+        assert_eq!(timeline.clips_of(&with.media), [first, second]);
+        // In the folder the old one was in, and a clip's own name is kept.
+        assert_eq!(timeline.assets(), [Asset { folder: "Shots".to_string(), ..with.clone() }, other.clone()]);
+        assert_eq!(timeline.clip(second).unwrap().1.name, "mine");
+        // One at hand already is not there twice.
+        let longer = Asset { media: file_of("/clips/c.mp4", 100, false).media, ..other };
+        timeline.apply(&Edit::Replace { clips, old: Some(with.media), with: longer, start: None }).unwrap();
+        assert_eq!(timeline.assets().len(), 1);
+    }
+
+    #[test]
+    fn relative_paths_are_made_full_in_every_state() {
+        let mut timeline = Timeline::new("test", RATE);
+        let new = NewClip { media: Arc::new(Media { target: Some("clips/a b.mp4".into()), ..(*media(90)).clone() }), ..clip(0, 40) };
+        let first = place(&mut timeline, 0, new, Placement::Insert);
+        place(&mut timeline, 40, clip(0, 40), Placement::Insert);
+        let inside = Arc::new(Media::inside(timeline.compound(&[first], "inside").unwrap()));
+        let mut history = History::new(timeline);
+        history.apply(&Edit::Compound { clips: vec![first], media: inside }).unwrap();
+        let folder = Path::new(if cfg!(windows) { "C:/films" } else { "/films" });
+        history.anchor(folder);
+        let path = |timeline: &Timeline| timeline.tracks().next().unwrap().clips().next().unwrap().1.media.path().unwrap();
+        let nested = history.timeline().tracks().next().unwrap().clips().next().unwrap().1.media.project.clone();
+        assert_eq!(path(&nested.unwrap().timeline), folder.join("clips/a b.mp4"));
+        assert_eq!(history.timeline().clips_of(&media(1000)).len(), 1);
+        history.undo();
+        assert_eq!(path(history.timeline()), folder.join("clips/a b.mp4"));
+    }
+
+    #[test]
+    fn a_part_of_a_file_goes_in_and_a_file_put_in_can_start_elsewhere() {
+        let mut timeline = Timeline::new("test", Rate::new(25, 1));
+        let file = file_of("/a.mp4", 250, false);
+        let edit = timeline.place_part(&file, Some(2.0..4.0), None, 0, Placement::Insert).unwrap();
+        let id = timeline.apply(&edit).unwrap().unwrap();
+        let clip = timeline.clip(id).unwrap().1;
+        // The first clip gives the project its own 30 frames a second.
+        assert_eq!((clip.source_start, clip.duration), (60, 60));
+        // Up to the end when it asks for more; nothing past it.
+        assert_eq!(timeline.place_part(&file, Some(20.0..30.0), None, 0, Placement::Insert), None);
+        let mut keyframes = Keyframes::default();
+        keyframes.put(crate::Property::X, 70, 0.5);
+        timeline.apply(&Edit::SetKeyframes { clip: id, keyframes }).unwrap();
+        let with = file_of("/b.mp4", 100, false);
+        let start = Some(10);
+        timeline.apply(&Edit::Replace { clips: vec![id], old: None, with: with.clone(), start }).unwrap();
+        let clip = timeline.clip(id).unwrap().1;
+        // The keyframe is still ten frames into the clip.
+        assert_eq!((clip.source_start, clip.keyframes.times()), (10, vec![20]));
+        assert!(timeline.apply(&Edit::Replace { clips: vec![id], old: None, with, start: Some(60) }).is_err());
+    }
+
+    #[test]
+    fn a_file_that_does_not_fit_is_not_put_in() {
+        let mut timeline = Timeline::new("test", RATE);
+        let first = place(&mut timeline, 0, clip(10, 40), Placement::Insert);
+        let second = place(&mut timeline, 40, clip(100, 60), Placement::Insert);
+        let before = timeline.clone();
+        let mut refused = |clips: Vec<ClipId>, with: Asset| {
+            let error = timeline.apply(&Edit::Replace { clips, old: None, with, start: None }).unwrap_err();
+            assert!(timeline.same_as(&before));
+            error
+        };
+        let short = |frames, clips| EditError::TooShort { frames, clips };
+        assert_eq!(refused(vec![first], file_of("/b.mp4", 49, false)), short(1, 1));
+        assert_eq!(refused(vec![first, second], file_of("/b.mp4", 45, false)), short(115, 2));
+        assert_eq!(refused(vec![first], file_of("/b.mp3", 900, true)), EditError::NoPictures);
+        timeline.apply(&Edit::Replace { clips: vec![first], old: None, with: file_of("/b.mp4", 50, false), start: None }).unwrap();
     }
 
     fn assert_tidy(timeline: &Timeline) {
@@ -2132,7 +2497,7 @@ mod tests {
     fn a_shape_put_on_top_is_over_all_that_is_seen() {
         let mut timeline = Timeline::new("t", RATE);
         place(&mut timeline, 0, clip(0, 300), Placement::Insert);
-        let plate = crate::Plate { width: 0.5, height: 0.5, round: [0.0; 4] };
+        let plate = crate::Plate { width: 0.5, height: 0.5, round: [0.0; 4], hides: None };
         // Adds one at `at` and says which track it is on, and of how many.
         let add = |timeline: &mut Timeline, at: i64| {
             let id = timeline.apply(&timeline.add_shape_on_top(Title::shape(plate), at, 90)).unwrap().unwrap();

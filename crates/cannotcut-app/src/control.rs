@@ -102,7 +102,7 @@ fn serve_one(stream: TcpStream, token: &str, sender: &mpsc::UnboundedSender<Mess
     // On the reader itself: on Windows a clone of a socket keeps a time limit of its own, and a
     // program that asked for nothing for a while would be cut off.
     reader.get_ref().set_read_timeout(None)?;
-    writeln!(writer, "{}", json!({ "hello": "cannotcut", "version": env!("CARGO_PKG_VERSION") }))?;
+    writeln!(writer, "{}", json!({ "hello": "cannotcut", "version": env!("CARGO_PKG_VERSION"), "build": cannotcut_control::build_mark() }))?;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -155,13 +155,13 @@ impl App {
             Ok(Reply::Done(answer)) => {
                 let _ = request.reply.send(Ok(answer));
             }
-            Ok(Reply::Render(job)) => {
+            Ok(Reply::Work(work)) => {
                 // Drawn away from the window, which goes on being used meanwhile.
                 let reply = request.reply.clone();
                 let started = std::thread::Builder::new()
                     .name("cannotcut-still".to_string())
                     .spawn(move || {
-                        let _ = reply.send(job.run());
+                        let _ = reply.send(work());
                     });
                 if let Err(error) = started {
                     let _ = request.reply.send(Err(error.to_string()));
@@ -303,6 +303,23 @@ impl Host for Live<'_> {
         let task = self.app.export_with(job.path.clone(), options);
         self.tasks.push(task);
         Ok(json!({ "started": job.path, "frames": frames, "about": "export_status follows it; cannotcut shows its progress too" }))
+    }
+
+    fn seek(&mut self, frame: i64) -> Result<i64, String> {
+        let task = self.app.move_playhead(frame);
+        self.tasks.push(task);
+        Ok(self.app.playhead)
+    }
+
+    fn play(&mut self, on: bool) -> Result<(), String> {
+        if on && self.app.history.timeline().duration() == 0 {
+            return Err("the timeline is empty: there is nothing to play".to_string());
+        }
+        if self.app.playback.is_some() != on {
+            let task = self.app.handle(Message::PlayToggled);
+            self.tasks.push(task);
+        }
+        Ok(())
     }
 
     fn export_status(&self) -> Value {

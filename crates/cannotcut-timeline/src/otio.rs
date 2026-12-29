@@ -16,17 +16,21 @@ use serde_json::{Map, Value, json};
 use crate::Grade;
 use crate::Error;
 use crate::model::{
-    Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, LIGHT, Media, Rate, SPEEDS, Timeline, Track,
+    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, LIGHT, MAX_FRAMES, Media, PITCHES, Rate, SPEEDS, Timeline, Track,
     TrackKind, Vocals, new_id, tidy_folder,
 };
 use crate::animate::{TextAnimation, TextProperty};
 use crate::style::{Aim, Style, StyleProperty};
-use crate::transform::{Keyframes, Transform};
+use crate::transform::{Key, Keyframes, Transform};
 use crate::title::Title;
+use crate::rest::{self, known, put_back, put_back_clip, unknown};
 use crate::transition::{Recipe, Transition};
 
 /// The metadata key under which cannotcut keeps what the format has no field for.
 const OWN_METADATA: &str = "cannotcut";
+/// What the files written here are numbered. It goes up when an older cannotcut would do harm by
+/// saving over a newer file, more than it can help by keeping what it does not know.
+pub const FORMAT: u64 = 2;
 /// The `generator_kind` of a text clip's media.
 const TITLE_GENERATOR: &str = "cannotcut.text";
 /// The name OpenTimelineIO gives a clip's media reference when there is only one.
@@ -38,8 +42,13 @@ type Object = Map<String, Value>;
 
 impl Timeline {
     /// Writes the file under another name first and swaps it in, so a crash while saving cannot
-    /// leave half a project behind.
+    /// leave half a project behind. A file of a newer cannotcut is not written over.
     pub fn save(&self, path: &Path) -> Result<(), Error> {
+        if self.newer && fs::read_to_string(path).is_ok_and(|text| format_of(&text) > FORMAT) {
+            return Err(Error(
+                "this project was saved by a newer cannotcut: update this one, or save under another name".to_string(),
+            ));
+        }
         let mut partial = path.as_os_str().to_owned();
         partial.push(".saving");
         let partial = Path::new(&partial);
@@ -49,7 +58,7 @@ impl Timeline {
 
     pub fn to_otio(&self) -> String {
         let mut metadata = self.metadata.clone();
-        let mut own = json!({ "rate": rate_json(self.rate), "light": self.light });
+        let mut own = json!({ "format": FORMAT, "rate": rate_json(self.rate), "light": self.light });
         if let Some((width, height)) = self.canvas {
             own["canvas"] = json!([width, height]);
         }
@@ -59,10 +68,10 @@ impl Timeline {
         if !self.folders.is_empty() {
             own["folders"] = json!(self.folders);
         }
-        metadata.insert(
-            OWN_METADATA.to_string(),
-            own,
-        );
+        if let (Value::Object(own), Some(Value::Object(rest))) = (&mut own, metadata.get(OWN_METADATA)) {
+            put_back(own, rest);
+        }
+        metadata.insert(OWN_METADATA.to_string(), own);
         // Clips are given new ids each time a project is read, so a shadow that follows
         // another clip names that clip by its place among the clips, in order.
         let mut placed = self.clone();
@@ -110,6 +119,7 @@ impl Timeline {
         }
         let mut metadata = child_object(root, "metadata");
         let own = metadata.remove(OWN_METADATA);
+        keep_rest(&mut metadata, own.as_ref(), &known().project);
         let stack = match root.get("tracks") {
             Some(stack) => object(stack, "the timeline's tracks")?,
             None => return Err(Error("the timeline has no tracks".to_string())),
@@ -136,6 +146,7 @@ impl Timeline {
             canvas: own.as_ref().and_then(read_canvas),
             assets: own.as_ref().map(read_assets).unwrap_or_default(),
             folders: Vec::new(),
+            newer: own.as_ref().is_some_and(|own| format_in(own) > FORMAT),
         };
         read_folders(&mut timeline, own.as_ref().unwrap_or(&Value::Null));
         for (index, child) in children(stack).enumerate() {
@@ -156,6 +167,24 @@ impl Timeline {
         let order: Vec<ClipId> = timeline.tracks().flat_map(|track| track.clips()).map(|(_, clip)| clip.id).collect();
         timeline.retarget_aims(|place| order.get(place.0 as usize).copied());
         Ok(timeline)
+    }
+}
+
+/// The number a project's own data has it was written as; those before there were numbers are 1.
+fn format_in(own: &Value) -> u64 {
+    own.get("format").and_then(Value::as_u64).unwrap_or(1)
+}
+
+fn format_of(text: &str) -> u64 {
+    let root: Value = serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or(Value::Null);
+    format_in(&root["metadata"][OWN_METADATA])
+}
+
+/// Keeps in `metadata`, from which our own data was taken, what of that is not known here.
+fn keep_rest(metadata: &mut Object, own: Option<&Value>, known: &Value) {
+    let rest = own.map(|own| unknown(own, known)).unwrap_or_default();
+    if !rest.is_empty() {
+        metadata.insert(OWN_METADATA.to_string(), Value::Object(rest));
     }
 }
 
@@ -198,6 +227,15 @@ fn write_track(track: &Track, index: usize, rate: Rate) -> Value {
     }
     if track.magnetic != (index == 0) {
         own.insert("magnetic".to_string(), json!(track.magnetic));
+    }
+    if let Some(subtitles) = track.subtitles {
+        own.insert("subtitles".to_string(), json!(subtitles));
+    }
+    if let Some(music) = track.music {
+        own.insert("music".to_string(), json!(music));
+    }
+    if let Some(Value::Object(rest)) = metadata.get(OWN_METADATA) {
+        put_back(&mut own, rest);
     }
     if !own.is_empty() {
         metadata.insert(OWN_METADATA.to_string(), Value::Object(own));
@@ -264,9 +302,14 @@ fn read_folders(timeline: &mut Timeline, own: &Value) {
 /// A media reference, as a clip has one.
 fn write_media(media: &Media) -> Value {
     let mut metadata = media.metadata.clone();
+    let mut own = metadata.remove(OWN_METADATA).and_then(|own| own.as_object().cloned()).unwrap_or_default();
+    let title_rest = own.remove(TITLE_REST);
     if media.available.is_none() {
         // Without an available range nothing else in the file says how fast the media runs.
-        metadata.insert(OWN_METADATA.to_string(), json!({ "rate": rate_json(media.rate) }));
+        own.insert("rate".to_string(), rate_json(media.rate));
+    }
+    if !own.is_empty() {
+        metadata.insert(OWN_METADATA.to_string(), Value::Object(own));
     }
     let mut reference = json!({
         "OTIO_SCHEMA": "MissingReference.1",
@@ -283,7 +326,11 @@ fn write_media(media: &Media) -> Value {
     } else if let Some(title) = &media.title {
         reference["OTIO_SCHEMA"] = json!("GeneratorReference.1");
         reference["generator_kind"] = json!(TITLE_GENERATOR);
-        reference["parameters"] = title.value();
+        let mut parameters = title.value();
+        if let (Value::Object(parameters), Some(Value::Object(rest))) = (&mut parameters, &title_rest) {
+            put_back(parameters, rest);
+        }
+        reference["parameters"] = parameters;
     }
     reference
 }
@@ -301,9 +348,7 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if !clip.volume_keys.is_empty() {
         own.insert("volume_keys".to_string(), clip.volume_keys.value());
     }
-    if clip.vocals != Vocals::Keep {
-        own.insert("vocals".to_string(), json!(clip.vocals.key()));
-    }
+    write_sound(clip, |key, value| drop(own.insert(key.to_string(), value)));
     if !clip.transparency {
         own.insert("transparency".to_string(), json!(false));
     }
@@ -328,6 +373,8 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if !clip.animation_keys.is_empty() {
         own.insert("animation_keys".to_string(), clip.animation_keys.value());
     }
+    put_back_clip(&mut own, clip_metadata.get(OWN_METADATA));
+    clip_metadata.remove(OWN_METADATA);
     if !own.is_empty() {
         clip_metadata.insert(OWN_METADATA.to_string(), Value::Object(own));
     }
@@ -398,12 +445,13 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     if !inner.folders.is_empty() {
         own["folders"] = json!(inner.folders);
     }
+    if !inner.stack.markers.is_empty() {
+        own["markers"] = json!(inner.stack.markers);
+    }
     if clip.volume != 1.0 {
         own["volume"] = json!(clip.volume);
     }
-    if clip.vocals != Vocals::Keep {
-        own["vocals"] = json!(clip.vocals.key());
-    }
+    write_sound(clip, |key, value| own[key] = value);
     if !clip.volume_keys.is_empty() {
         own["volume_keys"] = clip.volume_keys.value();
     }
@@ -435,6 +483,9 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
         own["metadata"] = Value::Object(inner.metadata.clone());
     }
     let mut metadata = clip.extras.metadata.clone();
+    if let Value::Object(own) = &mut own {
+        put_back_clip(own, metadata.get(OWN_METADATA));
+    }
     metadata.insert(OWN_METADATA.to_string(), own);
     let tracks: Vec<Value> = inner
         .tracks()
@@ -506,6 +557,7 @@ fn read_track(
     }
     let mut extras = extras(track);
     let own = extras.metadata.remove(OWN_METADATA);
+    keep_rest(&mut extras.metadata, own.as_ref(), &known().track);
     let mut track = Track {
         name: text_of(track, "name"),
         kind,
@@ -522,6 +574,8 @@ fn read_track(
             .as_ref()
             .and_then(|own| own.get("magnetic")?.as_bool())
             .unwrap_or(index == 0),
+        subtitles: own.as_ref().and_then(|own| own.get("subtitles")?.as_bool()),
+        music: own.as_ref().and_then(|own| own.get("music")?.as_bool()),
         extras,
         items,
     };
@@ -548,8 +602,10 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
     let media = read_media(reference, Some(source_duration.1), &name)?;
     let mut extras = extras(clip);
     let speed = take_speed(&mut extras.effects);
-    let grade = take_grade(&mut extras.effects);
+    let (grade, grade_rest) = take_grade(&mut extras.effects);
     let own = extras.metadata.remove(OWN_METADATA);
+    keep_rest(&mut extras.metadata, own.as_ref(), &known().clip);
+    keep_grade_rest(&mut extras.metadata, grade_rest);
     let grade_keys = own
         .as_ref()
         .and_then(|own| own.get("grade_keys"))
@@ -596,6 +652,11 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         animation_keys,
         transparency,
         vocals: own.as_ref().map(read_vocals).unwrap_or_default(),
+        pitch: own.as_ref().map_or(0.0, read_pitch),
+        fade_in: own.as_ref().map_or(0, |own| read_fade(own, "fade_in")),
+        fade_out: own.as_ref().map_or(0, |own| read_fade(own, "fade_out")),
+        limit: own.as_ref().is_some_and(|own| own.get("limit") == Some(&Value::Bool(true))),
+        dips: own.as_ref().and_then(read_dips),
         extras,
     })
 }
@@ -618,6 +679,11 @@ fn read_media(reference: &Object, rate: Option<f64>, name: &str) -> Result<Media
     let available = read_range(reference.get("available_range"))?;
     let mut media_metadata = child_object(reference, "metadata");
     let own = media_metadata.remove(OWN_METADATA);
+    keep_rest(&mut media_metadata, own.as_ref(), &known().media);
+    let title_rest = title.as_ref().and(reference.get("parameters")).map(|read| unknown(read, &known().title));
+    if let Some(rest) = title_rest.filter(|rest| !rest.is_empty()) {
+        keep_in_own(&mut media_metadata, TITLE_REST, rest);
+    }
     let media_rate = own
         .as_ref()
         .and_then(read_own_rate)
@@ -637,6 +703,20 @@ fn read_media(reference: &Object, rate: Option<f64>, name: &str) -> Result<Media
         project: None,
         title,
     })
+}
+
+/// Among what is kept of a text clip's media: what is not known of how its words look.
+const TITLE_REST: &str = "title_rest";
+
+fn keep_in_own(metadata: &mut Object, key: &str, rest: Object) {
+    let own = metadata.entry(OWN_METADATA).or_insert_with(|| json!({}));
+    own[key] = Value::Object(rest);
+}
+
+fn keep_grade_rest(metadata: &mut Object, rest: Object) {
+    if !rest.is_empty() {
+        keep_in_own(metadata, rest::GRADE, rest);
+    }
 }
 
 /// A clip's transform and keyframes, from its own metadata. Keyframes as files kept them
@@ -697,8 +777,10 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
     let name = text_of(stack, "name");
     let mut extras = extras(stack);
     let speed = take_speed(&mut extras.effects);
-    let grade = take_grade(&mut extras.effects);
+    let (grade, grade_rest) = take_grade(&mut extras.effects);
     let own = extras.metadata.remove(OWN_METADATA).unwrap_or(Value::Null);
+    keep_rest(&mut extras.metadata, Some(&own), &known().inside);
+    keep_grade_rest(&mut extras.metadata, grade_rest);
     let inner_rate = read_own_rate(&own)
         .or_else(|| first_rate(stack))
         .unwrap_or(rate);
@@ -724,8 +806,12 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         assets: read_assets(&own),
         folders: Vec::new(),
         tracks: Vec::new(),
-        stack: Extras::default(),
+        stack: Extras {
+            markers: own.get("markers").and_then(Value::as_array).cloned().unwrap_or_default(),
+            ..Extras::default()
+        },
         next_id: 0,
+        newer: false,
     };
     read_folders(&mut inner, &own);
     for (index, child) in children(stack).enumerate() {
@@ -781,6 +867,11 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         animation_keys,
         transparency: true,
         vocals: read_vocals(&own),
+        pitch: read_pitch(&own),
+        fade_in: read_fade(&own, "fade_in"),
+        fade_out: read_fade(&own, "fade_out"),
+        limit: own.get("limit") == Some(&Value::Bool(true)),
+        dips: read_dips(&own),
         extras,
     })
 }
@@ -797,6 +888,57 @@ fn read_own_rate(own: &Value) -> Option<Rate> {
             .filter(|part| *part > 0)
     };
     Some(Rate::new(part("num")?, part("den")?))
+}
+
+/// What is done to a clip's sound besides its volume, a key at a time to `put`.
+fn write_sound(clip: &Clip, mut put: impl FnMut(&str, Value)) {
+    if clip.vocals != Vocals::Keep {
+        put("vocals", json!(clip.vocals.key()));
+    }
+    if clip.pitch != 0.0 {
+        put("pitch", json!(clip.pitch));
+    }
+    if clip.fade_in != 0 {
+        put("fade_in", json!(clip.fade_in));
+    }
+    if clip.fade_out != 0 {
+        put("fade_out", json!(clip.fade_out));
+    }
+    if clip.limit {
+        put("limit", json!(true));
+    }
+    if let Some(dips) = &clip.dips {
+        let made: Vec<Value> = dips.made.iter().map(|key| json!([key.at, key.value])).collect();
+        put("dips", json!({
+            "voice": dips.voice, "under": dips.under, "between": dips.between,
+            "pause": dips.pause, "change": dips.change, "made": made,
+        }));
+    }
+}
+
+fn read_pitch(own: &Value) -> f32 {
+    let pitch = own.get("pitch").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    if pitch.is_finite() { pitch.clamp(*PITCHES.start(), *PITCHES.end()) } else { 0.0 }
+}
+
+fn read_dips(own: &Value) -> Option<Dips> {
+    let dips = own.get("dips")?;
+    let number = |key: &str| dips.get(key).and_then(Value::as_f64).filter(|number| (0.0..1000.0).contains(number));
+    let made = dips.get("made").and_then(Value::as_array).into_iter().flatten().filter_map(|key| {
+        Some(Key { at: key.get(0)?.as_i64()?, value: key.get(1)?.as_f64()? as f32 })
+    });
+    Some(Dips {
+        voice: dips.get("voice")?.as_u64()? as usize,
+        under: number("under")? as f32,
+        between: number("between")? as f32,
+        pause: number("pause")?,
+        change: number("change")?,
+        made: made.collect(),
+    })
+}
+
+fn read_fade(own: &Value, key: &str) -> i64 {
+    own.get(key).and_then(Value::as_i64).unwrap_or(0).clamp(0, MAX_FRAMES)
 }
 
 /// What is heard of a clip's sound, from its own metadata.
@@ -943,28 +1085,36 @@ fn take_speed(effects: &mut Vec<Value>) -> f64 {
 const GRADE_EFFECT: &str = "cannotcut.grade";
 
 /// A clip's colour and filters, from cannotcut's own effect, taken out of its effects; neutral
-/// when it has none, or one that does not make sense.
-fn take_grade(effects: &mut Vec<Value>) -> Grade {
+/// when it has none, or one that does not make sense. With it, what of the effect is not known.
+fn take_grade(effects: &mut Vec<Value>) -> (Grade, Object) {
     let is_grade = |effect: &Value| {
         effect.get("effect_name").and_then(Value::as_str) == Some(GRADE_EFFECT)
     };
     let Some(index) = effects.iter().position(is_grade) else {
-        return Grade::NEUTRAL;
+        return (Grade::NEUTRAL, Object::new());
     };
     let effect = effects.remove(index);
-    effect.get("metadata").map_or(Grade::NEUTRAL, Grade::from_value)
+    match effect.get("metadata") {
+        Some(kept) => (Grade::from_value(kept), unknown(kept, &known().grade)),
+        None => (Grade::NEUTRAL, Object::new()),
+    }
 }
 
 /// A clip's effects as written: those read with it, its colour and filters when it has any,
 /// and its speed when it has one.
 fn effects_with_speed(clip: &Clip) -> Vec<Value> {
     let mut effects = clip.extras.effects.clone();
-    if !clip.grade.is_neutral() {
+    let rest = clip.extras.metadata.get(OWN_METADATA).and_then(|own| own.get(rest::GRADE)?.as_object());
+    if !clip.grade.is_neutral() || rest.is_some() {
+        let mut grade = clip.grade.value();
+        if let (Value::Object(grade), Some(rest)) = (&mut grade, rest) {
+            put_back(grade, rest);
+        }
         effects.push(json!({
             "OTIO_SCHEMA": "Effect.1",
             "name": "",
             "effect_name": GRADE_EFFECT,
-            "metadata": clip.grade.value(),
+            "metadata": grade,
         }));
     }
     if clip.speed != 1.0 {
@@ -1086,6 +1236,110 @@ mod tests {
             ]
         }
     }"#;
+
+    /// Puts `mark` in every object that is cannotcut's own, at every level.
+    fn mark(value: &mut Value, own: bool) {
+        match value {
+            Value::Object(fields) => {
+                for (key, value) in fields.iter_mut() {
+                    // Not into what keyframes and folders are listed in, nor other tools' data.
+                    let plain = ["rate", "aim", "metadata"].contains(&key.as_str());
+                    let inner = key == OWN_METADATA || key == "parameters" || (own && !plain);
+                    mark(value, inner);
+                }
+                let grade = fields.get("effect_name").and_then(Value::as_str) == Some(GRADE_EFFECT);
+                if grade {
+                    mark(&mut fields["metadata"], true);
+                }
+                if own {
+                    fields.insert("of_tomorrow".to_string(), json!({ "deep": [1, 2, 3] }));
+                }
+            }
+            Value::Array(items) => items.iter_mut().for_each(|item| mark(item, false)),
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn what_a_newer_cannotcut_wrote_is_kept_at_every_level() {
+        use crate::{Edit, NewClip, Placement};
+        let rate = Rate::new(30, 1);
+        let mut timeline = Timeline::new("test", rate);
+        let title = Title::shape(crate::Plate { width: 0.5, height: 0.2, round: [0.1; 4], hides: None });
+        let mut made = Vec::new();
+        for (at, clip) in [
+            NewClip::title(title, 30, rate),
+            NewClip::title(Title::new("words"), 30, rate),
+            NewClip::whole("a", Arc::new(Media::from_path(Path::new("/a.mp4"), rate, 60)), rate).unwrap(),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let place = Edit::Place { track: 0, at: at as i64 * 30, clip, mode: Placement::Insert };
+            made.push(timeline.apply(&place).unwrap().unwrap());
+        }
+        for &clip in &made {
+            let mut style = Style::NONE;
+            style.shadow.on = true;
+            let mut animation = TextAnimation::NONE;
+            animation.set(crate::Slot::ALL[0], Some(crate::Animator::STILL));
+            let transform = Transform { x: 0.25, ..Transform::IDENTITY };
+            let grade = Grade { brightness: 0.5, ..Grade::NEUTRAL };
+            for edit in [
+                Edit::SetVolume { clip, volume: 0.5 },
+                Edit::SetTransform { clip, transform },
+                Edit::SetGrade { clip, grade },
+                Edit::SetStyle { clip, style, keyframes: Keyframes::default() },
+                Edit::SetAnimation { clip, animation, keyframes: Keyframes::default() },
+            ] {
+                timeline.apply(&edit).unwrap();
+            }
+        }
+        // One of them in a compound clip.
+        let media = Arc::new(Media::inside(timeline.compound(&made[2..], "inside").unwrap()));
+        timeline.apply(&Edit::Compound { clips: made[2..].to_vec(), media }).unwrap();
+        timeline.apply(&Edit::SetMuted { track: 0, muted: true }).unwrap();
+
+        let mut file: Value = serde_json::from_str(&timeline.to_otio()).unwrap();
+        mark(&mut file, false);
+        let text = file.to_string();
+        assert!(text.matches("of_tomorrow").count() > 20, "{text}");
+        let read = Timeline::from_otio(&text).unwrap();
+        let again: Value = serde_json::from_str(&read.to_otio()).unwrap();
+        assert_eq!(again, file);
+        assert!(read.same_as(&Timeline::from_otio(&read.to_otio()).unwrap()));
+
+        // An edit changes what it changes and leaves the rest; an animator taken off stays off.
+        let mut read = read;
+        let clip = read.tracks().next().unwrap().clips().next().unwrap().1.id;
+        read.apply(&Edit::SetTransform { clip, transform: Transform::IDENTITY }).unwrap();
+        read.apply(&Edit::SetAnimation { clip, animation: TextAnimation::NONE, keyframes: Keyframes::default() }).unwrap();
+        let own = serde_json::from_str::<Value>(&read.to_otio()).unwrap()["tracks"]["children"][0]["children"][0]
+            ["metadata"][OWN_METADATA]
+            .clone();
+        assert_eq!(own["transform"], json!({ "of_tomorrow": { "deep": [1, 2, 3] } }));
+        let again = Timeline::from_otio(&read.to_otio()).unwrap();
+        let clip = again.tracks().next().unwrap().clips().next().unwrap().1;
+        assert_eq!((clip.transform, clip.animation.is_none()), (Transform::IDENTITY, true));
+    }
+
+    #[test]
+    fn a_newer_projects_file_is_not_written_over() {
+        let folder = std::env::temp_dir().join(format!("cannotcut-newer-{}", std::process::id()));
+        fs::create_dir_all(&folder).unwrap();
+        let (path, other) = (folder.join("a.otio"), folder.join("b.otio"));
+        let mut file: Value = serde_json::from_str(&Timeline::new("test", Rate::new(30, 1)).to_otio()).unwrap();
+        file["metadata"][OWN_METADATA]["format"] = json!(FORMAT + 1);
+        let text = file.to_string();
+        fs::write(&path, &text).unwrap();
+        let read = Timeline::from_otio(&text).unwrap();
+        assert!(read.save(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        // Elsewhere it can be saved, and goes on there.
+        read.save(&other).unwrap();
+        read.save(&other).unwrap();
+        fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_file_from_another_tool_is_understood() {

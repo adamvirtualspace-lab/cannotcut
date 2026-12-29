@@ -18,7 +18,7 @@ use crate::number_box::{NumberKey, number_box};
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
 use cannotcut_timeline::{
-    Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, MOST_BLUR, Motion, Order, Recipe,
+    Hide, HideWay, Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, MOST_BLUR, Motion, Order, Recipe,
     Shape, Side as From, Slot, Plate, Style, StyleProperty, TextAnimation, TextProperty, Title, TitleFont,
     Unit, presets, text_presets,
 };
@@ -162,9 +162,12 @@ pub(crate) enum DetailsTab {
     Style,
     Audio,
     Speed,
+    /// The film's subtitles, whatever clip is selected; there while it has some.
+    Subtitles,
 }
 
 impl DetailsTab {
+    /// Those of a clip.
     const ALL: [DetailsTab; 5] = [Self::Clip, Self::Colour, Self::Style, Self::Audio, Self::Speed];
 
     fn name(self) -> &'static str {
@@ -174,6 +177,7 @@ impl DetailsTab {
             Self::Style => "Style",
             Self::Audio => "Audio",
             Self::Speed => "Speed",
+            Self::Subtitles => "Subtitles",
         }
     }
 }
@@ -423,6 +427,10 @@ impl App {
         } else if let Some(outputs) = &self.sound_outputs {
             let card = self.sound_output_dialog(outputs.as_ref(), window);
             Some((card, Some(Message::SoundOutputClosed)))
+        } else if let Some(asking) = &self.film_tools.asking {
+            Some((self.film_dialog(asking), Some(Message::Film(crate::film_tools::FilmAction::Closed))))
+        } else if !self.recovered.is_empty() {
+            Some((self.recover_dialog(), None))
         } else {
             None
         };
@@ -715,6 +723,7 @@ impl App {
             at: drag.at,
             dropped: drag.dropped,
         }))
+        .bands(self.bands())
         .height(height);
         // More tracks than room: they scroll up and down, by whole pixels to stay sharp.
         let most = crate::timeline_panel::most_scrolled(timeline.tracks().len(), height);
@@ -728,7 +737,8 @@ impl App {
             let meter = canvas(crate::level_meter::LevelMeter(self.levels)).width(meter_width).height(height);
             hint(meter, "How loud it is, in decibels. A red light on top: too loud, tap to clear")
         });
-        row![bar, self.track_headers(height, down, most, reach), panel.scrolled(down)].push(meter).into()
+        let panel = context_menu(panel.scrolled(down), self.clip_menu());
+        row![bar, self.track_headers(height, down, most, reach), panel].push(meter).into()
     }
 
     /// The button that hides or shows a side panel, at the end of the top bar on its side:
@@ -828,6 +838,9 @@ impl App {
                 (!self.settings.recent.is_empty()).then_some(Message::RecentShown(true)),
             ),
             ("Save".to_string(), Some(Message::SaveRequested)),
+            ("Save as...".to_string(), Some(Message::SaveAsRequested)),
+            ("Save as next version".to_string(), Some(Message::SaveNextRequested)),
+            ("Open autosave...".to_string(), Some(Message::AutosavesOpened)),
             ("Import...".to_string(), Some(Message::AddRequested)),
             ("Reset panel layout".to_string(), Some(Message::DockReset)),
             ("Sound output...".to_string(), Some(Message::SoundOutputOpened)),
@@ -885,7 +898,7 @@ impl App {
         let dropping = dropping.map(|dropping| dropping.width(Fill).height(Fill));
         let picture = Stack::new().push(picture).push(dropping).width(Fill).height(Fill);
         let mut picture: Element<'_, Message> =
-            sensor(picture).on_resize(Message::ViewerResized).into();
+            sensor(crate::context_menu::context_menu(picture, self.picture_menu())).on_resize(Message::ViewerResized).into();
         if self.viewer.is_none() {
             picture = stack![picture, renderer_probe(Message::RendererProbed)].into();
         }
@@ -1074,7 +1087,11 @@ impl App {
                 .on_press(message)
         };
         let mut ends = row![].spacing(2).align_y(Center);
-        ends = ends.push(self.view_control(side));
+        ends = ends.push(self.view_control(side - 26.0));
+        if has_clips && side > 60.0 {
+            let save = small_button(Icon::Camera, Message::Film(crate::film_tools::FilmAction::SaveFrame));
+            ends = ends.push(hint(save, "Save this frame as a picture"));
+        }
         match pops_out {
             Some(part) => {
                 let fill = small_button(Icon::FullScreen, Message::ViewerFullScreen);
@@ -1204,10 +1221,14 @@ impl App {
     fn details_title(&self) -> Element<'_, Message> {
         let timeline = self.history.timeline();
         let one_clip = self.selected_clip().and_then(|id| timeline.clip(id)).is_some();
+        let subtitles = self.has_subtitles().then_some(DetailsTab::Subtitles);
+        let shown = self.shown_tab();
+        let entry = |tab: DetailsTab| (tab.name(), tab == shown, Message::DetailsTabChosen(tab));
         if one_clip {
-            tab_row(DetailsTab::ALL.map(|tab| {
-                (tab.name(), tab == self.details_tab, Message::DetailsTabChosen(tab))
-            }))
+            tab_row(DetailsTab::ALL.into_iter().chain(subtitles).map(entry))
+        } else if let Some(subtitles) = subtitles {
+            let project = ("Details", shown != subtitles, Message::DetailsTabChosen(DetailsTab::Clip));
+            tab_row([project, entry(subtitles)])
         } else {
             let name = ui_text("Details").size(theme::text_size(TAB_TEXT_SIZE)).font(theme::small_font());
             container(name.color(theme::TEXT_DIM))
@@ -1218,14 +1239,26 @@ impl App {
         }
     }
 
+    /// The tab shown: the one chosen, unless there are no subtitles to list.
+    fn shown_tab(&self) -> DetailsTab {
+        match self.details_tab {
+            DetailsTab::Subtitles if !self.has_subtitles() => DetailsTab::Clip,
+            tab => tab,
+        }
+    }
+
     /// What the details panel shows under its title.
     fn details_body(&self) -> Element<'_, Message> {
+        let tab = self.shown_tab();
+        if tab == DetailsTab::Subtitles {
+            return self.subtitle_list();
+        }
         let timeline = self.history.timeline();
         let selected = self.selected_clip().and_then(|id| timeline.clip(id));
         let Some((track, clip, start)) = selected else {
             return self.project_details();
         };
-        let body = match self.details_tab {
+        let body = match tab {
             DetailsTab::Clip => {
                 let video = timeline
                     .track(track)
@@ -1236,6 +1269,8 @@ impl App {
             DetailsTab::Speed => self.speed_controls(clip),
             DetailsTab::Colour => self.grade_controls(clip),
             DetailsTab::Style => self.style_controls(clip),
+            // Listed above.
+            DetailsTab::Subtitles => space().into(),
         };
         let count = self.selected.len();
         let head = (count > 1).then(|| {
@@ -1645,8 +1680,11 @@ impl App {
             .on_press(Message::TextAdded);
         let about = "Puts words over the picture at the playhead. Select the text clip to \
             change its words, face, size and colour; place it with Transform.";
+        let import = button(labelled(Icon::Text, "Import captions (.srt)", theme::ON_BUTTON))
+            .on_press(Message::Subtitles(crate::subtitle_panel::SubtitleAction::ImportAsked));
         column![
             add,
+            import,
             ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
         ]
         .spacing(PANEL_PADDING)
@@ -1665,19 +1703,21 @@ impl App {
         // As wide as it is high, whatever the film's shape.
         let (wide, high) = self.frame_shape();
         let square = 0.4 * high as f32 / wide.max(1) as f32;
-        let plate = |width: f32, height: f32| Plate { width, height, round: [0.0; 4] }.within();
+        let plate = |width: f32, height: f32| Plate { width, height, round: [0.0; 4], hides: None }.within();
         let shapes = Row::with_children([
             shape(Icon::Shape, "Box", plate(square, 0.4)),
             shape(Icon::Circle, "Circle", Plate { round: [1.0; 4], ..plate(square, 0.4) }),
             shape(Icon::Shape, "Rectangle", plate(0.5, 0.3)),
             shape(Icon::Shape, "Background", plate(1.0, 1.0)),
+            shape(Icon::Shape, "Blur", Plate { hides: Some(Hide::new(HideWay::Blur)), ..plate(0.3, 0.15) }),
+            shape(Icon::Shape, "Pixels", Plate { hides: Some(Hide::new(HideWay::Pixels)), ..plate(0.3, 0.15) }),
         ])
         .spacing(8)
         .wrap()
         .vertical_spacing(8);
-        let about = "Click one, or drag it onto the picture or a track. Covers something in the picture, or goes behind text. Its size, colour \
+        let about = "Click one, or drag it onto the picture or a track. Covers something in the picture, or goes behind text; Blur and Pixels hide what is under them. Its size, colour \
             and the roundness of each corner are in Details; drag it into place in the viewer, \
-            holding Shift at a corner to keep its proportions. Clicked, it goes right above the main track; dropped on the picture, on top of everything.";
+            holding Shift at a corner to keep its proportions. Clicked, it goes right above the main track; Blur and Pixels, or any dropped on the picture, on top of everything.";
         column![
             shapes,
             ui_text(about).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM),
@@ -1816,11 +1856,50 @@ impl App {
         } else {
             "Not linked: each corner on its own. Tap to change them together"
         });
+        let ways = [None, Some(HideWay::Blur), Some(HideWay::Pixels)].map(|way| {
+            let words = match way {
+                None => "Colour",
+                Some(HideWay::Blur) => "Blur",
+                Some(HideWay::Pixels) => "Pixels",
+            };
+            let hides = way.map(|way| Hide { way, ..plate.hides.unwrap_or(Hide::new(way)) });
+            button(ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)))
+                .padding([4, 8])
+                .style(if way == plate.hides.map(|hide| hide.way) { theme::on } else { theme::quiet })
+                .on_press(Message::PlateFilled(Plate { hides, ..plate }))
+                .into()
+        });
+        let fill: Element<'_, Message> = match plate.hides {
+            None => self.fill_controls(clip, title),
+            Some(hide) => {
+                let small = |words: String| {
+                    ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM)
+                };
+                let strength = iced::widget::slider(Hide::SIZES, hide.size, move |size| {
+                    Message::PlateChanged(Plate { hides: Some(Hide { size, ..hide }), ..plate })
+                })
+                .step(0.005_f32)
+                .on_release(Message::TitleSizeReleased);
+                column![
+                    row![
+                        small("Strength".to_string()).width(DETAIL_LABEL_WIDTH),
+                        strength,
+                        small(format!("{:.0}%", hide.size * 100.0)).width(TRANSFORM_VALUE_WIDTH),
+                    ]
+                    .spacing(8)
+                    .align_y(Center),
+                    small("For a password or an address a box in one colour is safest.".to_string()),
+                ]
+                .spacing(8)
+                .into()
+            }
+        };
         column![
             section("Shape".to_string()),
             line("Width", plate.width, NumberKey::PlateWidth, Box::new(move |width| Plate { width, ..plate })),
             line("Height", plate.height, NumberKey::PlateHeight, Box::new(move |height| Plate { height, ..plate })),
-            self.fill_controls(clip, title),
+            Row::with_children(ways).spacing(4),
+            fill,
             rule(),
             row![section("Round corners".to_string()), link].spacing(6).align_y(Center),
             line("All", mean, NumberKey::PlateRound(None), Box::new(move |value| Plate { round: [value; 4], ..plate })),
@@ -2636,6 +2715,9 @@ impl App {
                 .font(theme::small_font())
                 .color(theme::TEXT_DIM)
         }));
+        if clip.media.title.is_none() {
+            rows = rows.push(self.sound_extras(clip, track));
+        }
         let choices = Vocals::ALL.map(|vocals| {
             let words = match vocals {
                 Vocals::Keep => "Off",
@@ -2664,7 +2746,7 @@ impl App {
         if self.selected.len() == 1 {
             rows = rows.push(rule()).push(section("Track".to_string())).push(mute);
         }
-        container(rows).padding(PANEL_PADDING).into()
+        scrollable(container(rows).padding(PANEL_PADDING)).height(Fill).into()
     }
 
     /// The project, while no clip is selected.
@@ -3463,9 +3545,7 @@ fn transform_row<'a>(
 }
 
 /// A row of tabs across the top of a panel: words, whether chosen, what choosing does.
-fn tab_row<'a, const N: usize>(
-    tabs: [(&'static str, bool, Message); N],
-) -> Element<'a, Message> {
+fn tab_row<'a>(tabs: impl IntoIterator<Item = (&'static str, bool, Message)>) -> Element<'a, Message> {
     let tabs = tabs.into_iter().map(|(words, chosen, choose)| {
         button(ui_text(words).size(theme::text_size(TAB_TEXT_SIZE)).font(theme::small_font()))
             .padding([6, 8])
@@ -3481,7 +3561,7 @@ fn tab_row<'a, const N: usize>(
 }
 
 /// A heading in a panel.
-fn section<'a>(words: String) -> Element<'a, Message> {
+pub(super) fn section<'a>(words: String) -> Element<'a, Message> {
     container(ui_text(words).size(theme::text_size(SECTION_TEXT_SIZE)).wrapping(text::Wrapping::None))
         .clip(true)
         .into()
@@ -3501,7 +3581,7 @@ fn detail<'a>(label: &'a str, value: String) -> Element<'a, Message> {
 }
 
 /// A line across a panel between its parts.
-fn rule<'a>() -> Element<'a, Message> {
+pub(super) fn rule<'a>() -> Element<'a, Message> {
     container(space().width(Fill).height(1.0))
         .style(|_| container::background(theme::LINE))
         .into()

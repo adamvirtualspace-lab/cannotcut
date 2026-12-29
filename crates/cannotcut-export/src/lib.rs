@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 use cannotcut_audio::{Mixer, frame_to_sample};
 use cannotcut_media::timing::{self, Work, timed};
 use cannotcut_media::{CHANNELS, give_way, ClipReader, FilmFormat, FilmPicture, FilmWriter, fit, picture_size};
-use cannotcut_timeline::{Affine, ClipId, Drawn, Framing, Grade, Shot, Timeline, Title, shadow_offset};
+use cannotcut_timeline::{HideWay, Affine, ClipId, Drawn, Framing, Grade, Shot, Timeline, Title, shadow_offset};
 
 const SAMPLE_RATE: u32 = 48_000;
 /// Sound is mixed this many samples at a time.
@@ -358,6 +358,83 @@ pub struct Still {
 /// relative to it. The frame takes its shape from the film's source as an export does; a
 /// timeline with only words is drawn 16 by 9.
 pub fn still(timeline: &Timeline, folder: Option<&Path>, frame: i64, longest: u32) -> Result<Still, String> {
+    let mut drawn = None;
+    draw_stills(timeline, folder, &[frame], longest, |_, picture| drawn = Some(still_of(picture)))?;
+    drawn.ok_or("no frame was drawn")?
+}
+
+fn still_of(picture: &FilmPicture) -> Result<Still, String> {
+    let (width, height) = picture.size();
+    let jpeg = picture.to_jpeg().map_err(|error| error.to_string())?;
+    Ok(Still { width, height, jpeg })
+}
+
+/// A frame drawn at the film's full size: its width and height, and its red, green and blue row
+/// by row.
+pub fn frame_rgb(timeline: &Timeline, folder: Option<&Path>, frame: i64) -> Result<(u32, u32, Vec<u8>), String> {
+    let mut drawn = None;
+    draw_stills(timeline, folder, &[frame], u32::MAX, |_, picture| {
+        let (width, height) = picture.size();
+        drawn = Some((width, height, picture.to_rgb()));
+    })?;
+    drawn.ok_or_else(|| "no frame was drawn".to_string())
+}
+
+/// The same as a PNG file.
+pub fn frame_png(timeline: &Timeline, folder: Option<&Path>, frame: i64) -> Result<Vec<u8>, String> {
+    let (width, height, rgb) = frame_rgb(timeline, folder, frame)?;
+    cannotcut_media::png(&rgb, width, height).map_err(|error| error.to_string())
+}
+
+/// Draws several frames side by side, row after row, as one picture no wider or taller than
+/// `longest`, each with its time in seconds and its number under it.
+pub fn sheet(timeline: &Timeline, folder: Option<&Path>, frames: &[i64], longest: u32) -> Result<Still, String> {
+    const GAP: u32 = 4;
+    const STRIP: u32 = 24;
+    let count = frames.len().max(1) as u32;
+    let columns = (f64::from(count).sqrt().ceil() as u32).max(1);
+    let rows = count.div_ceil(columns);
+    let mut made: Option<FilmPicture> = None;
+    let mut size = (0, 0);
+    let side = (longest / columns).saturating_sub(GAP).max(32);
+    // Room for the words under each, whatever the shape of the frames.
+    let side = side.min((longest / rows).saturating_sub(GAP + STRIP).max(32));
+    draw_stills(timeline, folder, frames, side, |index, picture| {
+        let (wide, high) = picture.size();
+        let sheet = made.get_or_insert_with(|| {
+            size = (columns * (wide + GAP), rows * (high + STRIP + GAP));
+            picture.blank_sized(size.0, size.1)
+        });
+        let (across, down) = sheet.size();
+        // Where `area` pixels at (left, top) go on the sheet, as `lay_over` has it.
+        let place = |left: u32, top: u32, width: u32, height: u32| {
+            let share = |part: u32, all: u32| part as f32 / all as f32;
+            [
+                share(width, across), 0.0, 0.0, share(height, down),
+                share(2 * left + width, across) - 1.0, 1.0 - share(2 * top + height, down),
+            ]
+        };
+        let (left, top) = ((index as u32 % columns) * (wide + GAP), (index as u32 / columns) * (high + STRIP + GAP));
+        sheet.lay_over(picture, [0, 0, wide, high], place(left, top, wide, high), 1.0, None, None);
+        let frame = frames[index];
+        let words = format!("{:.2} s   ({frame})", frame as f64 / timeline.rate().as_f64());
+        let title = cannotcut_timeline::Title { size: 0.4, ..cannotcut_timeline::Title::new(words) };
+        let drawn = draw_title(&title, (wide, 2 * STRIP));
+        let mut label = picture.blank_sized(wide, 2 * STRIP);
+        label.fill(&drawn.luma, &drawn.chroma, drawn.alpha);
+        sheet.lay_over(&label, [0, STRIP / 2, wide, STRIP], place(left, top + high, wide, STRIP), 1.0, None, None);
+    })?;
+    still_of(&made.ok_or("no frame was drawn")?)
+}
+
+/// Draws `frames` one after another, giving each with its place among them to `drawn`.
+fn draw_stills(
+    timeline: &Timeline,
+    folder: Option<&Path>,
+    frames: &[i64],
+    longest: u32,
+    mut drawn: impl FnMut(usize, &FilmPicture),
+) -> Result<(), String> {
     let locate = |shot: &Shot| -> Result<PathBuf, String> {
         shot.file(folder)
             .ok_or_else(|| format!("the media of \"{}\" is missing", shot.clip.name))
@@ -372,14 +449,19 @@ pub fn still(timeline: &Timeline, folder: Option<&Path>, frame: i64, longest: u3
     };
     let shrink = (longest.max(16) as f32 / source.0.max(source.1).max(1) as f32).min(1.0);
     let size = |side: u32| (side as f32 * shrink).round() as u32;
-    let mut picture = FilmPicture::blank(size(source.0), size(source.1));
-    let frame = frame.clamp(0, (timeline.duration() - 1).max(0));
-    let mut ready = Gatherer::new(timeline, &locate, &picture, false).gather(frame)?;
-    grade_shots(&mut GradeTables::default(), &timeline.shots_at(frame), &mut ready);
-    Composer::new(timeline, &picture).draw(frame, &mut picture, &mut ready);
-    let (width, height) = picture.size();
-    let jpeg = picture.to_jpeg().map_err(|error| error.to_string())?;
-    Ok(Still { width, height, jpeg })
+    let blank = FilmPicture::blank(size(source.0), size(source.1));
+    let mut gatherer = Gatherer::new(timeline, &locate, &blank, false);
+    let mut composer = Composer::new(timeline, &blank);
+    let mut tables = GradeTables::default();
+    for (index, frame) in frames.iter().enumerate() {
+        let mut picture = blank.blank_like();
+        let frame = (*frame).clamp(0, (timeline.duration() - 1).max(0));
+        let mut ready = gatherer.gather(frame)?;
+        grade_shots(&mut tables, &timeline.shots_at(frame), &mut ready);
+        composer.draw(frame, &mut picture, &mut ready);
+        drawn(index, &picture);
+    }
+    Ok(())
 }
 
 /// A clip's picture as it goes into a frame, before its colour is changed and it is laid there.
@@ -658,7 +740,8 @@ impl<'a> Composer<'a> {
                 let wash = wash.map(|wash| (wash.color, wash.amount));
                 let (width, height) = (film_size.0 as usize, film_size.1 as usize);
                 let styled = shot.framing.2.is_on();
-                let field = styled.then(|| {
+                let hides = title.plate.and_then(|plate| plate.hides);
+                let field = (styled || hides.is_some()).then(|| {
                     &*field.get_or_insert_with(|| {
                         timed(Work::Distances, || {
                             let content = content_box(alpha, width, height);
@@ -675,7 +758,22 @@ impl<'a> Composer<'a> {
                 if styled {
                     timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true));
                 }
-                timed(Work::Lay, || picture.lay_over(words, area, corners, opacity, shown, wash));
+                match hides {
+                    Some(hide) => {
+                        let bounds = shape.bounds(2.0 * pixel);
+                        let seen = |x: f32, y: f32| {
+                            let inside = (0.5 - shape.distance([x, y]) / pixel).clamp(0.0, 1.0);
+                            inside * opacity * shown.map_or(1.0, |shown| shown(x, y))
+                        };
+                        timed(Work::Lay, || {
+                            picture.hide(hide.size, hide.way == HideWay::Blur, bounds, &seen);
+                            if let Some((color, amount)) = wash.filter(|(_, amount)| *amount > 0.0) {
+                                picture.paint(color, bounds, &|x, y| amount * seen(x, y));
+                            }
+                        });
+                    }
+                    None => timed(Work::Lay, || picture.lay_over(words, area, corners, opacity, shown, wash)),
+                }
                 if styled {
                     timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false));
                 }

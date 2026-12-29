@@ -612,7 +612,7 @@ mod tests {
 
     #[test]
     fn a_shape_is_measured_in_pixels_as_words_are() {
-        let plate = cannotcut_timeline::Plate { width: 0.5, height: 0.5, round: [0.0; 4] };
+        let plate = cannotcut_timeline::Plate { width: 0.5, height: 0.5, round: [0.0; 4], hides: None };
         let title = Title::shape(plate);
         let alpha = draw_title(&title, (320, 180)).alpha;
         let known = title_distances(&title, &alpha, 320, 180);

@@ -35,6 +35,7 @@ pub fn state(host: &dyn Host) -> Value {
 pub fn project(host: &dyn Host) -> Value {
     let timeline = host.timeline();
     let rate = timeline.rate();
+    let (subtitles, music) = (timeline.subtitle_tracks(), timeline.music_tracks());
     let tracks: Vec<Value> = timeline
         .tracks()
         .enumerate()
@@ -47,6 +48,8 @@ pub fn project(host: &dyn Host) -> Value {
                 "magnetic": track.magnetic,
                 "muted": track.muted,
                 "hidden": !track.is_seen(),
+                "subtitles": subtitles.contains(&index),
+                "music": music.contains(&index),
                 "end": track.duration(),
                 "clips": clips,
             })
@@ -61,6 +64,7 @@ pub fn project(host: &dyn Host) -> Value {
         "duration_seconds": seconds(timeline, timeline.duration()),
         "light_angle": timeline.light(),
         "canvas": timeline.canvas().map_or_else(|| json!("from the first clip"), |(width, height)| json!([width, height])),
+        "markers": timeline.markers().iter().map(|marker| json!([marker.frame, marker.name])).collect::<Vec<_>>(),
         "tracks": tracks,
         "media": timeline.assets().iter().map(|asset| json!({
             "folder": asset.folder,
@@ -146,6 +150,12 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     value["speed"] = json!(clip.speed);
     value["volume"] = json!(clip.volume);
     value["vocals"] = json!(clip.vocals.key());
+    value["pitch"] = json!(clip.pitch);
+    // What puts right how the speed changes it.
+    value["recommended_pitch"] = json!(clip.counter_pitch());
+    value["fade_in"] = json!(clip.fade_in);
+    value["fade_out"] = json!(clip.fade_out);
+    value["limit_peaks"] = json!(clip.limit);
     value["transparency"] = json!(clip.transparency);
     value["enabled"] = json!(clip.enabled);
     value["transform"] = clip.transform.value();

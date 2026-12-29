@@ -17,6 +17,8 @@ pub struct Live {
     reader: BufReader<TcpStream>,
     next_id: u64,
     open: bool,
+    /// The editor is of another version than this program.
+    pub differs: bool,
 }
 
 impl Live {
@@ -32,9 +34,12 @@ impl Live {
             reader: BufReader::new(stream),
             next_id: 0,
             open: true,
+            differs: false,
         };
         live.send(&json!({ "token": contact.token })).ok()?;
         let hello = live.receive().ok()?;
+        let build = hello.get("build").and_then(Value::as_str);
+        live.differs = build != Some(cannotcut_control::build_mark().as_str());
         hello.get("hello").is_some().then_some(live)
     }
 

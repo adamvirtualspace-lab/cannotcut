@@ -313,8 +313,14 @@ fn date(at: SystemTime) -> String {
 }
 
 /// The year, month and day it was at `at` where this computer is.
-#[cfg(windows)]
 fn local_day(at: SystemTime) -> (i64, u32, u32) {
+    let ([year, month, day], _) = local_time(at);
+    (year, month as u32, day as u32)
+}
+
+/// The same, with the hour, minute and second.
+#[cfg(windows)]
+pub fn local_time(at: SystemTime) -> ([i64; 3], [u32; 3]) {
     #[repr(C)]
     #[derive(Default)]
     struct SystemTimeFields([u16; 8]);
@@ -339,14 +345,20 @@ fn local_day(at: SystemTime) -> (i64, u32, u32) {
             && SystemTimeToTzSpecificLocalTime(std::ptr::null(), &universal, &mut local) != 0
     };
     match read {
-        true => (i64::from(local.0[0]), u32::from(local.0[1]), u32::from(local.0[3])),
-        false => day_of(since.as_secs()),
+        true => ([0, 1, 3].map(|at| i64::from(local.0[at])), [4, 5, 6].map(|at| u32::from(local.0[at]))),
+        false => universal_time(since.as_secs()),
     }
 }
 
 #[cfg(not(windows))]
-fn local_day(at: SystemTime) -> (i64, u32, u32) {
-    day_of(at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs())
+pub fn local_time(at: SystemTime) -> ([i64; 3], [u32; 3]) {
+    universal_time(at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs())
+}
+
+fn universal_time(seconds: u64) -> ([i64; 3], [u32; 3]) {
+    let (year, month, day) = day_of(seconds);
+    let clock = (seconds % 86_400) as u32;
+    ([year, i64::from(month), i64::from(day)], [clock / 3600, clock / 60 % 60, clock % 60])
 }
 
 /// The year, month and day `seconds` after 1970 began, in universal time.
@@ -847,6 +859,12 @@ impl App {
         self.media_facts.pictures.insert(path, picture);
     }
 
+    /// Forgets what is known of a file, which may have been written anew since.
+    pub(super) fn forget_file(&mut self, path: &Path) {
+        self.media_facts.files.remove(path);
+        self.media_facts.pictures.remove(path);
+    }
+
     /// The Media tab. Dragged onto the timeline, or double-clicked, media is put there; pressing
     /// it selects the clips that use it.
     pub(super) fn media_list(&self) -> Element<'_, Message> {
@@ -978,7 +996,8 @@ impl App {
             let content = row![icons::icon(which, look.icon(), theme::TEXT_DIM), lines]
                 .spacing(GAP)
                 .align_y(Center);
-            row![grabbed(content, entry, light).width(Fill)].push(remove).align_y(Center).into()
+            let menu = replace_menu(&entry);
+            context_menu(row![grabbed(content, entry, light).width(Fill)].push(remove).align_y(Center), menu)
         });
         Column::with_children(rows).spacing(1).into()
     }
@@ -1048,7 +1067,8 @@ impl App {
             for (by, wide) in &columns {
                 content = content.push(container(dim_words(entry.column(*by)).size(size)).width(*wide).clip(true));
             }
-            row![grabbed(content, entry, light).width(Fill), remove].align_y(Center).into()
+            let menu = replace_menu(&entry);
+            context_menu(row![grabbed(content, entry, light).width(Fill), remove].align_y(Center), menu)
         });
         (head.into(), Column::with_children(rows).spacing(1).into())
     }
@@ -1082,6 +1102,7 @@ impl App {
             .spacing(3);
             let about = if length.is_empty() { name } else { format!("{name}, {length}") };
             let light = self.picked_light(&entry.asset);
+            let menu = replace_menu(&entry);
             let tile = hint(grabbed(content, entry, light).padding(SMALL_PADDING).width(wide), about);
             // On a dark ground of its own, to be seen over any picture.
             let remove = remove.map(|remove| {
@@ -1089,7 +1110,7 @@ impl App {
                 let remove = container(remove).style(move |_| container::background(ground));
                 container(remove).align_right(Fill).padding(SMALL_PADDING)
             });
-            stack![tile].push(remove).width(wide).into()
+            context_menu(stack![tile].push(remove).width(wide), menu)
         });
         let folders = self.folders_shown().into_iter().map(|path| {
             let mark = center(icons::icon(Icon::Project, 2.6 * look.icon(), theme::accent()));
@@ -1109,6 +1130,14 @@ impl App {
         });
         Row::with_children(folders.chain(tiles)).spacing(gap).wrap().vertical_spacing(GAP).into()
     }
+}
+
+/// What right-clicking an entry offers; nothing for a compound clip, which is no file.
+fn replace_menu<'a>(entry: &Entry) -> Option<Element<'a, Message>> {
+    let media = &entry.asset.media;
+    let replacing = Replacing { clip: None, media: media.clone(), sound: entry.asset.sound };
+    (!media.is_inside() && media.target.is_some())
+        .then(|| more_menu(vec![("Replace file...".to_string(), Some(Message::ReplaceAsked(replacing)))]))
 }
 
 /// What an asset is, and its icon.

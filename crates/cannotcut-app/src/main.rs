@@ -6,11 +6,14 @@
 
 mod about;
 mod appearance;
+mod autosave;
 mod color_wheel;
+mod context_menu;
 mod control;
 mod copies;
 mod dock;
 mod fit;
+mod film_tools;
 mod frame_meter;
 mod frame_view;
 mod gizmo;
@@ -27,6 +30,8 @@ mod title_bar;
 mod settings;
 mod shape_drop;
 mod sound_output;
+mod sound_tab;
+mod subtitle_panel;
 mod theme;
 mod timeline_panel;
 mod together;
@@ -62,6 +67,7 @@ use iced::{
 use iced::widget::button::{self};
 use iced_runtime::image::{Allocation, allocate};
 use color_wheel::Ink;
+use context_menu::context_menu;
 use frame_view::FrameView;
 use about::{ABOUT_SCROLL, AboutPage};
 use dock::Part;
@@ -72,6 +78,9 @@ use panels::{DETAILS_WIDTH, DetailsTab, Divider, MEDIA_WIDTH, MediaTab, Side, ic
 use media_panel::{FileFacts, FolderAction, MediaFacts, MediaLook};
 use settings::Settings;
 use sound_output::{Outputs, SyncTest};
+use film_tools::FilmAction;
+use sound_tab::SoundAction;
+use subtitle_panel::SubtitleAction;
 use theme::{button, ui_text};
 use timeline_panel::{
     Action, Carried, LANE_GAP, LANE_HEIGHT, NEW_TRACK_HEIGHT, PANEL_HEIGHT, RULER_HEIGHT, SHAPE_SECONDS, View, Waveforms,
@@ -202,8 +211,8 @@ const SOUND_START_LIMIT: Duration = Duration::from_secs(1);
 const PLAY_MARGIN: f32 = 4.0;
 /// Peaks a second in a waveform: enough to see words and beats.
 const WAVEFORM_RATE: u32 = 100;
-/// The loudest a clip can be turned up to: twice as strong as recorded.
-const MAX_VOLUME: f32 = MOST_VOLUME;
+/// How far the volume's slider goes; a typed number, or matching loudness, can go further.
+const MAX_VOLUME: f32 = 4.0;
 /// Wide enough for "200%", so the slider beside it stays put.
 const VOLUME_LABEL_WIDTH: f32 = 44.0;
 const VOLUME_SPACING: f32 = 8.0;
@@ -364,6 +373,11 @@ enum Message {
     ViewPixels,
     AddRequested,
     FilesChosen(Vec<PathBuf>),
+    /// Pick a file to play in place of another.
+    ReplaceAsked(Replacing),
+    ReplaceChosen(Option<PathBuf>),
+    /// What the file to put in holds.
+    ReplaceRead(Replacing, Result<Asset, String>),
     /// Start an empty project in place of this one.
     NewRequested,
     OpenRequested,
@@ -374,6 +388,18 @@ enum Message {
     ProjectChosen(Option<PathBuf>),
     ProjectLoaded(Result<(PathBuf, Timeline), String>),
     SaveRequested,
+    /// Save under another name, and go on there.
+    SaveAsRequested,
+    /// Save as the next version beside the file, and go on there.
+    SaveNextRequested,
+    /// Time to write unsaved work down.
+    AutosaveTick,
+    AutosaveWritten(u64, Result<Vec<autosave::Kept>, String>),
+    /// Open work kept from before a crash, or go without.
+    RecoverChosen(PathBuf),
+    RecoverDismissed,
+    /// Pick one of the autosaves to open.
+    AutosavesOpened,
     SaveChosen(Option<PathBuf>),
     /// Show the export choices.
     ExportOpened,
@@ -538,6 +564,8 @@ enum Message {
     ShapeOver(Option<[f32; 2]>),
     /// The selected shape, while one of its sliders is dragged: shown, not yet an edit.
     PlateChanged(Plate),
+    /// What a shape is filled with was chosen: its colour, or what is under it, hidden.
+    PlateFilled(Plate),
     /// The colour typed for the selected shape, as far as it is.
     ColorTyped(ClipId, Ink, String),
     /// The selected clip's colour, while one of its sliders is dragged: shown, not yet an edit.
@@ -567,6 +595,11 @@ enum Message {
     TitleTextChanged(String),
     /// Typing, moving or selecting in the selected text clip's words box.
     TitleEdited(text_editor::Action),
+    Subtitles(SubtitleAction),
+    Sound(SoundAction),
+    Film(FilmAction),
+    /// What was waited for did not come: nothing to do.
+    Ignored,
     TitleFontChosen(TitleFont),
     /// The faces installed on this computer, looked through on a thread of its own.
     FontsListed(Vec<String>),
@@ -787,6 +820,8 @@ enum Leave {
     Open,
     /// Opening the project in `App::recent_wanted`, picked from the recent ones.
     Recent,
+    /// Opening one of the autosaves.
+    Autosave,
     /// Closing the window, which ends the app.
     Close,
 }
@@ -1089,7 +1124,14 @@ struct App {
     /// Counts opened sources, so events from one that was since closed can be told apart.
     generation: u64,
     /// Files waiting to be imported, in the order they were chosen.
+    autosave: autosave::Autosave,
+    /// Work left behind by a cannotcut that did not end well, while it is offered.
+    recovered: Vec<autosave::Kept>,
     adding: VecDeque<Adding>,
+    /// What the file being picked is to take the place of.
+    replacing: Option<Replacing>,
+    /// The clip last right-clicked on the timeline, whose menu is shown.
+    menu_clip: Option<ClipId>,
     /// The first file in `adding` is being looked into, on a thread of its own.
     importing: bool,
     /// Files are being dragged over the window from another program.
@@ -1262,6 +1304,9 @@ struct App {
     drawer: Option<Side>,
     media_tab: MediaTab,
     details_tab: DetailsTab,
+    subtitles: subtitle_panel::State,
+    sound_tab: sound_tab::State,
+    film_tools: film_tools::State,
     /// The tab shown before a sound clip was selected, which brings up its own: gone back to
     /// for the next clip with pictures.
     tab_before_sound: Option<DetailsTab>,
@@ -1366,6 +1411,39 @@ impl Source {
     }
 }
 
+/// What another file is to take the place of.
+#[derive(Clone, Debug)]
+struct Replacing {
+    /// This clip's file; or else the file wherever it plays, and in the media panel.
+    clip: Option<ClipId>,
+    /// The file as it was then.
+    media: Arc<TimelineMedia>,
+    /// It is only heard.
+    sound: bool,
+}
+
+impl Replacing {
+    /// The edit that puts `asset` there. None when it is not there any more: a clip's number may
+    /// mean another one by now.
+    fn edit(&self, timeline: &Timeline, asset: &Asset) -> Option<Edit> {
+        let (clips, old) = match self.clip {
+            Some(id) => {
+                let (_, clip, _) = timeline.clip(id).filter(|(_, clip, _)| clip.media == self.media)?;
+                (vec![clip.id], None)
+            }
+            None => {
+                let clips = timeline.clips_of(&self.media);
+                let at_hand = timeline.assets().iter().any(|own| own.is_same(&self.media));
+                if clips.is_empty() && !at_hand {
+                    return None;
+                }
+                (clips, Some(self.media.clone()))
+            }
+        };
+        Some(Edit::Replace { clips, old, with: asset.clone(), start: None })
+    }
+}
+
 /// A project stepped out of to edit one of the projects it uses, as it was left.
 struct Parent {
     history: History,
@@ -1447,6 +1525,7 @@ struct Latency {
 impl App {
     fn boot() -> (Self, Task<Message>) {
         let settings = Settings::load();
+        let autosaves = cannotcut_control::settings_folder().map(|folder| folder.join("autosave"));
         let mut app = Self {
             history: History::new(Timeline::new("Untitled", EMPTY_PROJECT_RATE)),
             project_path: None,
@@ -1458,7 +1537,11 @@ impl App {
             playhead: 0,
             sources: Vec::new(),
             generation: 0,
+            autosave: autosave::Autosave::new(autosaves.clone()),
+            recovered: autosaves.as_deref().map(autosave::left_behind).unwrap_or_default(),
             adding: VecDeque::new(),
+            replacing: None,
+            menu_clip: None,
             importing: false,
             files_over: false,
             asset_drag: None,
@@ -1549,6 +1632,9 @@ impl App {
             drawer: None,
             media_tab: MediaTab::default(),
             details_tab: DetailsTab::default(),
+            subtitles: subtitle_panel::State::default(),
+            sound_tab: sound_tab::State::default(),
+            film_tools: film_tools::State::default(),
             tab_before_sound: None,
             // Until the window is opened, at the end of the start.
             main_window: window::Id::unique(),
@@ -1637,6 +1723,7 @@ impl App {
     /// Replaces what is being edited with a project read from `path`, or with a new one that
     /// has no file yet.
     fn adopt_project(&mut self, path: Option<PathBuf>, timeline: Timeline) -> Task<Message> {
+        self.autosave.clear();
         self.history = History::new(timeline.clone());
         // Whatever projects were stepped out of are left behind with the old project.
         self.parents.clear();
@@ -1658,10 +1745,15 @@ impl App {
         // The old project's files are closed; the new one's open as the playhead reaches them.
         self.sources.clear();
         self.adding.clear();
+        self.replacing = None;
+        self.menu_clip = None;
         self.importing = false;
         self.asset_drag = None;
         self.media_folder.clear();
         self.media_picked.clear();
+        self.subtitles = subtitle_panel::State::default();
+        self.film_tools = film_tools::State::default();
+        (self.sound_tab.clip, self.sound_tab.film, self.sound_tab.drag) = (None, None, None);
         self.folder_naming = None;
         self.layers.clear();
         self.pending = None;
@@ -1682,6 +1774,18 @@ impl App {
                 Message::SaveChosen,
             );
         };
+        // Relative paths start from the project's folder: in another one they would lead nowhere.
+        let folder = self.level_path(level).and_then(Path::parent).map(Path::to_path_buf);
+        let (level, timeline) = match folder {
+            Some(folder) if path.parent() != Some(&folder) => {
+                self.history.anchor(&folder);
+                for parent in &mut self.parents[level..] {
+                    parent.history.anchor(&folder);
+                }
+                self.file_level()
+            }
+            _ => (level, timeline),
+        };
         let step = self.nest_step;
         // Tracks are shared, so the copy handed to the background is cheap.
         let saving = async move {
@@ -1696,6 +1800,55 @@ impl App {
             }
         };
         Task::perform(saving, Message::Saved)
+    }
+
+    /// Asks where to save the project shown, whether or not it has a file.
+    fn save_as(&mut self) -> Task<Message> {
+        let (level, timeline) = self.file_level();
+        let path = self.level_path(level);
+        let name = project_name(path, &timeline);
+        let folder = path.and_then(Path::parent).map(Path::to_path_buf);
+        let pick = move |dialog: rfd::AsyncFileDialog| {
+            let dialog = match folder {
+                Some(folder) => dialog.set_directory(folder),
+                None => dialog,
+            };
+            pick_save_path(dialog, name)
+        };
+        ask(self.main_window, pick, Message::SaveChosen)
+    }
+
+    /// Writes unsaved work to files of its own, if there is any new, in the background.
+    fn autosave(&mut self) -> Task<Message> {
+        let work = self
+            .unsaved()
+            .into_iter()
+            .map(|(level, timeline)| {
+                let path = self.level_path(level).map(Path::to_path_buf);
+                autosave::Unsaved { name: project_name(path.as_deref(), &timeline), path, timeline }
+            })
+            .collect();
+        let Some(job) = self.autosave.due(work) else {
+            return Task::none();
+        };
+        let round = job.round;
+        let (sender, written) = oneshot::channel();
+        let _ = std::thread::Builder::new().name("cannotcut-autosave".to_string()).spawn(move || {
+            let _ = sender.send(job.run());
+        });
+        let written =
+            async move { written.await.unwrap_or_else(|_| Err("the autosave could not be written".to_string())) };
+        Task::perform(written, move |kept| Message::AutosaveWritten(round, kept))
+    }
+
+    /// Goes on with work from an autosave, as unsaved work on the project it is of.
+    fn recover(&mut self, mut timeline: Timeline) -> Task<Message> {
+        let path = autosave::take_origin(&mut timeline);
+        let shown = self.adopt_project(path, timeline);
+        // Unlike anything in a file.
+        self.unchanged = Timeline::new("", Rate::new(1, 1));
+        self.notice = Some("Opened from an autosave: save to keep it".to_string());
+        Task::batch([shown, self.autosave()])
     }
 
     /// The project of the path in the header that the one shown is saved in: itself, unless
@@ -1821,6 +1974,15 @@ impl App {
                 task
             }
             Some(Leave::Open) => ask(self.main_window, pick_project, Message::ProjectChosen),
+            Some(Leave::Autosave) => {
+                let folder = self.autosave.folder().map(Path::to_path_buf).unwrap_or_default();
+                if !folder.is_dir() {
+                    self.notice = Some("there are no autosaves yet".to_string());
+                    return Task::none();
+                }
+                let pick = move |dialog: rfd::AsyncFileDialog| pick_project(dialog.set_directory(folder));
+                ask(self.main_window, pick, Message::ProjectChosen)
+            }
             Some(Leave::Recent) => match self.recent_wanted.take() {
                 Some(path) => Task::perform(load_project(path), Message::ProjectLoaded),
                 None => Task::none(),
@@ -1831,6 +1993,7 @@ impl App {
                 }
                 settings::finish_writing();
                 control::forget_contact();
+                self.autosave.clear();
                 iced::exit()
             }
             None => Task::none(),
@@ -1932,9 +2095,7 @@ impl App {
     /// Makes the edit that puts `asset` on the timeline, unless it is a project that holds the
     /// one being edited: a project cannot go inside itself.
     fn place_asset(&mut self, asset: &Asset, edit: &Edit) -> Task<Message> {
-        if let (Some(own), Some(nested)) = (self.own_file(), &asset.media.project)
-            && nested.holds(own)
-        {
+        if self.uses_this_project(asset) {
             let path = asset.media.path().unwrap_or_default();
             let name = file_name(&path);
             self.preview = None;
@@ -1942,6 +2103,68 @@ impl App {
             return self.show_playhead();
         }
         self.edit(edit)
+    }
+
+    fn uses_this_project(&self, asset: &Asset) -> bool {
+        match (self.own_file(), &asset.media.project) {
+            (Some(own), Some(nested)) => nested.holds(own),
+            _ => false,
+        }
+    }
+
+    /// The menu of the clip last right-clicked. Words, shapes and compound clips play no file,
+    /// so they have none to replace.
+    fn clip_menu(&self) -> Option<Element<'_, Message>> {
+        if let Some(at) = self.film_tools.menu_at {
+            return Some(self.ruler_menu(at));
+        }
+        let timeline = self.history.timeline();
+        let (track, clip, _) = timeline.clip(self.menu_clip?)?;
+        let sound = timeline.track(track)?.kind == TrackKind::Audio;
+        let replace = (clip.media.title.is_none() && !clip.media.is_inside()).then(|| {
+            Message::ReplaceAsked(Replacing { clip: Some(clip.id), media: clip.media.clone(), sound })
+        });
+        let look = (!self.copied.is_empty()).then(|| FilmAction::PasteLookAsked.into());
+        Some(more_menu(vec![("Replace file...".to_string(), replace), ("Paste look...".to_string(), look)]))
+    }
+
+    /// Finds out, on a thread of its own, what the file at `path` holds that is to play instead.
+    fn read_replacement(&mut self, replacing: Replacing, path: PathBuf) -> Task<Message> {
+        let rate = self.history.timeline().rate();
+        let (sender, read) = oneshot::channel();
+        let _ = std::thread::Builder::new()
+            .name("cannotcut-import".to_string())
+            .spawn(move || {
+                let _ = sender.send(cannotcut_control::import(&path, rate));
+            });
+        let read = async move {
+            read.await.unwrap_or_else(|_| Err("the file could not be looked into".to_string()))
+        };
+        Task::perform(read, move |asset| Message::ReplaceRead(replacing.clone(), asset))
+    }
+
+    /// Plays `asset` in place of a clip's file, or of a file wherever it plays.
+    fn replace_file(&mut self, replacing: &Replacing, asset: &Asset) -> Task<Message> {
+        if self.uses_this_project(asset) {
+            let name = file_name(&asset.media.path().unwrap_or_default());
+            self.notice = Some(format!("{name} uses this project, so it cannot go inside it"));
+            return Task::none();
+        }
+        let Some(edit) = replacing.edit(self.history.timeline(), asset) else {
+            // Another project was opened meanwhile, or it was taken out.
+            self.notice = Some("what was to be replaced is no longer there".to_string());
+            return Task::none();
+        };
+        // The file may be the same one, written anew: nothing known of it before counts.
+        if let Some(path) = asset.media.file(self.project_folder.as_deref()) {
+            let key = file_key(&path);
+            self.sources.retain(|source| source.target != key);
+            self.waveform_files.remove(&key);
+            self.waveforms_asked.remove(&key);
+            self.picture_sizes.remove(&key);
+            self.forget_file(&path);
+        }
+        self.edit(&edit)
     }
 
     /// The window the timeline is in.
@@ -2552,13 +2775,15 @@ impl App {
         let task = self.handle(message);
         if self.selected_clip() != selected {
             self.follow_selection();
+            self.follow_dips();
         }
         self.rest_idle_sources();
         // Whatever opened eases in.
         self.ease_in(before);
         self.follow_title_editor();
+        self.follow_film_tools();
         // Whatever happened may have put a new file on the timeline.
-        Task::batch([task, self.read_waveforms(), self.look_into_media()])
+        Task::batch([task, self.read_waveforms(), self.look_into_media(), self.follow_subtitles(), self.listen_to_clip()])
     }
 
     /// Brings up the Audio tab for a sound clip just selected, as the others have little for it;
@@ -2657,6 +2882,22 @@ impl App {
                 self.media_tab = MediaTab::Media;
                 return self.add_files(paths);
             }
+            Message::ReplaceAsked(replacing) => {
+                let old = replacing.media.path().map(|path| {
+                    self.project_folder.as_deref().map_or_else(|| path.clone(), |folder| folder.join(&path))
+                });
+                let sound = replacing.sound;
+                self.replacing = Some(replacing);
+                let pick = move |dialog| pick_replacement(dialog, old, sound);
+                return ask(self.main_window, pick, Message::ReplaceChosen);
+            }
+            Message::ReplaceChosen(path) => {
+                if let (Some(replacing), Some(path)) = (self.replacing.take(), path) {
+                    return self.read_replacement(replacing, path);
+                }
+            }
+            Message::ReplaceRead(replacing, Ok(asset)) => return self.replace_file(&replacing, &asset),
+            Message::ReplaceRead(_, Err(error)) => self.notice = Some(error),
             Message::FilesFound(files) => {
                 if files.is_empty() {
                     self.notice = Some("there is no video, sound or project in that folder".to_string());
@@ -3011,9 +3252,32 @@ impl App {
                 return Task::perform(load_project(path), Message::ProjectLoaded);
             }
             Message::ProjectLoaded(Ok((path, timeline))) => {
+                if self.autosave.holds(&path) {
+                    return self.recover(timeline);
+                }
                 return self.adopt_project(Some(path), timeline);
             }
             Message::SaveRequested => return self.save_project(None),
+            Message::SaveAsRequested => return self.save_as(),
+            Message::SaveNextRequested => {
+                let (level, _) = self.file_level();
+                return match self.level_path(level).map(cannotcut_control::next_version) {
+                    Some(path) => self.save_project(Some(path)),
+                    None => self.save_as(),
+                };
+            }
+            Message::AutosaveTick => return self.autosave(),
+            Message::AutosaveWritten(round, kept) => {
+                if let Err(error) = self.autosave.written(round, kept) {
+                    self.notice = Some(error);
+                }
+            }
+            Message::RecoverChosen(path) => {
+                self.recovered.clear();
+                return Task::perform(load_project(path), Message::ProjectLoaded);
+            }
+            Message::RecoverDismissed => self.recovered.clear(),
+            Message::AutosavesOpened => return self.ask_to_leave(Leave::Autosave),
             Message::SaveChosen(Some(path)) => return self.save_project(Some(path)),
             Message::ExportOpened => {
                 if self.exporting.is_none() {
@@ -3274,6 +3538,18 @@ impl App {
                     return self.show_playhead();
                 }
                 Action::Open(clip) => return self.step_inside(clip),
+                Action::Ruler(frame) => return self.film_action(FilmAction::Ruler(frame)),
+                Action::NameMarker(frame) => return self.film_action(FilmAction::NameMarker(frame)),
+                Action::Range(range) => return self.film_action(FilmAction::Range(range)),
+                Action::Band(index) => return self.film_action(FilmAction::BandPressed(index)),
+                Action::Menu(clip) => {
+                    self.menu_clip = clip;
+                    self.film_tools.menu_at = None;
+                    // The menu is about that clip: it is shown selected.
+                    if let Some(clip) = clip.filter(|clip| !self.selected.contains(clip)) {
+                        self.selected = vec![clip];
+                    }
+                }
                 Action::Cancel => {
                     if self.preview.take().is_some() {
                         return self.show_playhead();
@@ -3727,8 +4003,18 @@ impl App {
             Message::ShapeAdded(plate) => {
                 let timeline = self.history.timeline();
                 let length = (SHAPE_SECONDS * timeline.rate().as_f64()).round() as i64;
-                let edit = timeline.add_shape(Title::shape(plate), self.playhead, length);
+                // One that hides what is under it has to be over all of it.
+                let edit = if plate.hides.is_some() {
+                    timeline.add_shape_on_top(Title::shape(plate), self.playhead, length)
+                } else {
+                    timeline.add_shape(Title::shape(plate), self.playhead, length)
+                };
                 return self.shape_added(&edit);
+            }
+            Message::PlateFilled(plate) => {
+                if let Some(edit) = self.plate_edit(plate.within()) {
+                    return self.edit(&edit);
+                }
             }
             Message::PlateChanged(plate) => {
                 if let Some(edit) = self.plate_edit(plate.within()) {
@@ -3848,6 +4134,10 @@ impl App {
                     return Task::batch([task, self.show_playhead()]);
                 }
             }
+            Message::Subtitles(action) => return self.subtitle_action(action),
+            Message::Ignored => {}
+            Message::Sound(action) => return self.sound_action(action),
+            Message::Film(action) => return self.film_action(action),
             Message::TitleEdited(action) => {
                 let Some((_, content)) = &mut self.title_editor else {
                     return Task::none();
@@ -4195,6 +4485,10 @@ impl App {
                     matches!(pressed.as_ref(), keyboard::Key::Character(character)
                         if modifiers.command() && character.eq_ignore_ascii_case(letter))
                 };
+                let plain = |letter: &str| {
+                    matches!(pressed.as_ref(), keyboard::Key::Character(character)
+                        if modifiers.is_empty() && character.eq_ignore_ascii_case(letter))
+                };
                 let named = match pressed.as_ref() {
                     keyboard::Key::Named(named) => Some(named),
                     _ => None,
@@ -4221,6 +4515,7 @@ impl App {
                             .map(|away| Message::FullScreenToggled(away.window))
                     }
                     Some(key::Named::Escape) if self.folder_naming.take().is_some() => None,
+                    Some(key::Named::Escape) if self.typing_given_up() => None,
                     Some(key::Named::Escape) if self.asset_drag.is_some() => {
                         self.asset_drag = None;
                         Some(Message::Timeline(Action::Cancel))
@@ -4232,6 +4527,7 @@ impl App {
                     Some(key::Named::Escape) if self.drawer.is_some() => {
                         Some(Message::DrawerClosed)
                     }
+                    Some(key::Named::Escape) if self.film_tools.asking.is_some() => Some(FilmAction::Closed.into()),
                     Some(key::Named::Escape) if self.export_dialog => Some(Message::ExportClosed),
                     Some(key::Named::Escape) if self.about.is_some() => Some(Message::AboutClosed),
                     Some(key::Named::Escape) if self.appearance.is_some() => {
@@ -4244,11 +4540,15 @@ impl App {
                         Some(Message::CompoundClosed)
                     }
                     Some(key::Named::Escape) if self.color_picking.is_some() => Some(Message::ColorPicking(None)),
+                    Some(key::Named::Escape) if self.film_marks_cleared() => None,
                     Some(key::Named::Escape) if self.selecting => Some(Message::SelectToggled),
                     // Back out of a nested project, one level at a time.
                     Some(key::Named::Escape) if !self.parents.is_empty() => {
                         Some(Message::StepOut(self.parents.len() - 1))
                     }
+                    _ if plain("m") => Some(FilmAction::MarkerKey.into()),
+                    _ if plain("i") => Some(FilmAction::RangeKey(Edge::Start).into()),
+                    _ if plain("o") => Some(FilmAction::RangeKey(Edge::End).into()),
                     _ if letter("z") && !modifiers.shift() => Some(Message::Undo),
                     _ if letter("z") || letter("y") => Some(Message::Redo),
                     _ if letter("0") => Some(Message::ViewReset),
@@ -4256,6 +4556,7 @@ impl App {
                     _ if letter("c") => Some(Message::Copy),
                     _ if letter("x") => Some(Message::Cut),
                     _ if letter("v") => Some(Message::Paste),
+                    _ if letter("s") && modifiers.shift() => Some(Message::SaveNextRequested),
                     _ if letter("s") => Some(Message::SaveRequested),
                     _ if letter("o") => Some(Message::OpenRequested),
                     _ if letter("n") => Some(Message::NewRequested),
@@ -5010,8 +5311,14 @@ impl App {
                 then(self, Message::ColorChanged(ink, hsv), Message::ColorReleased(ink))
             }
             NumberKey::Volume => {
-                then(self, Message::VolumeChanged(value.clamp(0.0, MAX_VOLUME)), Message::VolumeReleased)
+                then(self, Message::VolumeChanged(value.clamp(0.0, MOST_VOLUME)), Message::VolumeReleased)
             }
+            NumberKey::Pitch => then(self, SoundAction::Pitch(value).into(), SoundAction::Released.into()),
+            NumberKey::FadeIn => then(self, SoundAction::Fade(Edge::Start, value).into(), SoundAction::Released.into()),
+            NumberKey::FadeOut => then(self, SoundAction::Fade(Edge::End, value).into(), SoundAction::Released.into()),
+            NumberKey::Pause(which) => self.update(FilmAction::PauseSet(which, value).into()),
+            NumberKey::Loudness => self.update(SoundAction::TargetSet(value).into()),
+            NumberKey::Dip(which) => self.update(SoundAction::DipSet(which, value).into()),
             NumberKey::CanvasWidth | NumberKey::CanvasHeight => Task::none(),
             NumberKey::Speed => {
                 let speed = f64::from(value).clamp(*cannotcut_timeline::SPEEDS.start(), *cannotcut_timeline::SPEEDS.end());
@@ -5820,6 +6127,7 @@ impl App {
             keyboard::listen().map(Message::Key),
             window::close_requests().map(Message::CloseRequested),
             time::every(MEMORY_REFRESH).map(|_| Message::MemoryTick),
+            time::every(autosave::EVERY).map(|_| Message::AutosaveTick),
             iced::event::listen_with(|event, _status, window| match event {
                 iced::Event::Keyboard(keyboard::Event::ModifiersChanged(modifiers)) => {
                     Some(Message::ModifiersHeld(modifiers))
@@ -5966,6 +6274,10 @@ impl App {
             Some(5)
         } else if self.sound_outputs.is_some() {
             Some(6)
+        } else if self.film_tools.asking.is_some() {
+            Some(8)
+        } else if !self.recovered.is_empty() {
+            Some(7)
         } else {
             None
         };
@@ -6495,7 +6807,7 @@ impl App {
     fn leave_dialog(&self, leave: Leave) -> Element<'_, Message> {
         let title = match leave {
             Leave::New => "Save changes before starting a new project?",
-            Leave::Open | Leave::Recent => "Save changes before opening another project?",
+            Leave::Open | Leave::Recent | Leave::Autosave => "Save changes before opening another project?",
             Leave::Close => "Save changes before closing?",
         };
         let names: Vec<String> = self
@@ -6531,6 +6843,39 @@ impl App {
         ]
         .spacing(16);
         container(card)
+            .padding(20)
+            .width(DIALOG_WIDTH)
+            .style(theme::card)
+            .into()
+    }
+
+    /// Offers what a cannotcut that did not end well left unsaved.
+    fn recover_dialog(&self) -> Element<'_, Message> {
+        let mut card = column![
+            ui_text("Go on with unsaved work?")
+                .size(theme::text_size(DIALOG_TITLE_SIZE))
+                .font(theme::display_font()),
+            ui_text("cannotcut did not close as it should last time. This was kept:").font(theme::small_font()),
+        ]
+        .spacing(16);
+        for kept in &self.recovered {
+            card = card.push(
+                row![
+                    one_line(format!("{}, from {}", kept.name, kept.when())).width(Fill),
+                    button(theme::display("Open"))
+                        .style(theme::primary)
+                        .on_press(Message::RecoverChosen(kept.file.clone())),
+                ]
+                .spacing(12)
+                .align_y(Center),
+            );
+        }
+        let without = button(theme::display("Not now")).style(theme::normal).on_press(Message::RecoverDismissed);
+        let later = ui_text("Later it is under Open autosave... in the menu.")
+            .size(theme::text_size(STATUS_TEXT_SIZE))
+            .font(theme::small_font())
+            .color(theme::TEXT_DIM);
+        container(card.push(row![later, space().width(Fill), without].spacing(12).align_y(Center)))
             .padding(20)
             .width(DIALOG_WIDTH)
             .style(theme::card)
@@ -6656,6 +7001,7 @@ impl App {
                     .into()
             ),
             ui_text(about).size(theme::text_size(STATUS_TEXT_SIZE)).font(theme::small_font()),
+            self.film_loudness(),
             row![
                 button(theme::display("Cancel"))
                     .on_press(Message::ExportClosed)
@@ -6794,14 +7140,14 @@ impl App {
             } else {
                 iced::widget::space().width(ICON_BUTTON_WIDTH).into()
             };
-            container(
+            let buttons = container(
                 row![hint(magnet, magnet_about), hint(toggle, about), eye]
                     .spacing(HEADER_SPACING)
                     .align_y(Center),
             )
             .center_x(Fill)
-            .center_y(LANE_HEIGHT)
-            .into()
+            .center_y(LANE_HEIGHT);
+            context_menu(buttons, self.track_menu(index))
         });
         let under = new_track(true, "New track below the others").into();
         let column = Column::with_children(buttons.chain([under]))
@@ -7246,6 +7592,27 @@ async fn load_project(path: PathBuf) -> Result<(PathBuf, Timeline), String> {
     }
 }
 
+/// Picks one file to play instead of `old`, starting in the folder that is in.
+async fn pick_replacement(
+    dialog: rfd::AsyncFileDialog,
+    old: Option<PathBuf>,
+    sound: bool,
+) -> Option<PathBuf> {
+    let old_name = old.as_deref().map(file_name).unwrap_or_default();
+    let mut dialog = dialog.set_title(format!("Replace {old_name}"));
+    if sound {
+        dialog = dialog.add_filter("Sound", SOUND_EXTENSIONS);
+    } else {
+        let every = [VIDEO_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
+        dialog = dialog.add_filter("Video or project", &every);
+    }
+    dialog = dialog.add_filter("All files", &["*"]);
+    if let Some(folder) = old.as_deref().and_then(Path::parent).filter(|folder| folder.is_dir()) {
+        dialog = dialog.set_directory(folder);
+    }
+    Some(dialog.pick_file().await?.path().to_path_buf())
+}
+
 async fn pick_clips(dialog: rfd::AsyncFileDialog) -> Vec<PathBuf> {
     let every = [VIDEO_EXTENSIONS, SOUND_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
     dialog
@@ -7297,9 +7664,38 @@ fn timecode(frame: i64, rate: Rate) -> String {
     )
 }
 
+/// Held by a test while it opens the graphics driver: some drivers lock up for good when several
+/// threads do so at once.
+#[cfg(test)]
+fn alone_on_the_gpu() -> std::sync::MutexGuard<'static, ()> {
+    static ONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    ONE.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_is_only_put_where_the_one_it_replaces_still_is() {
+        let rate = Rate::new(30, 1);
+        let asset = |path: &str| Asset::new(Arc::new(TimelineMedia::from_path(Path::new(path), rate, 90)), false);
+        let (old, new) = (asset("/a.mp4"), asset("/b.mp4"));
+        let mut timeline = Timeline::new("test", rate);
+        let edit = timeline.append_asset(&old).unwrap();
+        timeline.apply(&edit).unwrap();
+        let clip = timeline.clips_of(&old.media)[0];
+        let one = Replacing { clip: Some(clip), media: old.media.clone(), sound: false };
+        let everywhere = Replacing { clip: None, ..one.clone() };
+        for replacing in [&one, &everywhere] {
+            let mut timeline = timeline.clone();
+            let edit = replacing.edit(&timeline, &new).unwrap();
+            timeline.apply(&edit).unwrap();
+            assert_eq!(timeline.clips_of(&new.media), [clip]);
+            // The clip has the same number but plays something else now.
+            assert_eq!(replacing.edit(&timeline, &new), None);
+        }
+    }
 
     #[test]
     fn the_path_keeps_the_nearest_projects_and_the_outermost_while_it_can() {

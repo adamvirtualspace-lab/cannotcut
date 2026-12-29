@@ -4,13 +4,14 @@
 //! selection or takes it out; the wheel scrolls, and zooms with Ctrl. A clip's sound is drawn
 //! along its bottom, as loud as it will play.
 
+use crate::film_tools::Band;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cannotcut_media::Waveform;
 use cannotcut_timeline::{
-    Asset, Clip, ClipId, Edge, Edit, Item, Lifted, NewClip, Placement, Plate, Rate, Title, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
+    Marker, Asset, Clip, ClipId, Edge, Edit, Item, Lifted, NewClip, Placement, Plate, Rate, Title, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
 };
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, text};
@@ -200,6 +201,13 @@ pub fn at_zoom_level(
     Some(from.zoomed(factor, about).clamped(timeline.duration(), width))
 }
 
+/// Half the width of a marker's flag, in logical pixels.
+const MARKER_FLAG: f32 = 5.0;
+const MARKER_COLOR: Color = Color::from_rgb8(255, 170, 40);
+
+/// How near its middle, in logical pixels, the dot of a fade is got hold of.
+const FADE_DOT: f32 = 7.0;
+
 /// What the user did in the panel.
 #[derive(Clone, Debug)]
 pub enum Action {
@@ -223,6 +231,16 @@ pub enum Action {
     Drop(Option<Edit>),
     /// Double-clicked a clip that plays another project: open that project to edit it.
     Open(ClipId),
+    /// Right-clicked the ruler at this frame, or a marker at it.
+    Ruler(i64),
+    /// Double-clicked the marker at this frame.
+    NameMarker(i64),
+    /// Marked this range on the ruler, or none.
+    Range(Option<(i64, i64)>),
+    /// Pressed this one of the bands on the ruler.
+    Band(usize),
+    /// Right-clicked this clip, or where none is.
+    Menu(Option<ClipId>),
 }
 
 /// The waveforms of the media files that have been read, by the files' names in the project.
@@ -263,6 +281,8 @@ pub struct TimelinePanel<'a, Message> {
     /// How far down the lanes are scrolled, in logical pixels.
     scrolled: f32,
     waveforms: &'a Waveforms,
+    bands: Vec<Band>,
+    markers: Vec<Marker>,
     bringing: Option<Bringing<'a>>,
     on_action: Box<dyn Fn(Action) -> Message + 'a>,
 }
@@ -288,6 +308,8 @@ pub fn timeline_panel<'a, Message>(
         height: PANEL_HEIGHT,
         scrolled: 0.0,
         waveforms,
+        bands: Vec::new(),
+        markers: shown.markers(),
         bringing: None,
         on_action: Box::new(on_action),
     }
@@ -297,6 +319,12 @@ impl<'a, Message> TimelinePanel<'a, Message> {
     /// Presses on clips pick several, for touch, where there is no Ctrl to hold.
     pub fn selecting(mut self, selecting: bool) -> Self {
         self.selecting = selecting;
+        self
+    }
+
+    /// With these stretches marked on the ruler.
+    pub fn bands(mut self, bands: Vec<Band>) -> Self {
+        self.bands = bands;
         self
     }
 
@@ -335,6 +363,8 @@ struct State {
     followed: Option<i64>,
     /// The clip last pressed on, and when: a second press soon after is a double-click.
     last_press: Option<(ClipId, Instant)>,
+    /// The same for a marker.
+    last_marker: Option<(i64, Instant)>,
     /// While a rectangle is drawn to select clips: what was selected before it, which it
     /// adds to (nothing unless adding).
     marquee_base: Vec<ClipId>,
@@ -376,6 +406,12 @@ enum Gesture {
         /// The frame it was pressed at.
         pressed: f32,
     },
+    /// On a marker's flag. It is a click until the pointer has moved far enough.
+    Marker { from: i64, press: f32, moving: bool },
+    /// Along the ruler with Shift held: the range marked, from this frame.
+    Range { from: i64 },
+    /// On the dot of a clip's fade.
+    Fade { id: ClipId, edge: Edge },
     /// On empty track: a rectangle from where it was pressed, as a frame and how far down the
     /// lanes, to where the pointer is now, selecting the clips it touches.
     Marquee { frame: f32, down: f32, to: Point },
@@ -386,10 +422,16 @@ enum Gesture {
 enum Hit {
     /// The ruler: the one place that moves the playhead.
     Ruler,
+    /// The flag of the marker at this frame.
+    Marker(i64),
+    /// One of the bands on the ruler that can be pressed.
+    Band(usize),
     /// Track where no clip is, or below the tracks.
     Empty,
     Body { id: ClipId, start: i64 },
     Grip { id: ClipId, edge: Edge },
+    /// The dot a clip's fade at an edge is drawn by.
+    Fade { id: ClipId, edge: Edge },
 }
 
 impl<Message> TimelinePanel<'_, Message> {
@@ -439,7 +481,14 @@ impl<Message> TimelinePanel<'_, Message> {
 
     fn hit(&self, view: View, point: Point) -> Hit {
         if point.y < RULER_HEIGHT {
-            return Hit::Ruler;
+            let near = |marker: &&Marker| (view.x(marker.frame as f32) - point.x).abs() <= MARKER_FLAG;
+            if let Some(marker) = self.markers.iter().rev().find(near).filter(|_| point.y > RULER_HEIGHT - 2.0 * MARKER_FLAG) {
+                return Hit::Marker(marker.frame);
+            }
+            let under = self.bands.iter().position(|band| {
+                band.goes.is_some() && (view.x(band.from as f32)..view.x(band.to as f32)).contains(&point.x)
+            });
+            return under.map_or(Hit::Ruler, Hit::Band);
         }
         let Some(track) = self.track_at(point.y) else {
             return Hit::Empty;
@@ -448,6 +497,16 @@ impl<Message> TimelinePanel<'_, Message> {
         for (start, clip) in clips {
             let (left, right) = (view.x(start as f32), view.x((start + clip.duration) as f32));
             if (left..right).contains(&point.x) {
+                if let Some(dots) = self.fade_dots(view, clip, start) {
+                    let near = |dot: f32| (dot - point.x).abs() <= FADE_DOT;
+                    if point.y - self.lane_top(self.timeline.tracks().len() - 1 - track) <= 2.0 * FADE_DOT {
+                        for (dot, edge) in dots.into_iter().zip([Edge::Start, Edge::End]) {
+                            if near(dot) {
+                                return Hit::Fade { id: clip.id, edge };
+                            }
+                        }
+                    }
+                }
                 // Short clips keep a body to move them by.
                 let grip = EDGE_GRIP.min((right - left) / 3.0);
                 return if point.x < left + grip {
@@ -466,6 +525,28 @@ impl<Message> TimelinePanel<'_, Message> {
             }
         }
         Hit::Empty
+    }
+
+    /// Where across the panel the dots of a clip's fades are: for the clip selected alone, when
+    /// it has sound and room for them.
+    fn fade_dots(&self, view: View, clip: &Clip, start: i64) -> Option<[f32; 2]> {
+        let heard = clip.media.project.is_some()
+            || clip.media.target.as_ref().is_some_and(|target| self.waveforms.contains_key(target));
+        let (left, right) = (view.x(start as f32), view.x((start + clip.duration) as f32));
+        if self.selected != [clip.id] || !heard || right - left < 6.0 * FADE_DOT {
+            return None;
+        }
+        let (fade_in, fade_out) = clip.fades();
+        // Clear of the edges, which trim.
+        let first = view.x((start + fade_in) as f32).max(left + FADE_DOT);
+        let last = view.x((start + clip.duration - fade_out) as f32).min(right - 1.0 - FADE_DOT);
+        // Where they meet, both can still be got at.
+        Some(if last - first < 2.0 * FADE_DOT {
+            let middle = ((first + last) / 2.0).clamp(left + 2.0 * FADE_DOT, right - 1.0 - 2.0 * FADE_DOT);
+            [middle - FADE_DOT, middle + FADE_DOT]
+        } else {
+            [first, last]
+        })
     }
 
     /// The clips a rectangle with corners `a` and `b` touches.
@@ -517,6 +598,7 @@ impl<Message> TimelinePanel<'_, Message> {
         });
         edges
             .chain([0, self.playhead])
+            .chain(self.markers.iter().map(|marker| marker.frame))
             .min_by_key(|edge| (edge - frame).abs())
             .filter(|edge| (edge - frame).abs() as f32 * view.scale <= SNAP_DISTANCE)
     }
@@ -1062,6 +1144,33 @@ impl<Message> TimelinePanel<'_, Message> {
             Gesture::Trim { id, edge, pressed } => {
                 self.trim(view, *id, *edge, point.x - view.x(*pressed))
             }
+            Gesture::Marker { from, press, moving } => {
+                *moving |= (point.x - *press).abs() >= DRAG_THRESHOLD;
+                if !*moving {
+                    return;
+                }
+                let to = (view.frame(point.x).round() as i64).max(0);
+                ((to != *from).then_some(Edit::MoveMarker { from: *from, to }), None)
+            }
+            Gesture::Range { from } => {
+                let to = view.frame(point.x).round() as i64;
+                let to = self.snap(view, self.timeline, to, |_, _| false).unwrap_or(to).max(0);
+                let range = (to != *from).then_some((to.min(*from), to.max(*from)));
+                return self.publish(Action::Range(range), shell);
+            }
+            Gesture::Fade { id, edge } => {
+                let Some((_, clip, start)) = self.timeline.clip(*id) else {
+                    return;
+                };
+                let (mut fade_in, mut fade_out) = clip.fades();
+                let into = view.frame(point.x).round() as i64 - start;
+                match edge {
+                    Edge::Start => fade_in = into.clamp(0, clip.duration - fade_out),
+                    Edge::End => fade_out = (clip.duration - into).clamp(0, clip.duration - fade_in),
+                }
+                let edit = Edit::SetFades { clip: *id, fade_in, fade_out };
+                ((fade_in, fade_out) != clip.fades()).then_some((Some(edit), None)).unwrap_or((None, None))
+            }
             Gesture::Marquee { frame, down, to } => {
                 *to = point;
                 let from = self.marquee_from(view, *frame, *down);
@@ -1103,8 +1212,38 @@ impl<Message> TimelinePanel<'_, Message> {
         state.snapped = None;
         let view = self.view(width);
         let hit = self.hit(view, point);
+        if let Hit::Band(index) = hit {
+            self.publish(Action::Band(index), shell);
+            state.gesture = Gesture::None;
+            shell.capture_event();
+            return;
+        }
+        if hit == Hit::Ruler && state.modifiers.shift() {
+            let from = view.frame(point.x).round() as i64;
+            let from = self.snap(view, self.timeline, from, |_, _| false).unwrap_or(from).max(0);
+            state.gesture = Gesture::Range { from };
+            self.publish(Action::Range(None), shell);
+            shell.capture_event();
+            return;
+        }
+        if let Hit::Marker(frame) = hit {
+            let now = Instant::now();
+            let again = state.last_marker.is_some_and(|(last, at)| {
+                last == frame && now.saturating_duration_since(at) <= DOUBLE_CLICK
+            });
+            state.last_marker = (!again).then_some((frame, now));
+            if again {
+                state.gesture = Gesture::None;
+                self.publish(Action::NameMarker(frame), shell);
+            } else {
+                state.gesture = Gesture::Marker { from: frame, press: point.x, moving: false };
+                self.publish(Action::Scrub(frame.min(self.last_frame())), shell);
+            }
+            shell.capture_event();
+            return;
+        }
         let adding = self.selecting || state.modifiers.command() || state.modifiers.shift();
-        if let (Hit::Body { id, .. } | Hit::Grip { id, .. }, true) = (hit, adding) {
+        if let (Hit::Body { id, .. } | Hit::Grip { id, .. } | Hit::Fade { id, .. }, true) = (hit, adding) {
             // Into the selection, or out of it if it was in; nothing is dragged.
             let mut picked = self.selected.to_vec();
             match picked.iter().position(|selected| *selected == id) {
@@ -1121,10 +1260,10 @@ impl<Message> TimelinePanel<'_, Message> {
             // All that is selected goes along when one of it is dragged; let go without a drag,
             // it alone is selected.
             Hit::Body { id, .. } if self.is_among_selected(id) => self.selected.to_vec(),
-            Hit::Body { id, .. } | Hit::Grip { id, .. } => vec![id],
+            Hit::Body { id, .. } | Hit::Grip { id, .. } | Hit::Fade { id, .. } => vec![id],
             // A press on the ruler leaves the selection alone; one on empty track clears it,
             // unless adding (or picking several, where a stray tap would lose them all).
-            Hit::Ruler => self.selected.to_vec(),
+            Hit::Ruler | Hit::Marker(_) | Hit::Band(_) => self.selected.to_vec(),
             Hit::Empty if adding => self.selected.to_vec(),
             Hit::Empty => Vec::new(),
         };
@@ -1150,7 +1289,7 @@ impl<Message> TimelinePanel<'_, Message> {
             }
         }
         state.gesture = match hit {
-            Hit::Ruler => {
+            Hit::Ruler | Hit::Marker(_) | Hit::Band(_) => {
                 self.scrub(point.x, width, shell);
                 Gesture::Scrub
             }
@@ -1173,6 +1312,7 @@ impl<Message> TimelinePanel<'_, Message> {
                 edge,
                 pressed: view.frame(point.x),
             },
+            Hit::Fade { id, edge } => Gesture::Fade { id, edge },
         };
         shell.capture_event();
     }
@@ -1186,12 +1326,13 @@ impl<Message> TimelinePanel<'_, Message> {
             Gesture::Clip { id, moving: false, .. } if self.is_among_selected(id) => {
                 self.publish(Action::Select(vec![id]), shell);
             }
-            Gesture::None | Gesture::Scrub | Gesture::Clip { moving: false, .. } => {}
+            Gesture::None | Gesture::Scrub | Gesture::Range { .. } | Gesture::Clip { moving: false, .. } => {}
+            Gesture::Marker { moving: false, .. } => {}
             Gesture::Marquee { .. } => {
                 state.marquee_base.clear();
                 shell.request_redraw();
             }
-            Gesture::Clip { .. } | Gesture::Trim { .. } => {
+            Gesture::Clip { .. } | Gesture::Trim { .. } | Gesture::Fade { .. } | Gesture::Marker { .. } => {
                 let ended = state.pending.take().map_or(Action::Cancel, Action::Commit);
                 self.publish(ended, shell);
             }
@@ -1293,6 +1434,27 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(position) = cursor.position_over(bounds) {
                     self.press(state, inside(position), bounds.width, shell);
+                }
+            }
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right))
+                if state.gesture == Gesture::None =>
+            {
+                if let Some(position) = cursor.position_over(bounds) {
+                    let view = self.view(bounds.width);
+                    let hit = self.hit(view, inside(position));
+                    if let Hit::Ruler | Hit::Marker(_) | Hit::Band(_) = hit {
+                        let there = view.frame(inside(position).x).round() as i64;
+                        let frame = if let Hit::Marker(frame) = hit { frame } else { there.max(0) };
+                        self.publish(Action::Ruler(frame), shell);
+                        shell.capture_event();
+                        return;
+                    }
+                    let clip = match hit {
+                        Hit::Body { id, .. } | Hit::Grip { id, .. } | Hit::Fade { id, .. } => Some(id),
+                        _ => None,
+                    };
+                    self.publish(Action::Menu(clip), shell);
+                    shell.capture_event();
                 }
             }
             Event::Touch(touch::Event::FingerPressed { position, .. })
@@ -1555,6 +1717,16 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                             ..pair.color
                         },
                     );
+                    let (fade_in, fade_out) = clip.fades();
+                    // How much its fades let through at a point across the screen.
+                    let faded = |x: f32| {
+                        let frame = view.frame(x - bounds.x) - start as f32;
+                        let part = |along: f32, whole: i64| {
+                            if whole == 0 { 1.0 } else { (along / whole as f32).clamp(0.0, 1.0) }
+                        };
+                        let along = part(frame, fade_in).min(part(clip.duration as f32 - frame, fade_out));
+                        (along * std::f32::consts::FRAC_PI_2).sin()
+                    };
                     let waveform = clip.media.target.as_ref().and_then(|target| {
                         self.waveforms.get(target)
                     });
@@ -1577,7 +1749,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         while x < visible.x + visible.width - 1.0 {
                             let peak = waveform.peak(seconds(x), seconds(x + WAVEFORM_STEP));
                             let volume = clip.volume_at((view.frame(x - bounds.x) - start as f32) as i64);
-                            let height = loudness(peak * volume) * WAVEFORM_HEIGHT;
+                            let height = loudness(peak * volume * faded(x)) * WAVEFORM_HEIGHT;
                             if height >= 0.5 {
                                 renderer.fill_quad(
                                     renderer::Quad {
@@ -1649,6 +1821,40 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         }
                         let shaping = text::Shaping::Advanced;
                         fill_label(renderer, name, position, color, visible, shaping);
+                    }
+                    // Its fades: what they take is dark.
+                    let first = view.x((start + fade_in) as f32) + bounds.x;
+                    let last = view.x((start + clip.duration - fade_out) as f32) + bounds.x;
+                    for (from, to) in [(area.x, first.min(area.x + width)), (last.max(area.x), area.x + width)] {
+                        let (from, to) = (from.max(bounds.x), to.min(bounds.x + bounds.width));
+                        if (from < first && fade_in > 0) || (to > last && fade_out > 0) {
+                            let mut x = from;
+                            while x < to {
+                                let deep = (1.0 - faded(x + 1.0)) * LANE_HEIGHT;
+                                renderer.fill_quad(
+                                    renderer::Quad {
+                                        bounds: Rectangle::new(Point::new(x, y), Size::new(2.0_f32.min(to - x), deep)),
+                                        ..renderer::Quad::default()
+                                    },
+                                    Color { a: 0.45 * dimmed, ..Color::BLACK },
+                                );
+                                x += 2.0;
+                            }
+                        }
+                    }
+                    for dot in self.fade_dots(view, clip, start).into_iter().flatten() {
+                        let size = 1.3 * FADE_DOT;
+                        let at = Point::new(bounds.x + dot - size / 2.0, y + 3.0);
+                        if at.x >= bounds.x && at.x + size <= bounds.x + bounds.width {
+                            renderer.fill_quad(
+                                renderer::Quad {
+                                    bounds: Rectangle::new(at, Size::new(size, size)),
+                                    border: Border { color: Color::BLACK, width: 1.0, radius: (size / 2.0).into() },
+                                    ..renderer::Quad::default()
+                                },
+                                Color::WHITE,
+                            );
+                        }
                     }
                     // A crossfade, as the two clips' ways across each other.
                     let crossfade = clip.transition_in.filter(|way| way.overlap);
@@ -1785,6 +1991,58 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
 
         // In a layer of its own, or the clips' names would be drawn over it.
         renderer.with_layer(bounds, |renderer| {
+            let block = |renderer: &mut iced::Renderer, x: f32, y: f32, width: f32, height: f32, color: Color| {
+                let bounds = Rectangle::new(Point::new(bounds.x + x, bounds.y + y), Size::new(width, height));
+                renderer.fill_quad(renderer::Quad { bounds, ..renderer::Quad::default() }, color);
+            };
+            // The stretches marked: the range, and the pauses found, those to go filled.
+            for band in &self.bands {
+                let (left, right) = (view.x(band.from as f32).max(0.0), view.x(band.to as f32).min(bounds.width));
+                if right <= left {
+                    continue;
+                }
+                let color = match band.goes {
+                    None => crate::theme::accent(),
+                    Some(_) => palette.danger.base.color,
+                };
+                let wide = (right - left).max(1.0);
+                let (ruler, lanes) = if band.goes == Some(false) { (0.15, 0.0) } else { (0.6, 0.22) };
+                block(renderer, left, 0.0, wide, RULER_HEIGHT, Color { a: ruler, ..color });
+                block(renderer, left, RULER_HEIGHT, wide, bounds.height - RULER_HEIGHT, Color { a: lanes, ..color });
+                if band.goes.is_none() {
+                    for x in [left, right - 1.0] {
+                        block(renderer, x, 0.0, 1.0, bounds.height, color);
+                    }
+                }
+            }
+            // The markers: a flag on the ruler with its name, and a faint line down the lanes.
+            for (index, marker) in self.markers.iter().enumerate() {
+                let x = view.x(marker.frame as f32).round();
+                if !(-200.0..bounds.width + MARKER_FLAG).contains(&x) {
+                    continue;
+                }
+                let top = RULER_HEIGHT - 2.0 * MARKER_FLAG;
+                for step in 0..MARKER_FLAG as i32 {
+                    // Square above, narrowing to its frame.
+                    let half = MARKER_FLAG - step as f32;
+                    block(renderer, x - half, top + MARKER_FLAG + step as f32, 2.0 * half, 1.0, MARKER_COLOR);
+                }
+                block(renderer, x - MARKER_FLAG, top, 2.0 * MARKER_FLAG, MARKER_FLAG, MARKER_COLOR);
+                block(renderer, x, RULER_HEIGHT, 1.0, bounds.height - RULER_HEIGHT, Color { a: 0.45, ..MARKER_COLOR });
+                let next = self.markers.get(index + 1).map_or(f32::MAX, |next| view.x(next.frame as f32) - MARKER_FLAG);
+                let from = x + MARKER_FLAG + 3.0;
+                // It goes over the times on the ruler, which would run into it.
+                let long = marker.name.chars().count() as f32 * 7.0 + 4.0;
+                let room = Rectangle::new(
+                    Point::new(bounds.x + from, bounds.y + 1.0),
+                    Size::new((next - from).clamp(0.0, long.min(200.0)), RULER_HEIGHT - 2.0),
+                );
+                if let Some(visible) = room.intersection(&bounds).filter(|_| !marker.name.is_empty()) {
+                    block(renderer, from - 2.0, 1.0, room.width + 2.0, room.height, crate::theme::RULER);
+                    let at = Point::new(room.x, bounds.y + RULER_HEIGHT / 2.0);
+                    fill_label(renderer, marker.name.clone(), at, MARKER_COLOR, visible, text::Shaping::Advanced);
+                }
+            }
             // The rectangle being drawn to select clips.
             if let Gesture::Marquee { frame, down, to } = state.gesture {
                 let from = self.marquee_from(view, frame, down);
@@ -1840,7 +2098,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
     ) -> mouse::Interaction {
         let bounds = layout.bounds();
         match tree.state.downcast_ref::<State>().gesture {
-            Gesture::Trim { .. } => return mouse::Interaction::ResizingHorizontally,
+            Gesture::Trim { .. } | Gesture::Fade { .. } | Gesture::Marker { .. } | Gesture::Range { .. } => return mouse::Interaction::ResizingHorizontally,
             Gesture::Clip { moving: true, .. } => return mouse::Interaction::Grabbing,
             Gesture::Scrub | Gesture::Clip { .. } => return mouse::Interaction::Pointer,
             Gesture::Marquee { .. } => return mouse::Interaction::Crosshair,
@@ -1851,9 +2109,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
         };
         let point = Point::new(position.x - bounds.x, position.y - bounds.y);
         match self.hit(self.view(bounds.width), point) {
-            Hit::Grip { .. } => mouse::Interaction::ResizingHorizontally,
+            Hit::Grip { .. } | Hit::Fade { .. } => mouse::Interaction::ResizingHorizontally,
             Hit::Body { .. } => mouse::Interaction::Grab,
-            Hit::Ruler => mouse::Interaction::Pointer,
+            Hit::Ruler | Hit::Marker(_) | Hit::Band(_) => mouse::Interaction::Pointer,
             Hit::Empty => mouse::Interaction::Idle,
         }
     }
@@ -2522,7 +2780,7 @@ mod tests {
     #[test]
     fn a_shape_dragged_in_goes_on_the_track_it_is_let_go_on() {
         let (timeline, _) = project();
-        let plate = Plate { width: 0.5, height: 0.3, round: [0.0; 4] };
+        let plate = Plate { width: 0.5, height: 0.3, round: [0.0; 4], hides: None };
         let placed = |x: f32, y: f32| {
             let edit = panel(&timeline, 0).bring_shape(PLAIN, plate, 90, Point::new(x, y)).0.unwrap();
             let mut edited = timeline.clone();

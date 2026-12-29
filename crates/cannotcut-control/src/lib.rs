@@ -6,9 +6,12 @@
 //! [`Edit`], so it can be undone as one.
 
 mod args;
+mod batch;
+mod captions;
 mod change;
 mod link;
 mod read;
+mod sound;
 mod tools;
 
 use std::path::{Path, PathBuf};
@@ -27,6 +30,10 @@ use args::Args;
 pub const STILL_SIZE: u32 = 960;
 /// The longest side asked for at most.
 const MOST_STILL_SIZE: u32 = 1920;
+
+const NO_WINDOW: &str = "that needs cannotcut's window open: there is no playhead in a file";
+/// The most frames in one look.
+const MOST_FRAMES: i64 = 30;
 
 /// Where a request is carried out: the editor's window, or a project file.
 pub trait Host {
@@ -53,6 +60,14 @@ pub trait Host {
     fn export(&mut self, job: ExportJob) -> Result<Value, String>;
     /// How the last export is getting on, or how it ended.
     fn export_status(&self) -> Value;
+    /// Puts the playhead on `frame`; gives where it ended up.
+    fn seek(&mut self, _frame: i64) -> Result<i64, String> {
+        Err(NO_WINDOW.to_string())
+    }
+    /// Starts playing from the playhead, or stops.
+    fn play(&mut self, _on: bool) -> Result<(), String> {
+        Err(NO_WINDOW.to_string())
+    }
 }
 
 /// How things stand with a host.
@@ -74,30 +89,22 @@ pub struct State {
 pub enum Reply {
     /// Its answer.
     Done(Value),
-    /// A frame to draw, which takes a moment: the host draws it where it will.
-    Render(RenderJob),
+    /// Work that takes a moment, such as drawing a frame: the host does it where it will.
+    Work(Box<dyn FnOnce() -> Result<Value, String> + Send>),
 }
 
-/// A frame to draw for a look at it.
-pub struct RenderJob {
-    pub timeline: Timeline,
-    pub folder: Option<PathBuf>,
-    pub frame: i64,
-    pub longest: u32,
+/// The answer that holds a picture, as a JPEG file in base 64.
+fn pictured(still: &cannotcut_export::Still) -> Value {
+    json!({
+        "width": still.width,
+        "height": still.height,
+        "mime": "image/jpeg",
+        "image": base64(&still.jpeg),
+    })
 }
 
-impl RenderJob {
-    /// Draws it: the answer holds the picture as a JPEG file in base 64.
-    pub fn run(self) -> Result<Value, String> {
-        let still = cannotcut_export::still(&self.timeline, self.folder.as_deref(), self.frame, self.longest)?;
-        Ok(json!({
-            "frame": self.frame,
-            "width": still.width,
-            "height": still.height,
-            "mime": "image/jpeg",
-            "image": base64(&still.jpeg),
-        }))
-    }
+fn picture_side(args: &Args, usual: u32) -> Result<u32, String> {
+    Ok(args.int("size")?.map_or(usual, |size| size.clamp(64, i64::from(MOST_STILL_SIZE)) as u32))
 }
 
 /// A film to make.
@@ -122,17 +129,81 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Value) -> Result<Reply, Strin
                 Some(frame) => frame,
                 None => host.state().playhead.unwrap_or(0),
             };
-            let longest = args.int("size")?.map_or(STILL_SIZE, |size| size.clamp(64, i64::from(MOST_STILL_SIZE)) as u32);
+            let longest = picture_side(&args, STILL_SIZE)?;
             if host.timeline().duration() == 0 {
                 return Err("the timeline is empty: there is no frame to draw".to_string());
             }
-            return Ok(Reply::Render(RenderJob {
-                timeline: host.timeline().clone(),
-                folder: host.folder(),
-                frame,
-                longest,
-            }));
+            let (timeline, folder) = (host.timeline().clone(), host.folder());
+            return Ok(Reply::Work(Box::new(move || {
+                let still = cannotcut_export::still(&timeline, folder.as_deref(), frame, longest)?;
+                let mut answer = pictured(&still);
+                answer["frame"] = json!(frame);
+                Ok(answer)
+            })));
         }
+        "render_frames" => {
+            let (timeline, folder) = (host.timeline().clone(), host.folder());
+            if timeline.duration() == 0 {
+                return Err("the timeline is empty: there are no frames to draw".to_string());
+            }
+            let last = timeline.duration() - 1;
+            let from = args.int("from")?.unwrap_or(0).clamp(0, last);
+            let to = args.int("to")?.unwrap_or(last).clamp(from, last);
+            let count = args.int("count")?.unwrap_or(9).clamp(1, MOST_FRAMES).min(to - from + 1);
+            let mut frames: Vec<i64> = (0..count).map(|index| from + (to - from) * index / (count - 1).max(1)).collect();
+            frames.dedup();
+            let longest = picture_side(&args, 1600)?;
+            return Ok(Reply::Work(Box::new(move || {
+                let still = cannotcut_export::sheet(&timeline, folder.as_deref(), &frames, longest)?;
+                let mut answer = pictured(&still);
+                answer["frames"] = json!(frames);
+                answer["about"] = json!("left to right, then down; under each its time in seconds and its frame");
+                Ok(answer)
+            })));
+        }
+        "seek" => {
+            let at = host.seek(args.need_int("frame")?)?;
+            json!({ "playhead": at })
+        }
+        "play" => {
+            if let Some(frame) = args.int("from")? {
+                host.seek(frame)?;
+            }
+            host.play(true)?;
+            json!({ "playing": true, "playhead": host.state().playhead })
+        }
+        "pause" => {
+            host.play(false)?;
+            json!({ "playing": false, "playhead": host.state().playhead })
+        }
+        "get_chapters" => {
+            let (text, wrong) = host.timeline().chapters();
+            if text.is_empty() {
+                return Err("there are no markers to make chapters of: set_marker puts them".to_string());
+            }
+            json!({ "chapters": text, "youtube_would_not_take_them_because": wrong })
+        }
+        "save_frame" => {
+            let path = resolve(host, args.need_text("path")?)?;
+            if !path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("png")) {
+                return Err("\"path\" must end in .png".to_string());
+            }
+            let frame = args.int("frame")?.or(host.state().playhead).unwrap_or(0);
+            let (timeline, folder) = (host.timeline().clone(), host.folder());
+            if timeline.duration() == 0 {
+                return Err("the timeline is empty: there is no frame to save".to_string());
+            }
+            return Ok(Reply::Work(Box::new(move || {
+                let png = cannotcut_export::frame_png(&timeline, folder.as_deref(), frame)?;
+                std::fs::write(&path, png).map_err(|error| format!("{}: {error}", path.display()))?;
+                Ok(json!({ "saved": path, "frame": frame }))
+            })));
+        }
+        "measure_sound" => return Ok(Reply::Work(sound::measure(host, &args)?)),
+        "find_silences" => return Ok(Reply::Work(sound::silences(host, &args)?)),
+        "batch" => batch::run(host, &args)?,
+        "get_subtitles" => captions::list(host.timeline(), &args)?,
+        "export_captions" => captions::export(host, &args)?,
         "undo" => match host.undo() {
             Some(label) => json!({ "undone": label, "state": read::state(host) }),
             None => return Err("there is nothing to undo".to_string()),
@@ -145,6 +216,11 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Value) -> Result<Reply, Strin
             let path = args.text("path")?.map(|path| resolve(host, path)).transpose()?;
             let saved = host.save(path)?;
             json!({ "saved": saved })
+        }
+        "save_next_version" => {
+            let path = host.state().path.ok_or("the project has no file yet: save it with a path first")?;
+            let saved = host.save(Some(next_version(&path)))?;
+            json!({ "saved": saved, "kept": path, "about": "editing goes on in the new file" })
         }
         "open_project" => {
             let path = resolve(host, args.need_text("path")?)?;
@@ -208,6 +284,40 @@ pub fn import(path: &Path, rate: Rate) -> Result<Asset, String> {
     Ok(Asset::new(Arc::new(Media::from_path(&path, rate, frames)), !facts.has_pictures))
 }
 
+/// Where the next version of the project at `path` goes: `film_v3.otio` after `film_v2.otio`, or
+/// after the highest number there is in its folder; `film_v2.otio` for one without a number.
+pub fn next_version(path: &Path) -> PathBuf {
+    /// `film_v3` as `film_v` and 3; `film` as it is.
+    fn numbered(stem: &str) -> Option<(&str, u64)> {
+        let start = stem.trim_end_matches(|letter: char| letter.is_ascii_digit());
+        let ends = start.ends_with("_v") || start.ends_with("_V");
+        Some((start, stem[start.len()..].parse().ok()?)).filter(|_| ends)
+    }
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let (start, number) = numbered(&stem).map_or_else(|| (format!("{stem}_v"), 1), |(start, number)| (start.to_string(), number));
+    let folder = path.parent().unwrap_or(Path::new(""));
+    let highest = std::fs::read_dir(folder)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|file| {
+            let path = file.path();
+            let stem = path.file_stem()?.to_string_lossy().into_owned();
+            let (own, number) = numbered(&stem)?;
+            own.eq_ignore_ascii_case(&start).then_some(number)
+        })
+        .fold(number, u64::max);
+    folder.join(format!("{start}{}.otio", highest.saturating_add(1)))
+}
+
+/// Tells builds apart that do not know the same tools, or not the same project files.
+pub fn build_mark() -> String {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    json!(tools()).to_string().hash(&mut hasher);
+    format!("{}-{:x}", cannotcut_timeline::FORMAT, hasher.finish())
+}
+
 /// `path` as a full path: one that is not is taken from the project's folder.
 fn resolve(host: &dyn Host, path: &str) -> Result<PathBuf, String> {
     let path = PathBuf::from(path);
@@ -227,6 +337,22 @@ fn resolve(host: &dyn Host, path: &str) -> Result<PathBuf, String> {
 mod tests {
     use super::*;
     use cannotcut_timeline::History;
+
+    #[test]
+    fn the_next_version_comes_after_every_one_there_is() {
+        let folder = std::env::temp_dir().join(format!("cannotcut-versions-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let next = |name: &str| next_version(&folder.join(name)).file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(next("film.otio"), "film_v2.otio");
+        assert_eq!(next("film_v3.otio"), "film_v4.otio");
+        assert_eq!(next("mark5.otio"), "mark5_v2.otio");
+        for name in ["film_v3.otio", "film_v7.otio", "film_v7 copy.otio", "other_v9.otio"] {
+            std::fs::write(folder.join(name), "").unwrap();
+        }
+        assert_eq!(next("film.otio"), "film_v8.otio");
+        assert_eq!(next("film_v3.otio"), "film_v8.otio");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     /// A project in memory.
     struct Memory {
@@ -287,7 +413,7 @@ mod tests {
     fn call(host: &mut Memory, tool: &str, args: Value) -> Result<Value, String> {
         match run(host, tool, &args)? {
             Reply::Done(answer) => Ok(answer),
-            Reply::Render(_) => Err("drawn".to_string()),
+            Reply::Work(_) => Err("drawn".to_string()),
         }
     }
 
@@ -330,6 +456,69 @@ mod tests {
         let shown = call(&mut host, "get_clip", json!({ "clip": clip })).unwrap();
         assert_eq!(shown["transform"]["x"], json!(0.4f32));
         assert!(shown["keyframes"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_batch_is_one_step_and_all_or_nothing() {
+        let mut host = memory();
+        let steps = json!([
+            { "tool": "add_text", "args": { "text": "$1", "at": 0, "duration": 30, "track": 0 } },
+            { "tool": "add_text", "args": { "text": "Two", "at": 30, "duration": 30, "track": 0 } },
+            { "tool": "set_transform", "args": { "clip": "$1", "x": 0.25 } },
+            { "tool": "split_clip", "args": { "clip": "$2", "at": 40 } },
+            { "tool": "delete_clips", "args": { "clips": ["$2"], "ripple": true } },
+        ]);
+        let dry = call(&mut host, "batch", json!({ "steps": steps, "dry_run": true })).unwrap();
+        assert_eq!((dry["duration_frames"].as_i64(), host.timeline().duration()), (Some(50), 0));
+        assert_eq!(host.history.undo_label(), None);
+
+        let done = call(&mut host, "batch", json!({ "steps": steps, "label": "Rough cut" })).unwrap();
+        assert_eq!(done["steps"], dry["steps"]);
+        assert_eq!((done["steps"][3]["start"].as_i64(), done["steps"][3]["end"].as_i64()), (Some(30), Some(50)));
+        let first = call(&mut host, "get_clip", json!({ "clip": done["steps"][0]["clip"] })).unwrap();
+        assert_eq!((first["title"]["text"].as_str(), first["transform"]["x"].as_f64()), (Some("$1"), Some(0.25)));
+        assert_eq!(host.history.undo_label(), Some("Rough cut"));
+
+        let bad = json!([{ "tool": "delete_clips", "args": { "clips": [first["clip"]] } }, { "tool": "set_transform", "args": { "clip": "$1", "x": 0 } }]);
+        let error = call(&mut host, "batch", json!({ "steps": bad })).unwrap_err();
+        assert!(error.contains("step 2") && error.contains("made no clip"), "{error}");
+        assert_eq!(host.timeline().duration(), 50);
+        assert!(call(&mut host, "batch", json!({ "steps": [{ "tool": "undo" }] })).is_err());
+        call(&mut host, "undo", json!({})).unwrap();
+        assert_eq!(host.timeline().duration(), 0);
+    }
+
+    #[test]
+    fn everything_a_batch_can_take_is_a_tool() {
+        let known: Vec<&str> = tools().as_array().unwrap().iter().map(|tool| tool["name"].as_str().unwrap()).collect();
+        for tool in change::EDITS {
+            assert!(known.contains(&tool), "{tool}");
+        }
+    }
+
+    #[test]
+    fn subtitles_are_listed_and_their_words_replaced() {
+        let mut host = memory();
+        for (index, text) in ["works with ego", "moose rigs", "and", "more", "ego"].into_iter().enumerate() {
+            call(&mut host, "add_text", json!({ "text": text, "at": index * 30, "duration": 30, "track": 0 })).unwrap();
+        }
+        let found = call(&mut host, "get_subtitles", json!({ "find": "ego moose" })).unwrap();
+        let lines = found["tracks"][0]["lines"].as_array().unwrap();
+        assert_eq!((lines.len(), lines[1][0].as_i64(), lines[1][4].as_str()), (2, Some(1), Some("moose rigs")));
+        assert_eq!(call(&mut host, "replace_words", json!({ "find": "ego moose", "with": "EgoMoose" })).unwrap()["replaced"], 1);
+        let all = call(&mut host, "get_subtitles", json!({ "from": 15, "to": 60 })).unwrap();
+        assert_eq!(all["tracks"][0]["lines"].as_array().unwrap().len(), 2);
+        assert_eq!(all["tracks"][0]["lines"][0][4], "works with EgoMoose");
+        assert!(call(&mut host, "replace_words", json!({ "find": "nowhere", "with": "x" })).is_err());
+        call(&mut host, "set_track", json!({ "track": 0, "subtitles": false })).unwrap();
+        assert!(call(&mut host, "get_subtitles", json!({})).unwrap_err().contains("no track"));
+    }
+
+    #[test]
+    fn the_playhead_is_only_moved_in_a_window() {
+        for tool in ["play", "pause"] {
+            assert!(call(&mut memory(), tool, json!({})).unwrap_err().contains("window open"));
+        }
     }
 
     #[test]

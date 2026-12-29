@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+cannotcut-audio.workspace = true
 cannotcut-export.workspace = true
 cannotcut-media.workspace = true
 cannotcut-timeline.workspace = true

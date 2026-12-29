@@ -91,6 +91,13 @@ impl<'a> Args<'a> {
         self.clip_named("clip")
     }
 
+    /// The clips whose numbers are listed in `name`, one at least.
+    pub fn clip_ids(&self, name: &str) -> Result<Vec<ClipId>, String> {
+        let wrong = || format!("\"{name}\" must be a list of clip numbers");
+        let list = self.get(name).and_then(Value::as_array).filter(|list| !list.is_empty()).ok_or_else(wrong)?;
+        list.iter().map(|number| number.as_u64().map(ClipId::from_number).ok_or_else(wrong)).collect()
+    }
+
     pub fn clip_named(&self, name: &str) -> Result<ClipId, String> {
         let number = self.need_int(name)?;
         u64::try_from(number)

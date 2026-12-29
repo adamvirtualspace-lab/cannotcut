@@ -8,11 +8,17 @@
 //! goes away, or the default changes, the output is opened again by itself (see
 //! [`Player::opened`]).
 
+mod limiter;
+mod loudness;
 mod mixer;
+mod pauses;
+mod stretch;
 mod sync;
 mod vocals;
 
+pub use loudness::{Heard, Measured, Meter, clip_loudness, matched, measure as measure_sound, usual_loudness};
 pub use mixer::{Mixer, frame_to_sample};
+pub use pauses::{Looking, Pause, Pauses, dipped, find_pauses, undipped};
 pub use sync::{Listener, measure};
 use sync::Tone;
 

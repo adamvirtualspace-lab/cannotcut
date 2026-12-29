@@ -98,7 +98,7 @@ mod tests {
 
     #[test]
     fn a_shape_lands_with_its_middle_under_the_pointer() {
-        let plate = Plate { width: 0.5, height: 0.3, round: [0.0; 4] };
+        let plate = Plate { width: 0.5, height: 0.3, round: [0.0; 4], hides: None };
         let bounds = Rectangle::new(Point::new(100.0, 50.0), Size::new(800.0, 450.0));
         let drop = |at, plate| ShapeDrop { plate, at, frame: (1920, 1080), view: FrameView::FIT, told: None };
         let over = drop(Point::new(300.0, 162.5), plate).over(bounds).unwrap();
@@ -108,7 +108,7 @@ mod tests {
         assert!((corners[4] + 0.5).abs() < 1e-5 && (corners[5] - 0.5).abs() < 1e-5, "{corners:?}");
         assert_eq!(drop(Point::new(99.0, 100.0), plate).over(bounds), None);
         // A background fills the frame wherever it is let go.
-        let whole = Plate { width: 1.0, height: 1.0, round: [0.0; 4] };
+        let whole = Plate { width: 1.0, height: 1.0, round: [0.0; 4], hides: None };
         assert_eq!(drop(Point::new(300.0, 162.5), whole).over(bounds), Some([0.0; 2]));
     }
 }

@@ -13,7 +13,15 @@ mod grade;
 mod model;
 mod nest;
 mod otio;
+mod rest;
 mod style;
+pub mod subtitles;
+mod looks;
+mod ripple;
+pub use ripple::Fit;
+mod markers;
+pub use looks::{Part, paste_look};
+pub use markers::Marker;
 mod title;
 mod transform;
 mod transition;
@@ -30,16 +38,17 @@ pub use grade::{
     Setting, Wheel, hue_color,
 };
 pub use model::{
-    Asset, CANVAS_SIDES, Clip, ClipId, Extras, FrameRange, Item, MOST_VOLUME, Media, Rate, SPEEDS, Timeline, Track,
+    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MOST_VOLUME, Media, PITCHES, Rate, SPEEDS, Timeline, Track,
     TrackKind, VolumeProperty, FOLDER_SEPARATOR, Vocals, is_in_folder, parent_folder,
 };
+pub use otio::FORMAT;
 pub use nest::{Nested, Projects, Shot, Sound, Swell, frame_to_sample};
 pub use transform::{Affine, Framing, Key, Keyed, Keyframes, Property, Transform, transform_at};
 pub use style::{
     Aim, Drawn, Line, MOST_DISTANCE, MOST_RADIUS, MOST_WIDTH, Shadow, Style, StyleProperty,
     shadow_offset,
 };
-pub use title::{Plate, Title, TitleFont};
+pub use title::{Hide, HideWay, Plate, Title, TitleFont};
 pub use transition::{
     Dip, Ease, GROUPS, MOST_BLUR, Mask, Motion, Phase, Preset, Recipe, Reveal, Shape, Side,
     Transition, Wash, presets,

@@ -1,6 +1,7 @@
 # Plan: new MCP tools
 
-Planned on 27 December 2026, added to on 29 December. Nothing here is built yet.
+Planned on 27 December 2026, added to on 29 December, when all of it was built; "Built
+differently" at the end says what turned out otherwise.
 
 How the MCP works now: tools are listed in `cannotcut-control/src/tools.rs`, carried out by
 `cannotcut_control::run` on a `Host`, which is either the open editor (`app/src/control.rs`) or a
@@ -21,9 +22,6 @@ frame, is handed back as a `Reply` and done off the UI thread.
 | 8 | Playhead control, and several frames in one look | small | |
 | 9 | Blur a region | large | |
 | 10 | Replace media | small | |
-
-If there is only time for a few: 1, 2 and 5. 10 needs none of the others, so it can go in at any
-point.
 
 ## 1. Keep unknown data on save
 
@@ -151,3 +149,15 @@ one added.
 1. Ripple: music is not cut. It plays on whole, with its volume keyframes moved and its end
    trimmed (see 5).
 2. Next version: the editor carries on in the new file, so the old one is safe by itself.
+
+## Built differently
+
+- **5:** two edits, `Edit::RemoveTime` and `Edit::InsertTime`. All the ranges are worked out at
+  once rather than one by one, so none moves another.
+- **5:** a clip that is wholly in a removed part goes; markers move too.
+- **9:** `add_shape` and `set_clip` take `fill` (color, blur, pixels) and `strength`. What is under
+  the shape is averaged in squares of at least 3% of the frame's height, and a blur is drawn from
+  those means alone. Such a shape goes on top of everything, not right above the main track, or it
+  would hide no text or overlay.
+- Also added: `save_frame`, `set_marker`, `get_chapters`, `paste_look`, `match_loudness`,
+  `dip_music`, `get_subtitles`, `replace_words`, `import_captions` and `export_captions`.

@@ -54,6 +54,10 @@ struct Uniforms {
     plate: vec4<f32>,
     // How round its corners are, clockwise from the top left (see `Plate::distance`).
     plate_round: vec4<f32>,
+    // A shape that hides what is under it, whose cells' means `luma` then holds: x, 1 when they
+    // run into each other, 2 for big pixels, 0 for no such shape; y, a cell's side as a share of
+    // the frame's height; z, the frame's width over its height.
+    hide: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -438,6 +442,39 @@ fn styled(p: vec2<f32>, uv: vec2<f32>, body: vec3<f32>, texture_seen: f32) -> ve
     return vec4<f32>(made.rgb / made.a, made.a);
 }
 
+// How much of each of four cells in a row makes up a point between the middle two.
+fn spline(share: f32) -> vec4<f32> {
+    let rest = 1.0 - share;
+    return vec4<f32>(
+        rest * rest * rest,
+        3.0 * share * share * share - 6.0 * share * share + 4.0,
+        3.0 * rest * rest * rest - 6.0 * rest * rest + 4.0,
+        share * share * share,
+    ) / 6.0;
+}
+
+// What is under the point `p` of the frame, hidden: as `FilmPicture::hide` works it for an
+// export.
+fn hidden(p: vec2<f32>) -> vec3<f32> {
+    let cells = vec2<f32>((p.x + 1.0) / 2.0 * uniforms.hide.z, (1.0 - p.y) / 2.0) / uniforms.hide.y;
+    let last = vec2<i32>(textureDimensions(luma)) - 1;
+    if uniforms.hide.x > 1.5 {
+        return textureLoad(luma, clamp(vec2<i32>(floor(cells)), vec2<i32>(0), last), 0).rgb;
+    }
+    let before = floor(cells - 0.5);
+    let share = cells - 0.5 - before;
+    var across = spline(share.x);
+    var down = spline(share.y);
+    var sum = vec3<f32>(0.0);
+    for (var row = 0; row < 4; row++) {
+        for (var column = 0; column < 4; column++) {
+            let cell = clamp(vec2<i32>(before) + vec2<i32>(column - 1, row - 1), vec2<i32>(0), last);
+            sum += textureLoad(luma, cell, 0).rgb * across[column] * down[row];
+        }
+    }
+    return sum;
+}
+
 @fragment
 fn fragment(in: Corner) -> @location(0) vec4<f32> {
     // Sampled first: a texture is only sampled where every fragment around still runs.
@@ -454,6 +491,9 @@ fn fragment(in: Corner) -> @location(0) vec4<f32> {
     rgb = clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     if uniforms.grade_rgb[2].x > 0.5 {
         rgb = finish(rgb);
+    }
+    if uniforms.hide.x > 0.5 {
+        rgb = hidden(in.in_frame);
     }
     var seen = texture_seen;
     if uniforms.reach.w > 0.0 {

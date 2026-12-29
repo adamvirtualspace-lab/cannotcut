@@ -21,7 +21,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 pub use audio::{AudioReader, CHANNELS, Waveform};
-pub use export::{
+pub use export::{png, 
     AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, fit, picture_size,
     probe,
 };

@@ -117,6 +117,33 @@ pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
     })
 }
 
+/// A PNG file of `rgb`, `width` by `height` pixels row by row.
+pub fn png(rgb: &[u8], width: u32, height: u32) -> Result<Vec<u8>, Error> {
+    init();
+    let mut picture = frame::Video::new(Pixel::RGB24, width, height);
+    let stride = picture.stride(0);
+    let row = width as usize * 3;
+    for (from, to) in rgb.chunks_exact(row).zip(picture.data_mut(0).chunks_mut(stride)) {
+        to[..row].copy_from_slice(from);
+    }
+    let codec = encoder::find(codec::Id::PNG).ok_or_else(|| Error("no PNG encoder".to_string()))?;
+    let mut video = codec::Context::new_with_codec(codec)
+        .encoder()
+        .video()
+        .map_err(|error| Error::new("set up PNG encoder", error))?;
+    video.set_width(width);
+    video.set_height(height);
+    video.set_format(Pixel::RGB24);
+    video.set_time_base(ffmpeg::Rational::new(1, 25));
+    let mut opened = video.open_as(codec).map_err(|error| Error::new("open PNG encoder", error))?;
+    picture.set_pts(Some(0));
+    opened.send_frame(&picture).map_err(|error| Error::new("encode PNG", error))?;
+    opened.send_eof().map_err(|error| Error::new("encode PNG", error))?;
+    let mut packet = Packet::empty();
+    opened.receive_packet(&mut packet).map_err(|error| Error::new("encode PNG", error))?;
+    Ok(packet.data().map(<[u8]>::to_vec).unwrap_or_default())
+}
+
 /// What the film is like.
 #[derive(Clone, Copy, Debug)]
 pub struct FilmFormat {
@@ -245,6 +272,49 @@ impl FilmPicture {
             .receive_packet(&mut packet)
             .map_err(|error| Error::new("encode JPEG", error))?;
         Ok(packet.data().map(<[u8]>::to_vec).unwrap_or_default())
+    }
+
+    /// The picture's red, green and blue, row by row.
+    pub fn to_rgb(&self) -> Vec<u8> {
+        let (width, height) = (self.frame.width() as usize, self.frame.height() as usize);
+        let nv12 = self.frame.format() == Pixel::NV12;
+        let (luma, stride) = (self.frame.data(0), self.frame.stride(0));
+        let chroma_at = |row: usize, column: usize, which: usize| -> f32 {
+            let value = if nv12 {
+                self.frame.data(1)[row * self.frame.stride(1) + column * 2 + which]
+            } else {
+                self.frame.data(1 + which)[row * self.frame.stride(1 + which) + column]
+            };
+            (f32::from(value) - 128.0) / 224.0
+        };
+        let (across, down) = (width / 2, height / 2);
+        let mut rgb = vec![0; width * height * 3];
+        for (row, line) in rgb.chunks_exact_mut(width * 3).enumerate() {
+            // Colours are kept at half the size, each in the middle of its rows and at the
+            // first of its columns: those between are made of the ones beside them.
+            let high = (row as f32 - 0.5) / 2.0;
+            let up = (high.floor().max(0.0) as usize).min(down - 1);
+            let under = (up + 1).min(down - 1);
+            let lower = (high - up as f32).clamp(0.0, 1.0);
+            for (column, pixel) in line.chunks_exact_mut(3).enumerate() {
+                let left = (column / 2).min(across - 1);
+                let right = (left + 1).min(across - 1);
+                let beside = (column % 2) as f32 / 2.0;
+                let colour = |which: usize| {
+                    let row = |row: usize| {
+                        chroma_at(row, left, which) * (1.0 - beside) + chroma_at(row, right, which) * beside
+                    };
+                    row(up) * (1.0 - lower) + row(under) * lower
+                };
+                let light = (f32::from(luma[row * stride + column]) - 16.0) / 219.0;
+                let (blue, red) = (colour(0), colour(1));
+                let made = [light + 1.5748 * red, light - 0.187_324 * blue - 0.468_124 * red, light + 1.8556 * blue];
+                for (to, value) in pixel.iter_mut().zip(made) {
+                    *to = (value * 255.0).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+        }
+        rgb
     }
 
     /// Fills the picture with packed 4:2:0 planes of its own size: `luma`, a (Cb, Cr) pair per
@@ -872,6 +942,111 @@ impl FilmPicture {
         }
     }
 
+    /// Hides what is in this picture: as much at each point of the frame as `amount` gives
+    /// there, within `bounds` (both as [`paint`](Self::paint) takes them), it is averaged in
+    /// square cells whose side is `size` of the frame's height, each one big pixel, or with
+    /// `smooth` running into each other. The viewer's shaders do the same.
+    pub fn hide(&mut self, size: f32, smooth: bool, bounds: [f32; 4], amount: &(dyn Fn(f32, f32) -> f32 + Sync)) {
+        let (width, height) = (self.frame.width() as f32, self.frame.height() as f32);
+        let [left, bottom, right, top] = bounds;
+        let nv12 = self.frame.format() == Pixel::NV12;
+        let planes: &[(usize, f32, usize)] =
+            if nv12 { &[(0, 1.0, 1), (1, 2.0, 2)] } else { &[(0, 1.0, 1), (1, 2.0, 1), (2, 2.0, 1)] };
+        for &(plane, scale, channels) in planes {
+            let (columns, rows) = ((width / scale).ceil() as usize, (height / scale).ceil() as usize);
+            let place = |share: f32, count: usize| ((share * count as f32).max(0.0) as usize).min(count);
+            let (first_column, last_column) =
+                (place((left + 1.0) / 2.0, columns), (place((right + 1.0) / 2.0, columns) + 1).min(columns));
+            let (first_row, last_row) =
+                (place((1.0 - top) / 2.0, rows), (place((1.0 - bottom) / 2.0, rows) + 1).min(rows));
+            if first_row >= last_row || first_column >= last_column {
+                continue;
+            }
+            let side = (size * height / scale).max(1.0);
+            let cell_of = |at: usize| ((at as f32 + 0.5) / side) as usize;
+            let (across, down) = (cell_of(columns - 1) + 1, cell_of(rows - 1) + 1);
+            let stride = self.frame.stride(plane);
+            let data = self.frame.data_mut(plane);
+            // The mean of each cell, of those near enough to be seen in it.
+            let near = |first: usize, last: usize, count: usize| {
+                (cell_of(first).saturating_sub(2), (cell_of(last - 1) + 3).min(count))
+            };
+            let (cell_left, cell_right) = near(first_column, last_column, across);
+            let (cell_top, cell_bottom) = near(first_row, last_row, down);
+            let mut cells = vec![0.0f32; across * down * channels];
+            {
+                let data = &*data;
+                spread(&mut cells, across * channels, |first, band| {
+                    for (index, line) in band.chunks_mut(across * channels).enumerate() {
+                        let cell_row = first + index;
+                        if !(cell_top..cell_bottom).contains(&cell_row) {
+                            continue;
+                        }
+                        let mut counts = vec![0.0f32; across];
+                        let from = (cell_row as f32 * side) as usize;
+                        let to = (((cell_row + 1) as f32 * side) as usize + 2).min(rows);
+                        for row in (from..to).filter(|row| cell_of(*row) == cell_row) {
+                            for column in (cell_left as f32 * side) as usize..columns {
+                                let cell = cell_of(column);
+                                if cell >= cell_right {
+                                    break;
+                                }
+                                counts[cell] += 1.0;
+                                for channel in 0..channels {
+                                    line[cell * channels + channel] +=
+                                        f32::from(data[row * stride + column * channels + channel]);
+                                }
+                            }
+                        }
+                        for (cell, count) in counts.iter().enumerate() {
+                            line[cell * channels..][..channels].iter_mut().for_each(|sum| *sum /= count.max(1.0));
+                        }
+                    }
+                });
+            }
+            // The four cells a sample is made of along one way, and how much of each.
+            let taps = |at: usize, count: usize| -> [(usize, f32); 4] {
+                if !smooth {
+                    let cell = cell_of(at).min(count - 1);
+                    return [(cell, 1.0), (cell, 0.0), (cell, 0.0), (cell, 0.0)];
+                }
+                let place = (at as f32 + 0.5) / side - 0.5;
+                let (before, share) = (place.floor(), place - place.floor());
+                let weights = spline(share);
+                std::array::from_fn(|tap| {
+                    ((before as i64 + tap as i64 - 1).clamp(0, count as i64 - 1) as usize, weights[tap])
+                })
+            };
+            let column_taps: Vec<_> = (first_column..last_column).map(|column| taps(column, across)).collect();
+            let end = (last_row * stride).min(data.len());
+            spread(&mut data[first_row * stride..end], stride, |first, band| {
+                let mut blend = vec![0.0f32; across * channels];
+                for (index, line) in band.chunks_mut(stride).enumerate() {
+                    let row = first_row + first + index;
+                    let row_taps = taps(row, down);
+                    for (at, value) in blend.iter_mut().enumerate() {
+                        *value = row_taps.iter().map(|(cell, much)| cells[cell * across * channels + at] * much).sum();
+                    }
+                    let frame_y = 1.0 - (row as f32 + 0.5) * scale / height * 2.0;
+                    for (column, taps) in (first_column..last_column).zip(&column_taps) {
+                        let frame_x = (column as f32 + 0.5) * scale / width * 2.0 - 1.0;
+                        let share = amount(frame_x, frame_y).clamp(0.0, 1.0);
+                        if share <= 0.0 {
+                            continue;
+                        }
+                        for channel in 0..channels {
+                            let made: f32 =
+                                taps.iter().map(|(cell, much)| blend[cell * channels + channel] * much).sum();
+                            let at = column * channels + channel;
+                            let under = f32::from(line[at]);
+                            line[at] = (under + (made - under) * share).round().clamp(0.0, 255.0) as u8;
+                        }
+                    }
+                }
+            });
+        }
+    }
+
     /// Lays it over black, wherever it has see-through parts, so that all of it is seen.
     pub fn flatten(&mut self) {
         let Some(alpha) = self.alpha.take() else {
@@ -936,6 +1111,18 @@ impl FilmPicture {
             data[..end].fill(value);
         }
     }
+}
+
+/// How much of each of four cells in a row makes up a point `share` of the way from the second
+/// to the third: a cubic B-spline, which is as soft as a blur.
+fn spline(share: f32) -> [f32; 4] {
+    let rest = 1.0 - share;
+    [
+        rest * rest * rest / 6.0,
+        (3.0 * share * share * share - 6.0 * share * share + 4.0) / 6.0,
+        (3.0 * rest * rest * rest - 6.0 * rest * rest + 4.0) / 6.0,
+        share * share * share / 6.0,
+    ]
 }
 
 /// The value between four samples at `(x, y)`, read by `read` at whole positions.

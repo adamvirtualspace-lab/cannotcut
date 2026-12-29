@@ -21,6 +21,12 @@ pub struct Copied {
     clip: Clip,
 }
 
+impl Copied {
+    pub fn clip(&self) -> &Clip {
+        &self.clip
+    }
+}
+
 /// Copies of `selected`, the earliest first; empty when none of them is on `timeline`.
 pub fn copy(timeline: &Timeline, selected: &[ClipId]) -> Vec<Copied> {
     let mut found: Vec<(usize, TrackKind, i64, Clip)> = selected

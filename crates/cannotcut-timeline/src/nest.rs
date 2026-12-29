@@ -396,6 +396,57 @@ impl Timeline {
             .unwrap_or_else(|shared| shared.timeline.clone()))
     }
 
+    /// The timeline with its relative paths, which start from `folder`, made full ones, so that
+    /// its file can go in another folder.
+    pub fn anchored(&self, folder: &Path) -> Self {
+        let mut anchored = self.clone();
+        anchored.anchor(folder, &mut HashMap::new());
+        anchored
+    }
+
+    /// The same, in place. `done` has the tracks anchored so far, by the address each had, with
+    /// the track it was to keep that address taken: earlier states share theirs.
+    pub(crate) fn anchor(&mut self, folder: &Path, done: &mut HashMap<*const Track, (Arc<Track>, Arc<Track>)>) {
+        fn media(media: &Arc<Media>, folder: &Path) -> Option<Arc<Media>> {
+            if media.is_inside() {
+                let nested = media.project.as_ref()?;
+                let inner = nested.timeline.anchored(folder);
+                return (!inner.same_as(&nested.timeline))
+                    .then(|| Arc::new(Media { project: Some(Arc::new(Nested::inside(inner))), ..Media::clone(media) }));
+            }
+            let path = media.path().filter(|path| path.is_relative() && !path.has_root())?;
+            Some(Arc::new(Media { target: Some(Media::target_for(&folder.join(path))), ..Media::clone(media) }))
+        }
+        for asset in &mut self.assets {
+            if let Some(full) = media(&asset.media, folder) {
+                asset.media = full;
+            }
+        }
+        for track in &mut self.tracks {
+            if let Some((_, anchored)) = done.get(&Arc::as_ptr(track)) {
+                *track = anchored.clone();
+                continue;
+            }
+            let was = track.clone();
+            let full: Vec<Option<Arc<Media>>> = track
+                .items()
+                .iter()
+                .map(|item| match item {
+                    Item::Clip(clip) => media(&clip.media, folder),
+                    Item::Gap(_) => None,
+                })
+                .collect();
+            if full.iter().any(Option::is_some) {
+                for (item, full) in Arc::make_mut(track).items.iter_mut().zip(full) {
+                    if let (Item::Clip(clip), Some(full)) = (item, full) {
+                        clip.media = full;
+                    }
+                }
+            }
+            done.insert(Arc::as_ptr(&was), (was, track.clone()));
+        }
+    }
+
     /// Whether the project file at `path` (made canonical) is used in this timeline, or in a
     /// project it uses. `folder` is where this timeline's relative paths start.
     fn uses(&self, path: &Path, folder: &Path) -> bool {
@@ -503,9 +554,19 @@ impl Timeline {
             // Into a crossfade it carries on past its end, fading.
             let end = start + clip.duration;
             let (begins, ends) = (to_sample(start), to_sample(end + crossed.1));
+            // A crossfade takes the place of the clip's own fade at that end.
+            let own_fades = clip.fades();
             let fades = [
-                (crossed.0 > 0).then(|| fade(begins, to_sample(start + crossed.0), true)),
-                (crossed.1 > 0).then(|| fade(to_sample(end), ends, false)),
+                if crossed.0 > 0 {
+                    Some(fade(begins, to_sample(start + crossed.0), true))
+                } else {
+                    (own_fades.0 > 0).then(|| fade(begins, to_sample(start + own_fades.0), true))
+                },
+                if crossed.1 > 0 {
+                    Some(fade(to_sample(end), ends, false))
+                } else {
+                    (own_fades.1 > 0).then(|| fade(to_sample(end - own_fades.1), ends, false))
+                },
             ];
             let own_swells = || {
                 let keyed = swell(clip, start, self.rate, sample_rate);
@@ -528,6 +589,8 @@ impl Timeline {
                     gain: if clip.volume_keys.is_empty() { clip.volume } else { 1.0 },
                     swells: own_swells().collect(),
                     speed,
+                    pitch: clip.pitch,
+                    limit: clip.limit,
                     vocals: clip.vocals,
                 }),
                 Some(nested) => {
@@ -561,6 +624,8 @@ impl Timeline {
                             gain: inner.gain * own,
                             swells,
                             speed: inner.speed * speed,
+                            pitch: inner.pitch + clip.pitch,
+                            limit: inner.limit || clip.limit,
                             // Set outside, it holds for all inside that is heard whole.
                             vocals: if inner.vocals == Vocals::Keep { clip.vocals } else { inner.vocals },
                         });
@@ -748,6 +813,10 @@ pub struct Sound {
     /// Media samples heard for each timeline sample: the speeds of the clips it is heard
     /// through, multiplied.
     pub speed: f64,
+    /// How many semitones it is raised, on top of what the speed does: the clips' added up.
+    pub pitch: f32,
+    /// Whether what gets too loud is turned down.
+    pub limit: bool,
     /// What of it is heard, besides.
     pub vocals: Vocals,
 }
