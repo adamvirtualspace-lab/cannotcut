@@ -58,6 +58,10 @@ struct Uniforms {
     // run into each other, 2 for big pixels, 0 for no such shape; y, a cell's side as a share of
     // the frame's height; z, the frame's width over its height.
     hide: vec4<f32>,
+    // Where in the picture (-1 to 1 across it, y up) is read what is seen at a point of it, for
+    // one held steady: a 2x2 matrix, column by column, and an offset (xy).
+    steady_columns: vec4<f32>,
+    steady_offset: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -326,8 +330,17 @@ fn finish(rgb: vec3<f32>) -> vec3<f32> {
     return clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+// Where in the picture is read what is seen at `uv` of it.
+fn steadied(uv: vec2<f32>) -> vec2<f32> {
+    let at = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    let columns = uniforms.steady_columns;
+    let to = columns.xy * at.x + columns.zw * at.y + uniforms.steady_offset.xy;
+    return vec2<f32>((to.x + 1.0) / 2.0, (1.0 - to.y) / 2.0);
+}
+
 // Luma and chroma at `uv`, as stored.
-fn yuv_at(uv: vec2<f32>) -> vec3<f32> {
+fn yuv_at(seen: vec2<f32>) -> vec3<f32> {
+    let uv = steadied(seen);
     let y = textureSampleLevel(luma, smooth_sampler, uv, 0.0).r;
     let cb_cr = textureSampleLevel(chroma, smooth_sampler, uv, 0.0).rg;
     return vec3<f32>(y, cb_cr);
@@ -480,7 +493,7 @@ fn fragment(in: Corner) -> @location(0) vec4<f32> {
     // Sampled first: a texture is only sampled where every fragment around still runs.
     let uv = clamp(in.uv, vec2<f32>(0.0), vec2<f32>(1.0));
     let yuv = graded(uv);
-    var sampled_seen = textureSampleLevel(alpha, smooth_sampler, uv, 0.0).r;
+    var sampled_seen = textureSampleLevel(alpha, smooth_sampler, steadied(uv), 0.0).r;
     // A pixel of the viewer in the picture's: a drawn shape's edge is as wide.
     let edge = max(length(fwidth(in.uv) / uniforms.picture.yz) * 0.7071, 1e-4);
     if uniforms.plate.z > 0.0 {

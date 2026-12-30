@@ -39,7 +39,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Click a picture in the viewer to select its clip
 - Type exact values into any number in *Details*, sums too: `120*2` gives 240
 - Push one clip into another to crossfade them, picture and sound; drag a transition onto it to change how
-- Hide a whole track with its eye button, or mute it with the speaker
+- Hide a whole track with its eye button, mute it with the speaker, or delete it with the bin
 - Add tracks above or below the others with the + buttons beside them; drag a track by the dots at its left to move it up or down
 - Select several clips and change them all at once in *Details*: text font and size, colour, position, shadows, speed, volume and more
 - Right-click a clip or media to put another file in its place; its length, look and keyframes stay
@@ -54,6 +54,8 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Use videos with transparency (such as ProRes 4444 MOVs with alpha); switch it off per clip
 - Animate any of those with keyframes, each on its own
 - Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
+- Put a backdrop behind text: a box that fits itself to the words, with its own colour, opacity, space and roundness
+- Stabilize handheld video: takes out the shake, as smooth as you like or held still
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
 - Add boxes and circles, by a click or by dragging them onto the picture or a track, in any colour, each corner as round as you like, to cover something or as a background; or have them blur what is under them
 - Copy a clip and paste only its look, or parts of it, onto others

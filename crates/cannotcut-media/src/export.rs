@@ -33,7 +33,7 @@ const BLACK_CHROMA: u8 = 128;
 /// The size of the pictures in a media file.
 pub fn picture_size(path: &Path) -> Result<(u32, u32), Error> {
     init();
-    let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
+    let input = crate::open_input(path)?;
     let stream = video_stream(&input)
         .ok_or_else(|| Error("clip has no video stream".to_string()))?;
     let parameters = stream.parameters();
@@ -67,7 +67,7 @@ pub struct MediaFacts {
 /// What a media file holds: its pictures, or its sound when it has nothing else.
 pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
     init();
-    let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
+    let input = crate::open_input(path)?;
     let has_sound = input.streams().best(media::Type::Audio).is_some();
     let Some(stream) = video_stream(&input) else {
         let stream = input
@@ -210,6 +210,13 @@ impl FilmPicture {
     /// Its width and height in pixels.
     pub fn size(&self) -> (u32, u32) {
         (self.frame.width(), self.frame.height())
+    }
+
+    /// Its brightness, row by row, with its width and height.
+    pub(crate) fn luma(&self) -> (Vec<f32>, usize, usize) {
+        let (width, height, stride) = (self.frame.width() as usize, self.frame.height() as usize, self.frame.stride(0));
+        let rows = self.frame.data(0).chunks(stride).take(height);
+        (rows.flat_map(|row| &row[..width]).map(|value| f32::from(*value)).collect(), width, height)
     }
 
     /// The picture as a JPEG file, in full-range colours as JPEG has them.
@@ -608,7 +615,23 @@ impl FilmPicture {
         mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
         wash: Option<([f32; 3], f32)>,
     ) {
-        self.lay(layer, area, corners, opacity, mask, wash, false);
+        self.lay(layer, area, corners, opacity, mask, wash, None, false);
+    }
+
+    /// As [`lay_over`](Self::lay_over), of a layer held steady: what is seen at a point of its
+    /// area, from -1 to 1 across it, y up, is read where `steady` takes that point.
+    #[allow(clippy::too_many_arguments)]
+    pub fn lay_steady_over(
+        &mut self,
+        layer: &FilmPicture,
+        area: [u32; 4],
+        corners: [f32; 6],
+        opacity: f32,
+        mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
+        wash: Option<([f32; 3], f32)>,
+        steady: [f32; 6],
+    ) {
+        self.lay(layer, area, corners, opacity, mask, wash, Some(steady), false);
     }
 
     /// As [`lay_over`](Self::lay_over); `slowly`, each sample on its own whatever the placement,
@@ -622,6 +645,7 @@ impl FilmPicture {
         opacity: f32,
         mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
         wash: Option<([f32; 3], f32)>,
+        steady: Option<[f32; 6]>,
         slowly: bool,
     ) {
         let [column_x0, column_x1, column_y0, column_y1, offset_x, offset_y] = corners;
@@ -633,6 +657,7 @@ impl FilmPicture {
         // within a two-thousandth of one, far too little to round to another value).
         let unmoved = corners.iter().zip([1.0, 0.0, 0.0, 1.0, 0.0, 0.0]).all(|(is, rest)| *is == rest);
         if unmoved
+            && steady.is_none()
             && opacity >= 1.0
             && layer.alpha.is_none()
             && mask.is_none()
@@ -672,7 +697,7 @@ impl FilmPicture {
         // Where in the layer anything is seen, from -1 to 1 across its area, y up: there is
         // nothing to lay outside it. A few pixels more, for what is read between pixels.
         let mut reach = [-1.0f32, -1.0, 1.0, 1.0];
-        if alpha.is_some() {
+        if alpha.is_some() && steady.is_none() {
             let Some([first_x, last_x, first_y, last_y]) = layer.seen else {
                 return;
             };
@@ -738,7 +763,7 @@ impl FilmPicture {
             // Neither turned nor slanted, all of a row is read from the same rows of the layer, and
             // all of a column from the same columns: worked out once each. What comes out is the
             // same as below.
-            if column_x1 == 0.0 && column_y0 == 0.0 && !slowly {
+            if column_x1 == 0.0 && column_y0 == 0.0 && steady.is_none() && !slowly {
                 let source_at = |local: f32, start: f32, length: f32| start + local * length - 0.5;
                 let across: Vec<(usize, f32, Between, Between)> = (first_column..last_column)
                     .filter_map(|column| {
@@ -855,6 +880,12 @@ impl FilmPicture {
                     if local_x.abs() > 1.0 || local_y.abs() > 1.0 {
                         continue;
                     }
+                    let (local_x, local_y) = match steady {
+                        Some([a, b, c, d, e, f]) => {
+                            (a * local_x + c * local_y + e, b * local_x + d * local_y + f)
+                        }
+                        None => (local_x, local_y),
+                    };
                     // The sample of the layer it comes from, between four of them.
                     let source_x = left + (local_x + 1.0) / 2.0 * area_width - 0.5;
                     let source_y = top + (1.0 - local_y) / 2.0 * area_height - 0.5;
@@ -1267,7 +1298,7 @@ impl ClipReader {
     /// Opens a clip's pictures, decoded on the graphics card when `hardware` and it can.
     pub fn open(path: &Path, hardware: bool) -> Result<Self, Error> {
         init();
-        let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
+        let input = crate::open_input(path)?;
         let stream = video_stream(&input)
             .ok_or_else(|| Error("clip has no video stream".to_string()))?;
         let index = stream.index();
@@ -2031,8 +2062,8 @@ mod tests {
                         let wash = masked.then_some(([1.0, 0.5, 0.0], 0.4));
                         let layer = layer(alpha);
                         let (mut quick, mut slow) = (noise(640, 360, 9), noise(640, 360, 9));
-                        quick.lay(&layer, area, corners, opacity, mask, wash, false);
-                        slow.lay(&layer, area, corners, opacity, mask, wash, true);
+                        quick.lay(&layer, area, corners, opacity, mask, wash, None, false);
+                        slow.lay(&layer, area, corners, opacity, mask, wash, None, true);
                         let (quick, slow) = (samples(&quick), samples(&slow));
                         let most = quick.iter().zip(&slow).map(|(a, b)| a.abs_diff(*b)).max();
                         assert!(most <= Some(1), "{corners:?} {area:?} {alpha} {opacity} {masked}");

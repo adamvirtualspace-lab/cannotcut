@@ -64,10 +64,11 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `transform.rs` | 714 | `Transform`, `Affine`, `Framing` (transforms through nests); the keyframes everything uses: `Keyed`, `Keyframes`, `Property`. |
 | `transition.rs` | 971 | `Transition`, `Recipe` (motion, shape, ease, dip…), `presets`, and what a frame of one looks like: `Phase`, `Reveal`, `Mask`, `Wash`. |
 | `grade.rs` | 988 | `Grade` (sliders, `Curve`, `Wheel`, colour bands, filters), `SETTINGS`, `LOOKS`, `GradeProperty`. The colour maths of the CPU side. |
-| `style.rs` | 441 | `Style`: `Shadow` and `Line`, outside and inside; `StyleProperty`. |
+| `style.rs` | 441 | `Style`: `Shadow` and `Line`, outside and inside; `Backdrop`, the box behind words; `StyleProperty`. `has_edges` is without the backdrop, which needs no distance field. |
 | `subtitles.rs` | 446 | Tracks of captions: `subtitle_tracks` (which are), `subtitle_lines`, `find` and `rewrite` over several lines, `read_srt` / `write_srt`, `import`. |
 | `ripple.rs` | 507 | Time out of, or into, every track at once: `Change`, `sped` (pictures played faster in place of a cut), `carried` (words, shapes and music, not cut), `music_tracks`, `Fit`. Behind `Edit::RemoveTime` and `Edit::InsertTime`. |
 | `markers.rs` | 145 | `Marker`, `Timeline::markers` (kept as OTIO markers), `chapters` for YouTube. |
+| `steady.rs` | 395 | A clip's shake taken out: `Shake` (how the camera moved, frame to frame, kept in the project), `Steady` (smoothing, most zoom; `at` a media frame, reaching drawing as `Drawn::steady`). |
 | `looks.rs` | 118 | `paste_look`: parts (`Part`) of a clip's look for another. |
 | `rest.rs` | 129 | Keeps what a file has that we do not know, to write it back. A new key of ours goes in `known`. |
 | `title.rs` | 339 | `Title` (words, `TitleFont`, size, colour, wrap); with a `Plate` it is a shape instead: a box with a roundness for each corner. `Plate::hides` (`Hide`) has it blur what is under it, or show it in big pixels, instead of its colour. Shapes go wherever text does (drawing, shadows, transitions); the viewer's shader draws them itself (`YuvPicture::shape`, `plate_distance`), a film `draw_plate`; `Edit::SetMedia` changes them. |
@@ -83,6 +84,7 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `spread.rs` | 196 | `spread`: rows of a picture shared between threads, which are kept and shared by all (`Workers`); `give_way`: run below other programs. |
 | `resize.rs` | 124 | `Resizer`: pictures to another size and format (swscale, on several threads). |
 | `timing.rs` | 73 | `timed`, `report`: where an export's time goes, with `CANNOTCUT_EXPORT_TIMES` set. |
+| `shake.rs` | 365 | `measure_shake`: how the camera moved, from corners followed from frame to frame. |
 | `audio.rs` | 417 | `AudioReader` (stereo f32 at any rate, from any sample), `Waveform` (peaks for drawing). |
 | `export.rs` | 2070 | `probe` → `MediaFacts` (what a file holds; works for sound alone), `picture_size`, `ClipReader` (full-size sequential decode), `FilmPicture` (`lay_over`, `adjust`, `recolor`, `paint`, `hide` for shapes that blur), `png`, `FilmWriter` (H.264 + AAC in MP4). |
 
@@ -108,10 +110,11 @@ seeking), `frame_dump`, `memory_probe`, `waveform_time`.
 |---|---|---|
 | `lib.rs` | 927 | `Export::start` → `Event`s, `still`, `draw_stills`, `sheet` (frames for agents), `frame_rgb` / `frame_png` (one at full size), `Gatherer` (reads a frame's clips), `grade_shots`, `Composer` (lays the frame together). |
 | `choices.rs` | 199 | `Options`, `Resolution`, `Quality`. |
-| `title.rs` | 676 | `draw_title`, `draw_posed_title`, wrapping. |
+| `title.rs` | 676 | `draw_title`, `draw_posed_title`, wrapping (`set_rows`). `Block`: the room words are set in, and the box behind them (`Block::backdrop`), for the viewer (`viewer::backdrop_layer`, a layer of its own) and a film (`paint_backdrop`). |
 | `fonts.rs` | 289 | Shipped and installed fonts, and fallbacks for missing characters. |
 | `shape.rs` | 382 | `Shape`: distance fields that shadows and lines follow. |
 | `awake.rs` | 50 | Keeps the computer awake during an export. |
+| `steadying.rs` | 60 | `measured_shake` of a clip's part of its media, for `Steady`. |
 
 ## cannotcut-control/src and cannotcut-mcp/src
 
@@ -144,6 +147,7 @@ one edit also goes in `EDITS`, so `batch` takes it. Slow work is given back as `
 | `film_tools.rs` | 559 | `FilmAction`: markers and chapters, the range on the ruler, adding and taking out time, "Tighten pauses", saving a frame, "Paste look", and their dialogs (`Asking`). `Band`: what the timeline shows of the range and the pauses. |
 | `sound_tab.rs` | 523 | `SoundAction`: pitch, fades, loudness and dipping in the Audio tab; the film's loudness in the export dialog. `off_thread` runs work beside the window. |
 | `subtitle_panel.rs` | 571 | The Subtitles tab (`SubtitleAction`): the list (only lines in view are made), find and replace, `.srt`; `track_menu`, right-click on a track's buttons. |
+| `steady_tab.rs` | 300 | Stabilize in the Clip tab (`SteadyAction`): measures off the UI thread, keeps what was measured of each file. |
 | `autosave.rs` | 359 | A copy of unsaved work each minute, ten kept a project, and what to offer after a crash. |
 | `context_menu.rs` | 268 | `context_menu`: a menu where something is right-clicked. |
 | `lane_bar.rs` | 550 | The tracks' scroll bar, and `Scrolled`, which moves the track buttons along. `TrackGrips`: the handles that move tracks. |

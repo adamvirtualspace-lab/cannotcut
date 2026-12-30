@@ -164,7 +164,7 @@ pub(crate) struct Session {
 impl Session {
     pub(crate) fn open(path: &Path, options: Options) -> Result<Self, Error> {
         init();
-        let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
+        let input = crate::open_input(path)?;
         let stream = video_stream(&input)
             .ok_or_else(|| Error("clip has no video stream".to_string()))?;
         let stream_index = stream.index();

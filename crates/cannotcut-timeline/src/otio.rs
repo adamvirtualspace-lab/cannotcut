@@ -20,6 +20,7 @@ use crate::model::{
     TrackKind, Vocals, new_id, tidy_folder,
 };
 use crate::animate::{TextAnimation, TextProperty};
+use crate::steady::Steady;
 use crate::style::{Aim, Style, StyleProperty};
 use crate::transform::{Key, Keyframes, Transform};
 use crate::title::Title;
@@ -364,6 +365,9 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
     if !clip.style_keys.is_empty() {
         own.insert("style_keys".to_string(), clip.style_keys.value());
     }
+    if let Some(steady) = &clip.steady {
+        own.insert("steady".to_string(), steady.value());
+    }
     if !clip.grade_keys.is_empty() {
         own.insert("grade_keys".to_string(), clip.grade_keys.value());
     }
@@ -657,6 +661,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         fade_out: own.as_ref().map_or(0, |own| read_fade(own, "fade_out")),
         limit: own.as_ref().is_some_and(|own| own.get("limit") == Some(&Value::Bool(true))),
         dips: own.as_ref().and_then(read_dips),
+        steady: own.as_ref().and_then(|own| Steady::from_value(own.get("steady")?)),
         extras,
     })
 }
@@ -872,6 +877,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         fade_out: read_fade(&own, "fade_out"),
         limit: own.get("limit") == Some(&Value::Bool(true)),
         dips: read_dips(&own),
+        steady: None,
         extras,
     })
 }

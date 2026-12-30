@@ -438,6 +438,24 @@ mod tests {
     }
 
     #[test]
+    fn words_get_a_backdrop_and_shapes_do_not() {
+        let mut host = memory();
+        let clip = call(&mut host, "add_text", json!({ "text": "Hi", "at": 0, "duration": 30 })).unwrap()["clip"].clone();
+        call(&mut host, "set_style", json!({ "clip": clip, "backdrop": { "side": 0.8 } })).unwrap();
+        let shown = call(&mut host, "get_clip", json!({ "clip": clip })).unwrap();
+        let backdrop = &shown["style"]["backdrop"];
+        assert_eq!((&backdrop["on"], &backdrop["side"]), (&json!(true), &json!(0.8f32)));
+        let other = call(&mut host, "add_text", json!({ "text": "Yo", "at": 30, "duration": 30 })).unwrap()["clip"].clone();
+        let key = json!({ "clip": other, "property": "style.backdrop_opacity", "frame": 40, "value": 0.5 });
+        call(&mut host, "set_keyframe", key).unwrap();
+        let shown = call(&mut host, "get_clip", json!({ "clip": other })).unwrap();
+        assert_eq!((&shown["style"]["backdrop"]["on"], &shown["style"]["inner_shadow"]["on"]), (&json!(true), &json!(false)));
+        let shape = call(&mut host, "add_shape", json!({ "at": 60, "duration": 30, "width": 0.2, "height": 0.2 })).unwrap()["clip"].clone();
+        let refused = call(&mut host, "set_style", json!({ "clip": shape, "backdrop": {} })).unwrap_err();
+        assert!(refused.contains("text clips"), "{refused}");
+    }
+
+    #[test]
     fn keyframes_are_put_at_project_frames_and_keyed_numbers_are_kept_to_them() {
         let mut host = memory();
         let clip = call(&mut host, "add_text", json!({ "text": "Hi", "at": 30, "duration": 60 })).unwrap()["clip"].clone();

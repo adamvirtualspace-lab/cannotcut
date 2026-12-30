@@ -15,7 +15,7 @@ use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Rectangle, Size, mouse, wgpu};
 
 /// A 4x4 matrix and four vectors of four; see `Uniforms` in the shader.
-const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS + 12;
+const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS + 20;
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * size_of::<f32>();
 /// The value 8-bit chroma samples take for "no colour", as sampled from a texture.
 const NEUTRAL_CHROMA: f32 = 128.0 / 255.0;
@@ -257,6 +257,7 @@ impl shader::Primitive for Composite {
                 corners,
                 opacity: framing.opacity() * reveal.fade,
                 see_through: framing.2.see_through,
+                steady: framing.2.steady,
                 // Without a shape, every point of the frame shows it.
                 mask: reveal.mask.map_or([0.0; 4], |mask| {
                     let aspect = self.frame.0 as f32 / self.frame.1.max(1) as f32;
@@ -427,6 +428,8 @@ struct Placed {
     opacity: f32,
     /// What the picture leaves see-through is seen through; else all of it is seen.
     see_through: bool,
+    /// How it is held steady (see `Drawn::steady`).
+    steady: [f32; 6],
     /// The shape it shows in during a way in: its number, how far grown, its softness, and
     /// the frame's width over its height; then the way it travels (see `Mask`).
     mask: [f32; 4],
@@ -797,6 +800,7 @@ impl Pipeline {
         uniforms[48..52].copy_from_slice(&placed.wash);
         uniforms[52..84].copy_from_slice(&placed.style);
         uniforms[84..84 + RGB_UNIFORMS].copy_from_slice(&placed.grade_rgb);
+        uniforms[84 + RGB_UNIFORMS + 12..][..6].copy_from_slice(&placed.steady);
         if let Some((plate, opacity)) = picture.plate {
             let half = [plate.width * width / 2.0, plate.height * height / 2.0];
             let shape = &mut uniforms[84 + RGB_UNIFORMS..];
@@ -804,7 +808,7 @@ impl Pipeline {
             shape[4..8].copy_from_slice(&plate.round);
         }
         if let (Some(hide), Some(cells)) = (&placed.hide, &held.cells) {
-            uniforms[84 + RGB_UNIFORMS + 8..].copy_from_slice(&hide.uniforms);
+            uniforms[84 + RGB_UNIFORMS + 8..][..4].copy_from_slice(&hide.uniforms);
             queue.write_buffer(&cells.uniforms, 0, &bytes_of(&hide.average));
         }
         let mut bytes = [0; UNIFORM_BYTES];
@@ -1236,6 +1240,51 @@ mod drawing_tests {
         }
     }
 
+    /// A picture held steady is moved inside its place on the GPU as it is in a film.
+    #[test]
+    fn a_picture_is_held_steady_as_in_a_film() {
+        let _alone = crate::alone_on_the_gpu();
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU to try it on");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
+        // Smooth hills of light, brighter to the right and at the top, on a covered picture.
+        let (width, height) = (SIZE.0 as usize, SIZE.1 as usize);
+        let hill = |at: usize| {
+            let (x, y) = ((at % width) as f32, (at / width) as f32);
+            (110.0 + 40.0 * (x * 0.03).sin() + 30.0 * (y * 0.05).cos() + x * 0.05 - y * 0.05) as u8
+        };
+        let luma: Vec<u8> = (0..width * height).map(hill).collect();
+        let chroma = vec![128u8; width * height / 2];
+        let steady = [0.88, -0.09, 0.03, 0.88, 0.05, -0.06];
+        let transform = cannotcut_timeline::Transform { scale_x: 0.7, scale_y: 0.7, rotation: 8.0, ..cannotcut_timeline::Transform::IDENTITY };
+        let framing = Framing(vec![transform], cannotcut_timeline::Grade::NEUTRAL, Drawn { steady, ..Drawn::NONE });
+        assert!(!framing.is_identity());
+        let mut film = cannotcut_media::FilmPicture::blank(SIZE.0, SIZE.1);
+        let mut layer = film.blank_like();
+        layer.fill(&luma, &chroma, vec![255; width * height]);
+        let corners = framing.corners(SIZE, SIZE).0;
+        film.lay_steady_over(&layer, [0, 0, SIZE.0, SIZE.1], corners, 1.0, None, None, steady);
+        let film = film.to_rgb();
+        let colors = Colors { matrix: Matrix::Bt709, full_range: false };
+        let picture = YuvPicture::with_alpha(SIZE.0, SIZE.1, luma, chroma, None, None, colors);
+        let layers = vec![(picture, framing, Reveal::FULL)];
+        let composite = Composite { frame: SIZE, view: FrameView::FIT, layers };
+        let drawn = draw(&composite, &mut pipeline, &device, &queue, format);
+        let (mut far, mut lit) = (0, 0);
+        for (drawn, film) in drawn.chunks_exact(4).zip(film.chunks_exact(3)) {
+            far += usize::from((i32::from(drawn[0]) - i32::from(film[0])).abs() > 6);
+            lit += usize::from(film[0] > 20);
+        }
+        // Its place in the frame is as large as without.
+        assert!((lit as f32 / (0.49 * (width * height) as f32) - 1.0).abs() < 0.02, "{lit}");
+        assert!(far < 640 * 360 / 200, "{far} pixels differ");
+    }
+
     /// The box behind words is the same on the GPU as in a film, also turned and stretched.
     #[test]
     fn a_backdrop_is_drawn_as_in_a_film() {
@@ -1281,7 +1330,11 @@ mod drawing_tests {
                 far += usize::from((i32::from(drawn[1]) - i32::from(film[1])).abs() > 24);
                 boxed += usize::from((100..180).contains(&film[1]));
             }
-            assert!(boxed > 10_000, "{boxed} pixels of the box");
+            // All of the box but what the letters and its edge take.
+            let (plate, _) = block.backdrop(&style.backdrop, 640.0 / 360.0).unwrap();
+            let area = plate.width * 640.0 * plate.height * 360.0 * scale_x;
+            let share = boxed as f32 / area;
+            assert!((0.6..0.95).contains(&share), "{share} of the box is seen");
             assert!(far < 640 * 360 / 200, "{far} pixels differ, turned {rotation}");
         }
     }

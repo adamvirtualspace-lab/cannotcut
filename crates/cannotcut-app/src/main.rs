@@ -31,6 +31,7 @@ mod settings;
 mod shape_drop;
 mod sound_output;
 mod sound_tab;
+mod steady_tab;
 mod subtitle_panel;
 mod theme;
 mod timeline_panel;
@@ -80,6 +81,7 @@ use settings::Settings;
 use sound_output::{Outputs, SyncTest};
 use film_tools::FilmAction;
 use sound_tab::SoundAction;
+use steady_tab::SteadyAction;
 use subtitle_panel::SubtitleAction;
 use theme::{button, ui_text};
 use timeline_panel::{
@@ -213,6 +215,8 @@ const PLAY_MARGIN: f32 = 4.0;
 const WAVEFORM_RATE: u32 = 100;
 /// How far the volume's slider goes; a typed number, or matching loudness, can go further.
 const MAX_VOLUME: f32 = 4.0;
+/// How long a file that would not open is left before it is tried again.
+const OPEN_AGAIN: Duration = Duration::from_secs(4);
 /// Wide enough for "200%", so the slider beside it stays put.
 const VOLUME_LABEL_WIDTH: f32 = 44.0;
 const VOLUME_SPACING: f32 = 8.0;
@@ -793,6 +797,9 @@ enum Message {
     PlacementRead(window::Id, Option<placement::Placement>),
     Key(keyboard::Event),
     MemoryTick,
+    Steady(SteadyAction),
+    /// Files that would not open are worth another try.
+    OpenAgain,
 }
 
 /// How a compound clip keeps the clips it is made of.
@@ -1308,6 +1315,7 @@ struct App {
     details_tab: DetailsTab,
     subtitles: subtitle_panel::State,
     sound_tab: sound_tab::State,
+    steady_tab: steady_tab::State,
     film_tools: film_tools::State,
     /// The tab shown before a sound clip was selected, which brings up its own: gone back to
     /// for the next clip with pictures.
@@ -1397,6 +1405,8 @@ struct Source {
     last_frame: Option<u64>,
     /// Told to rest, being off screen, and not asked for a picture since.
     resting: bool,
+    /// When its file was refused, another program having it: it is opened anew after a while.
+    failed: Option<Instant>,
 }
 
 impl Source {
@@ -1638,6 +1648,7 @@ impl App {
             details_tab: DetailsTab::default(),
             subtitles: subtitle_panel::State::default(),
             sound_tab: sound_tab::State::default(),
+            steady_tab: steady_tab::State::default(),
             film_tools: film_tools::State::default(),
             tab_before_sound: None,
             // Until the window is opened, at the end of the start.
@@ -1758,6 +1769,7 @@ impl App {
         self.subtitles = subtitle_panel::State::default();
         self.film_tools = film_tools::State::default();
         (self.sound_tab.clip, self.sound_tab.film, self.sound_tab.drag) = (None, None, None);
+        self.steady_tab.drag = None;
         self.folder_naming = None;
         self.layers.clear();
         self.pending = None;
@@ -2348,6 +2360,7 @@ impl App {
         avoid: &[u64],
     ) -> Result<(usize, Task<Message>), String> {
         let mut task = Task::none();
+        self.sources.retain(|source| source.failed.is_none_or(|at| at.elapsed() < OPEN_AGAIN));
         let nearest = (0..self.sources.len())
             .filter(|index| {
                 let source = &self.sources[*index];
@@ -2386,6 +2399,7 @@ impl App {
                     form: None,
                     last_frame: None,
                     resting: false,
+                    failed: None,
                 });
                 task = Task::run(events, move |event| Message::Media(generation, event.into()));
                 // Closing a source ends its decode thread and frees its pictures. Those at work
@@ -2748,7 +2762,12 @@ impl App {
                         shown: Some(shown),
                     },
                     (None, Some(layer)) => Layer {
-                        framing: framing.clone(),
+                        // The picture it had, held steady as that one is.
+                        framing: Framing(
+                            framing.0.clone(),
+                            framing.1.clone(),
+                            cannotcut_timeline::Drawn { steady: layer.framing.2.steady, ..framing.2 },
+                        ),
                         reveal: *reveal,
                         ..layer
                     },
@@ -4615,6 +4634,13 @@ impl App {
                 }
             }
             Message::PlacementRead(_, None) => {}
+            Message::OpenAgain => {
+                let waiting = self.sources.iter().any(|source| source.failed.is_some());
+                if waiting && self.playback.is_none() {
+                    return self.show_playhead();
+                }
+            }
+            Message::Steady(action) => return self.steady_action(action),
             Message::MemoryTick => {
                 // Dropped with no timeline on screen to take it.
                 if self.asset_drag.as_ref().is_some_and(|drag| drag.dropped) {
@@ -4650,6 +4676,10 @@ impl App {
         match event {
             Media::Opened(info) => {
                 source.info = Some(info.clone());
+                // It would not open before, and that was said.
+                if self.notice.as_ref().is_some_and(|told| told.starts_with(&format!("{}: open clip", source.name))) {
+                    self.notice = None;
+                }
                 let target = source.target.clone();
                 if info.has_alpha {
                     self.see_through_files.insert(target.clone());
@@ -4687,6 +4717,12 @@ impl App {
             }
             Media::Failed(error) => {
                 self.notice = Some(format!("{}: {error}", source.name));
+                if source.info.is_none() && error.contains(cannotcut_media::IN_USE) {
+                    source.failed = Some(Instant::now());
+                    // Whatever held on to the file may have let go by then.
+                    let wait = || std::thread::sleep(OPEN_AGAIN + Duration::from_millis(100));
+                    return sound_tab::off_thread(wait, |()| Message::OpenAgain);
+                }
             }
         }
         Task::none()

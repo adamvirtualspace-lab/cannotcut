@@ -433,7 +433,13 @@ pub struct Drawn {
     pub inner_shadow_angle: f32,
     /// What the picture leaves see-through is seen through (see `Clip::transparency`).
     pub see_through: bool,
+    /// Where in the picture is read what is seen at a point of it, when its shake is taken out
+    /// (see `Steady::at`); each point's own place otherwise.
+    pub steady: [f32; 6],
 }
+
+/// [`Drawn::steady`] of a picture as recorded.
+const AS_RECORDED: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
 impl Default for Drawn {
     fn default() -> Self {
@@ -447,7 +453,13 @@ impl Drawn {
         shadow_angle: 45.0,
         inner_shadow_angle: 45.0,
         see_through: true,
+        steady: AS_RECORDED,
     };
+
+    /// How it is held steady, when it is.
+    pub fn steadied(&self) -> Option<[f32; 6]> {
+        (self.steady != AS_RECORDED).then_some(self.steady)
+    }
 
     /// Whether it has shadows or lines; a backdrop is a picture of its own, under this one.
     pub fn has_edges(&self) -> bool {

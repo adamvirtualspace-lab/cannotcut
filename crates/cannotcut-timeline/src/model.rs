@@ -8,6 +8,7 @@ use crate::nest::Nested;
 use crate::title::Title;
 use crate::animate::{Pose, TEXT_PROPERTIES, TextAnimation, TextProperty, pose};
 use crate::grade::{GRADE_PROPERTIES, GradeProperty};
+use crate::steady::Steady;
 use crate::style::{Style, StyleProperty};
 use crate::transform::{Key, Keyed, Keyframes, Transform, transform_at};
 use crate::transition::{Phase, Transition, progress};
@@ -396,6 +397,8 @@ pub struct Clip {
     pub limit: bool,
     /// How its volume was last made to go down under a voice, if it was.
     pub dips: Option<Dips>,
+    /// How its shake is taken out, for a clip of a media file with pictures.
+    pub steady: Option<Steady>,
     pub extras: Extras,
 }
 

@@ -702,7 +702,7 @@ fn shots_through<'a>(
             framing: Framing(
                 moving.into_iter().chain([clip.transform_at(offset)]).collect(),
                 grade,
-                drawn(clip, offset, timeline, at),
+                drawn(clip, offset, timeline, at, frame),
             ),
             reveal: phase.reveal,
             pose: clip.pose_at(offset, timeline.rate()),
@@ -726,14 +726,15 @@ fn shots_through<'a>(
 }
 
 /// `clip`'s shadows and lines `offset` frames into it, at frame `at` of `timeline`, with the way
-/// each shadow falls worked out.
-fn drawn(clip: &Clip, offset: i64, timeline: &Timeline, at: i64) -> Drawn {
+/// each shadow falls worked out; and how its picture, of `media_frame`, is held steady.
+fn drawn(clip: &Clip, offset: i64, timeline: &Timeline, at: i64, media_frame: i64) -> Drawn {
     let style = clip.style_at(offset);
     Drawn {
         style,
         shadow_angle: angle_of(&style.shadow, timeline, at, 0),
         inner_shadow_angle: angle_of(&style.inner_shadow, timeline, at, 0),
         see_through: clip.transparency,
+        steady: clip.steady.as_ref().map_or(Drawn::NONE.steady, |steady| steady.at(media_frame)),
     }
 }
 

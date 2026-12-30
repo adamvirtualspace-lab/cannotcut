@@ -14,6 +14,7 @@ mod model;
 mod nest;
 mod otio;
 mod rest;
+mod steady;
 mod style;
 pub mod subtitles;
 mod looks;
@@ -42,6 +43,7 @@ pub use model::{
     TrackKind, VolumeProperty, FOLDER_SEPARATOR, Vocals, is_in_folder, parent_folder,
 };
 pub use otio::FORMAT;
+pub use steady::{Move, Shake, Steady};
 pub use nest::{Nested, Projects, Shot, Sound, Swell, frame_to_sample};
 pub use transform::{Affine, Framing, Key, Keyed, Keyframes, Property, Transform, transform_at};
 pub use style::{

@@ -1378,6 +1378,9 @@ impl App {
                 .push(self.transition_controls(clip))
                 .push(rule())
                 .push(self.transform_controls(clip));
+            if let Some(steady) = self.steady_controls(clip) {
+                details = details.push(rule()).push(steady);
+            }
         }
         scrollable(details).height(Fill).into()
     }

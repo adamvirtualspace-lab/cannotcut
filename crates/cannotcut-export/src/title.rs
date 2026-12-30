@@ -611,6 +611,7 @@ mod tests {
 
     #[test]
     fn a_backdrop_comes_with_the_first_letter() {
+        use cannotcut_timeline::{Animator, Slot, TextAnimation, pose};
         let mut animation = TextAnimation::NONE;
         animation.set(Slot::In, Some(Animator { opacity: 0.0, ..Animator::STILL }));
         let seen = |at: f32| pose("abcd", &animation, at, 10.0).most_seen();

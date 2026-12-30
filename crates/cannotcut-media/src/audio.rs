@@ -48,7 +48,7 @@ impl AudioReader {
     /// no sound.
     pub fn open(path: &Path, rate: u32) -> Result<Option<Self>, Error> {
         init();
-        let input = format::input(path).map_err(|error| Error::new("open clip", error))?;
+        let input = crate::open_input(path)?;
         let Some(stream) = input.streams().best(media::Type::Audio) else {
             return Ok(None);
         };

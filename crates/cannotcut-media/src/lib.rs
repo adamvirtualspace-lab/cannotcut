@@ -12,6 +12,7 @@ mod export;
 mod gate;
 mod resize;
 mod session;
+mod shake;
 mod spread;
 
 use std::fmt;
@@ -25,10 +26,12 @@ pub use export::{png,
     AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, fit, picture_size,
     probe,
 };
+pub use shake::{Measured, measure_shake};
 pub mod timing;
 pub use spread::{give_way, spread};
 use gate::Gate;
 use session::{Converted, Session};
+use ffmpeg_next as ffmpeg;
 
 /// How many frames behind the playhead are decoded ahead of need, for stepping backwards.
 const LOOKBEHIND_FRAMES: u64 = 48;
@@ -46,6 +49,34 @@ const PLAYING_CACHE_FRAMES: usize = 12;
 /// Files being opened or closed down at once. Enough for the layers at a cut to open side by
 /// side; scrubbing on across more clips than that skips those already passed.
 static OPENING: Gate = Gate::new(4);
+
+/// How long a file that is refused is tried again for.
+const REFUSED_FOR: Duration = Duration::from_millis(2500);
+
+/// Said of a file that was still refused after that.
+pub const IN_USE: &str = "another program may be using it";
+
+/// Opens a media file. One just recorded or copied can be refused for a moment, while another
+/// program (a virus scanner, say) has it to itself: it is tried again until it is let go of.
+pub(crate) fn open_input(path: &Path) -> Result<ffmpeg::format::context::Input, Error> {
+    let started = Instant::now();
+    let mut pause = Duration::from_millis(30);
+    loop {
+        let error = match ffmpeg::format::input(path) {
+            Ok(input) => return Ok(input),
+            Err(error) => error,
+        };
+        let refused = matches!(error, ffmpeg::Error::Other { errno } if errno == ffmpeg::error::EACCES || errno == ffmpeg::error::EBUSY);
+        if !refused {
+            return Err(Error::new("open clip", error));
+        }
+        if started.elapsed() >= REFUSED_FOR {
+            return Err(Error(format!("open clip: {error} ({IN_USE})")));
+        }
+        thread::sleep(pause);
+        pause = (pause * 2).min(Duration::from_millis(300));
+    }
+}
 
 #[derive(Debug)]
 pub struct Error(String);
@@ -631,5 +662,36 @@ impl Worker {
                 hardware: converted.hardware,
             },
         }));
+    }
+}
+
+#[cfg(test)]
+mod opening_tests {
+    use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_file_another_program_has_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let sound = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/data/cover.mp3");
+        let path = std::env::temp_dir().join(format!("cannotcut-held-{}.bin", std::process::id()));
+        std::fs::copy(sound, &path).unwrap();
+        let holding = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let let_go = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(400));
+            drop(holding);
+        });
+        let started = Instant::now();
+        let opened = crate::probe(&path);
+        assert!(opened.is_ok(), "{opened:?}");
+        assert!(started.elapsed() >= Duration::from_millis(300));
+        let_go.join().unwrap();
+        // Held for good, it says so; one that is not there is not waited for.
+        let holding = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        assert!(crate::probe(&path).unwrap_err().to_string().contains(crate::IN_USE));
+        drop(holding);
+        std::fs::remove_file(&path).unwrap();
+        let started = Instant::now();
+        assert!(crate::probe(&path).is_err() && started.elapsed() < Duration::from_millis(300));
     }
 }

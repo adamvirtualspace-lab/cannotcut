@@ -166,6 +166,17 @@ impl Affine {
         [a * x + c * y + e, b * x + d * y + f]
     }
 
+    /// What takes every point back; None when it leaves no area.
+    pub fn inverse(&self) -> Option<Affine> {
+        let [a, b, c, d, e, f] = self.0;
+        let determinant = a * d - b * c;
+        if determinant.abs() < 1e-9 {
+            return None;
+        }
+        let [ia, ib, ic, id] = [d / determinant, -b / determinant, -c / determinant, a / determinant];
+        Some(Affine([ia, ib, ic, id, -(ia * e + ic * f), -(ib * e + id * f)]))
+    }
+
     /// `inner` first, then this.
     pub fn after(&self, inner: &Affine) -> Affine {
         let [a, b, c, d, _, _] = self.0;
@@ -208,7 +219,7 @@ impl Framing {
     }
 
     pub fn is_identity(&self) -> bool {
-        self.0.iter().all(Transform::is_identity) && self.1.is_neutral() && !self.2.style.is_on()
+        self.0.iter().all(Transform::is_identity) && self.1.is_neutral() && !self.2.style.is_on() && self.2.steadied().is_none()
     }
 
     /// The picture's own clip's transform.

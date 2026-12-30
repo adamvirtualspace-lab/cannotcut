@@ -5,11 +5,13 @@ mod awake;
 mod choices;
 mod fonts;
 mod shape;
+mod steadying;
 mod title;
 
 pub use choices::{Options, Quality, Resolution};
 pub use fonts::{font_file, installed_font, installed_fonts, warm_fonts};
 pub use shape::{Shape, content_box, signed_distances};
+pub use steadying::{can_steady, measured_shake, shown_frames};
 pub use title::{Block, TitlePicture, draw_posed_title, draw_title, title_content, title_distances, to_yuv};
 
 use std::fs;
@@ -336,7 +338,9 @@ fn larger_than_fitted(framing: &Framing, film: (u32, u32), source: (u32, u32)) -
     let (width, height) = (film.0 as f32, film.1 as f32);
     let across = (across_x * width).hypot(across_y * height) / fitted.0 as f32;
     let up = (up_x * width).hypot(up_y * height) / fitted.1 as f32;
-    let seen = (across.max(up) * 4.0 - 0.01).ceil() / 4.0;
+    // Held steady it is enlarged inside its own edges too.
+    let steady = framing.2.steadied().map_or(1.0, |[a, b, c, d, ..]| 1.0 / (a * d - b * c).abs().sqrt().max(0.1));
+    let seen = (across.max(up) * steady * 4.0 - 0.01).ceil() / 4.0;
     if seen <= 1.0 || source.0 <= fitted.0 {
         return None;
     }
@@ -624,6 +628,7 @@ fn grade_shots(tables: &mut GradeTables, shots: &[Shot], ready: &mut ReadyShots)
         if grade.is_neutral() {
             continue;
         }
+        let seen_at = shot.framing.2.steadied().and_then(|steady| Affine(steady).inverse());
         timed(Work::Grade, || {
             let only_colors = grade.blur_radius(area[3]) < 0.5 && grade.sharpen <= 0.0 && grade.vignette <= 0.0;
             let table = if only_colors { tables.of(grade) } else { None };
@@ -636,7 +641,11 @@ fn grade_shots(tables: &mut GradeTables, shots: &[Shot], ready: &mut ReadyShots)
                 grade.blur_radius(area[3]),
                 (grade.sharpen > 0.0).then_some(&sharpen as &dyn Fn(f32, f32) -> f32),
                 &grade.coloring(),
-                &|x, y| grade.vignette_at(x, y),
+                &|x, y| {
+                    // Darker towards the corners as seen, not as recorded.
+                    let [x, y] = seen_at.map_or([x, y], |back| back.apply([x, -y]));
+                    grade.vignette_at(x, y)
+                },
             );
         });
     }
@@ -805,7 +814,10 @@ impl<'a> Composer<'a> {
                 if styled {
                     timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true));
                 }
-                timed(Work::Lay, || picture.lay_over(layer, area, corners, opacity, shown, wash));
+                timed(Work::Lay, || match shot.framing.2.steadied() {
+                    Some(steady) => picture.lay_steady_over(layer, area, corners, opacity, shown, wash, steady),
+                    None => picture.lay_over(layer, area, corners, opacity, shown, wash),
+                });
                 if styled {
                     timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, false));
                 }

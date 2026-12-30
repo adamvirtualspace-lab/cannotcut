@@ -13,6 +13,7 @@ use crate::nest::Projects;
 use crate::ripple::Fit;
 use crate::animate::{TextAnimation, TextProperty};
 use crate::grade::GradeProperty;
+use crate::steady::Steady;
 use crate::style::{Style, StyleProperty};
 use crate::transform::{Keyframes, Transform};
 use crate::title::Title;
@@ -193,6 +194,11 @@ pub enum Edit {
         fade_out: i64,
     },
     /// Turns down moments of a clip that would be too loud once raised, or leaves them.
+    /// Takes the shake out of a clip's picture, or no longer.
+    SetSteady {
+        clip: ClipId,
+        steady: Option<Steady>,
+    },
     SetLimit {
         clip: ClipId,
         on: bool,
@@ -395,6 +401,7 @@ impl Edit {
             Self::SetVocals { .. } => "Vocals",
             Self::SetPitch { .. } => "Pitch",
             Self::SetFades { .. } => "Fades",
+            Self::SetSteady { .. } => "Stabilize",
             Self::SetLimit { .. } => "Limit peaks",
             Self::SetDips { .. } => "Dip under voice",
             Self::SetTransparency { on: true, .. } => "Use transparency",
@@ -642,6 +649,7 @@ impl Timeline {
                     fade_out: 0,
                     limit: false,
                     dips: None,
+                    steady: None,
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -773,6 +781,7 @@ impl Timeline {
                 self.alter(*clip, |clip| (clip.fade_in, clip.fade_out) = (*fade_in, *fade_out))
             }
             Edit::SetDips { clip, dips } => self.alter(*clip, |clip| clip.dips = dips.clone()),
+            Edit::SetSteady { clip, steady } => self.alter(*clip, |clip| clip.steady = steady.clone()),
             Edit::SetLimit { clip, on } => self.alter(*clip, |clip| clip.limit = *on),
             Edit::SetTransparency { clip, on } => {
                 let (track, index) = self.locate(*clip)?;
@@ -1086,6 +1095,7 @@ impl Timeline {
                     fade_out: 0,
                     limit: false,
                     dips: None,
+                    steady: None,
                     extras: Extras::default(),
                 };
                 let id = clip.id;
@@ -1149,6 +1159,10 @@ impl Timeline {
             let file = clip.media.path();
             if file.is_none_or(|file| file.file_stem().is_some_and(|stem| stem.to_string_lossy() == clip.name)) {
                 clip.name = new.name.clone();
+            }
+            if !clip.media.is_same(&new.media) {
+                // Another camera, shaking its own way.
+                clip.steady = None;
             }
             clip.media = new.media.clone();
             if let Some(start) = start {
