@@ -59,9 +59,12 @@ struct Uniforms {
     // the frame's height; z, the frame's width over its height.
     hide: vec4<f32>,
     // Where in the picture (-1 to 1 across it, y up) is read what is seen at a point of it, for
-    // one held steady: a 2x2 matrix, column by column, and an offset (xy).
+    // one held steady: a 2x2 matrix, column by column, and an offset (xy); z is above zero when
+    // it is bent too.
     steady_columns: vec4<f32>,
     steady_offset: vec4<f32>,
+    // What is then taken off, for 17 places across and 10 down, two to each of these.
+    bent: array<vec4<f32>, 85>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -330,11 +333,26 @@ fn finish(rgb: vec3<f32>) -> vec3<f32> {
     return clamp(color, vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn bent_at(place: i32) -> vec2<f32> {
+    let two = uniforms.bent[place / 2];
+    return select(two.xy, two.zw, place % 2 == 1);
+}
+
 // Where in the picture is read what is seen at `uv` of it.
 fn steadied(uv: vec2<f32>) -> vec2<f32> {
     let at = vec2<f32>(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
     let columns = uniforms.steady_columns;
-    let to = columns.xy * at.x + columns.zw * at.y + uniforms.steady_offset.xy;
+    var to = columns.xy * at.x + columns.zw * at.y + uniforms.steady_offset.xy;
+    if uniforms.steady_offset.z > 0.5 {
+        let last = vec2<f32>(16.0, 9.0);
+        let place = clamp(vec2<f32>(to.x + 1.0, 1.0 - to.y) / 2.0 * last, vec2<f32>(0.0), last);
+        let corner = min(floor(place), last - 1.0);
+        let share = place - corner;
+        let first = i32(corner.y) * 17 + i32(corner.x);
+        let upper = mix(bent_at(first), bent_at(first + 1), share.x);
+        let lower = mix(bent_at(first + 17), bent_at(first + 18), share.x);
+        to -= mix(upper, lower, share.y);
+    }
     return vec2<f32>((to.x + 1.0) / 2.0, (1.0 - to.y) / 2.0);
 }
 

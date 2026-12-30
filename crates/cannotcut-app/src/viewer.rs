@@ -8,14 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::frame_view::FrameView;
 use cannotcut_media::{Colors, Matrix};
-use cannotcut_timeline::{HideWay, Drawn, Framing, Plate, RGB_UNIFORMS, Reveal, shadow_offset};
+use cannotcut_timeline::{BENT, Read, HideWay, Drawn, Framing, Plate, RGB_UNIFORMS, Reveal, shadow_offset};
 use iced::advanced::widget::Tree;
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer};
 use iced::widget::shader::{self, Viewport};
 use iced::{Element, Event, Length, Rectangle, Size, mouse, wgpu};
 
 /// A 4x4 matrix and four vectors of four; see `Uniforms` in the shader.
-const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS + 20;
+const UNIFORM_FLOATS: usize = 84 + RGB_UNIFORMS + 20 + BENT_FLOATS;
+const BENT_FLOATS: usize = 2 * BENT.0 * BENT.1;
+/// As the shader has it.
+const _: () = assert!(BENT.0 == 17 && BENT.1 == 10);
 const UNIFORM_BYTES: usize = UNIFORM_FLOATS * size_of::<f32>();
 /// The value 8-bit chroma samples take for "no colour", as sampled from a texture.
 const NEUTRAL_CHROMA: f32 = 128.0 / 255.0;
@@ -429,7 +432,7 @@ struct Placed {
     /// What the picture leaves see-through is seen through; else all of it is seen.
     see_through: bool,
     /// How it is held steady (see `Drawn::steady`).
-    steady: [f32; 6],
+    steady: Read,
     /// The shape it shows in during a way in: its number, how far grown, its softness, and
     /// the frame's width over its height; then the way it travels (see `Mask`).
     mask: [f32; 4],
@@ -800,7 +803,12 @@ impl Pipeline {
         uniforms[48..52].copy_from_slice(&placed.wash);
         uniforms[52..84].copy_from_slice(&placed.style);
         uniforms[84..84 + RGB_UNIFORMS].copy_from_slice(&placed.grade_rgb);
-        uniforms[84 + RGB_UNIFORMS + 12..][..6].copy_from_slice(&placed.steady);
+        let steady = &mut uniforms[84 + RGB_UNIFORMS + 12..];
+        steady[..6].copy_from_slice(&placed.steady.turned);
+        if let Some(bent) = placed.steady.bent() {
+            steady[6] = 1.0;
+            steady[8..].copy_from_slice(bent.as_flattened());
+        }
         if let Some((plate, opacity)) = picture.plate {
             let half = [plate.width * width / 2.0, plate.height * height / 2.0];
             let shape = &mut uniforms[84 + RGB_UNIFORMS..];
@@ -1260,7 +1268,10 @@ mod drawing_tests {
         };
         let luma: Vec<u8> = (0..width * height).map(hill).collect();
         let chroma = vec![128u8; width * height / 2];
-        let steady = [0.88, -0.09, 0.03, 0.88, 0.05, -0.06];
+        // Turned, moved, and bent more towards the top right.
+        let bend = std::array::from_fn(|at| [0.012 * (at % 6) as f32, 0.02 * (3.0 - (at / 6) as f32) - 0.03]);
+        let steady = Read::new([0.88, -0.09, 0.03, 0.88, 0.02, -0.03], bend);
+        let bent = steady.bent().unwrap();
         let transform = cannotcut_timeline::Transform { scale_x: 0.7, scale_y: 0.7, rotation: 8.0, ..cannotcut_timeline::Transform::IDENTITY };
         let framing = Framing(vec![transform], cannotcut_timeline::Grade::NEUTRAL, Drawn { steady, ..Drawn::NONE });
         assert!(!framing.is_identity());
@@ -1268,7 +1279,8 @@ mod drawing_tests {
         let mut layer = film.blank_like();
         layer.fill(&luma, &chroma, vec![255; width * height]);
         let corners = framing.corners(SIZE, SIZE).0;
-        film.lay_steady_over(&layer, [0, 0, SIZE.0, SIZE.1], corners, 1.0, None, None, steady);
+        let held = cannotcut_media::Held { turned: steady.turned, bent: Some((&bent, BENT.0, BENT.1)) };
+        film.lay_steady_over(&layer, [0, 0, SIZE.0, SIZE.1], corners, 1.0, None, None, held);
         let film = film.to_rgb();
         let colors = Colors { matrix: Matrix::Bt709, full_range: false };
         let picture = YuvPicture::with_alpha(SIZE.0, SIZE.1, luma, chroma, None, None, colors);

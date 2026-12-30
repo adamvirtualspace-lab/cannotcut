@@ -55,7 +55,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Animate any of those with keyframes, each on its own
 - Give clips and text a drop shadow, outline, inner line or inner shadow; shadows can follow one project light or another clip's shadow
 - Put a backdrop behind text: a box that fits itself to the words, with its own colour, opacity, space and roundness
-- Stabilize handheld video: takes out the shake, as smooth as you like or held still
+- Stabilize handheld video: smooths its position, rotation and warping, together or any of them, or holds it still
 - Animate text in, out and on a loop, by character, word or line (typewriter, pop, slide, wave and more), every value keyable
 - Add boxes and circles, by a click or by dragging them onto the picture or a track, in any colour, each corner as round as you like, to cover something or as a background; or have them blur what is under them
 - Copy a clip and paste only its look, or parts of it, onto others

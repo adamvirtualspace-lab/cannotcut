@@ -174,6 +174,38 @@ pub struct FilmPicture {
     alpha_room: Option<Vec<u8>>,
 }
 
+/// Where in a picture held steady is read what is seen at a point of it, from -1 to 1 across it,
+/// y up.
+#[derive(Clone, Copy)]
+pub struct Held<'a> {
+    /// Where the point is taken first: a 2x2 matrix, column by column, and an offset.
+    pub turned: [f32; 6],
+    /// What is then taken off, for a picture that is bent: for this many places across and down,
+    /// two at least, row by row from the top left.
+    pub bent: Option<(&'a [[f32; 2]], usize, usize)>,
+}
+
+impl Held<'_> {
+    fn read(&self, x: f32, y: f32) -> (f32, f32) {
+        let [a, b, c, d, e, f] = self.turned;
+        let (x, y) = (a * x + c * y + e, b * x + d * y + f);
+        let Some((places, across, down)) = self.bent else {
+            return (x, y);
+        };
+        let column = ((x + 1.0) / 2.0 * (across - 1) as f32).clamp(0.0, (across - 1) as f32);
+        let row = ((1.0 - y) / 2.0 * (down - 1) as f32).clamp(0.0, (down - 1) as f32);
+        let (left, top) = ((column as usize).min(across - 2), (row as usize).min(down - 2));
+        let (wide, tall) = (column - left as f32, row - top as f32);
+        let at = top * across + left;
+        let off = |side: usize| {
+            let upper = places[at][side] * (1.0 - wide) + places[at + 1][side] * wide;
+            let lower = places[at + across][side] * (1.0 - wide) + places[at + across + 1][side] * wide;
+            upper * (1.0 - tall) + lower * tall
+        };
+        (x - off(0), y - off(1))
+    }
+}
+
 impl FilmPicture {
     fn new(format: Pixel, width: u32, height: u32) -> Self {
         let mut picture = Self {
@@ -619,7 +651,7 @@ impl FilmPicture {
     }
 
     /// As [`lay_over`](Self::lay_over), of a layer held steady: what is seen at a point of its
-    /// area, from -1 to 1 across it, y up, is read where `steady` takes that point.
+    /// area, from -1 to 1 across it, y up, is read where `steady` says.
     #[allow(clippy::too_many_arguments)]
     pub fn lay_steady_over(
         &mut self,
@@ -629,7 +661,7 @@ impl FilmPicture {
         opacity: f32,
         mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
         wash: Option<([f32; 3], f32)>,
-        steady: [f32; 6],
+        steady: Held,
     ) {
         self.lay(layer, area, corners, opacity, mask, wash, Some(steady), false);
     }
@@ -645,7 +677,7 @@ impl FilmPicture {
         opacity: f32,
         mask: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
         wash: Option<([f32; 3], f32)>,
-        steady: Option<[f32; 6]>,
+        steady: Option<Held>,
         slowly: bool,
     ) {
         let [column_x0, column_x1, column_y0, column_y1, offset_x, offset_y] = corners;
@@ -881,9 +913,7 @@ impl FilmPicture {
                         continue;
                     }
                     let (local_x, local_y) = match steady {
-                        Some([a, b, c, d, e, f]) => {
-                            (a * local_x + c * local_y + e, b * local_x + d * local_y + f)
-                        }
+                        Some(held) => held.read(local_x, local_y),
                         None => (local_x, local_y),
                     };
                     // The sample of the layer it comes from, between four of them.

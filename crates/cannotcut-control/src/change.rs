@@ -176,7 +176,7 @@ fn set_canvas(args: &Args) -> Result<Edit, String> {
 }
 
 /// Makes `edit` and says what came of it.
-fn finish(host: &mut dyn Host, edit: &Edit) -> Result<Value, String> {
+pub(crate) fn finish(host: &mut dyn Host, edit: &Edit) -> Result<Value, String> {
     let created = host.apply(edit)?;
     let mut answer = json!({ "done": edit.label() });
     if let Some(created) = created {

@@ -12,6 +12,7 @@ mod change;
 mod link;
 mod read;
 mod sound;
+mod steady;
 mod tools;
 
 use std::path::{Path, PathBuf};
@@ -91,7 +92,13 @@ pub enum Reply {
     Done(Value),
     /// Work that takes a moment, such as drawing a frame: the host does it where it will.
     Work(Box<dyn FnOnce() -> Result<Value, String> + Send>),
+    /// Work to be done as above before a change can be made: see [`Before`].
+    First(Before),
 }
+
+/// Work that comes before a change. When it gives nothing, the request is carried out again, on
+/// the project as it is by then; when it gives an answer, that is all for now.
+pub type Before = Box<dyn FnOnce() -> Result<Option<Value>, String> + Send>;
 
 /// The answer that holds a picture, as a JPEG file in base 64.
 fn pictured(still: &cannotcut_export::Still) -> Value {
@@ -201,6 +208,14 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Value) -> Result<Reply, Strin
         }
         "measure_sound" => return Ok(Reply::Work(sound::measure(host, &args)?)),
         "find_silences" => return Ok(Reply::Work(sound::silences(host, &args)?)),
+        "stabilize" => match steady::stabilize(host, &args)? {
+            steady::Asked::Now(edit, told) => {
+                let mut answer = change::finish(host, &edit)?;
+                answer["stabilized"] = told["stabilized"].clone();
+                answer
+            }
+            steady::Asked::First(work) => return Ok(Reply::First(work)),
+        },
         "batch" => batch::run(host, &args)?,
         "get_subtitles" => captions::list(host.timeline(), &args)?,
         "export_captions" => captions::export(host, &args)?,
@@ -414,6 +429,10 @@ mod tests {
         match run(host, tool, &args)? {
             Reply::Done(answer) => Ok(answer),
             Reply::Work(_) => Err("drawn".to_string()),
+            Reply::First(work) => match work()? {
+                Some(answer) => Ok(answer),
+                None => call(host, tool, args),
+            },
         }
     }
 
@@ -474,6 +493,51 @@ mod tests {
         let shown = call(&mut host, "get_clip", json!({ "clip": clip })).unwrap();
         assert_eq!(shown["transform"]["x"], json!(0.4f32));
         assert!(shown["keyframes"].as_object().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_clip_is_stabilized_once_its_shake_is_known() {
+        let path = std::env::temp_dir().join(format!("cannotcut-steady-{}.mp4", std::process::id()));
+        let film = cannotcut_media::FilmFormat {
+            frames: 1000, width: 320, height: 240, rate: (30, 1), sample_rate: 48_000, bit_rate: 500_000,
+        };
+        let mut writer = cannotcut_media::FilmWriter::create(&path, film).unwrap();
+        (0..60).for_each(|index| writer.write_picture(index).unwrap());
+        writer.finish().unwrap();
+        let mut host = memory();
+        let clip = call(&mut host, "add_media", json!({ "path": path })).unwrap()["clip"].clone();
+        let words = call(&mut host, "add_text", json!({ "text": "Hi", "at": 0, "duration": 30 })).unwrap()["clip"].clone();
+        // The first time there is work to do, and nothing changes until it is done.
+        let first = run(&mut host, "stabilize", &json!({ "clips": [clip] })).unwrap();
+        assert!(matches!(first, Reply::First(_)) && host.history.undo_label() != Some("Stabilize"));
+        let made = call(&mut host, "stabilize", json!({ "clips": [clip, clip], "smoothness": 2 })).unwrap();
+        assert_eq!(made["stabilized"].as_array().unwrap().len(), 1);
+        assert_eq!(made["stabilized"][0]["settings"]["zoom"], 1.0);
+        // From then on it is done at once, and what is not said stays.
+        let again = run(&mut host, "stabilize", &json!({ "clips": [clip], "most_zoom": 1.5 })).unwrap();
+        assert!(matches!(again, Reply::Done(_)));
+        let shown = call(&mut host, "get_clip", json!({ "clip": clip })).unwrap();
+        assert_eq!((&shown["stabilize"]["smoothness"], &shown["stabilize"]["most_zoom"]), (&json!(2.0), &json!(1.5)));
+        let turned = json!({ "clips": [clip], "position": false, "warp": false });
+        let made = call(&mut host, "stabilize", turned).unwrap();
+        let settings = &made["stabilized"][0]["settings"];
+        assert_eq!((&settings["position"], &settings["rotation"], &settings["warp"]), (&json!(false), &json!(true), &json!(false)));
+        assert!(call(&mut host, "stabilize", json!({ "clips": [clip], "rotation": false })).unwrap_err().contains("at least one"));
+        call(&mut host, "stabilize", json!({ "clips": [clip], "off": true })).unwrap();
+        assert!(call(&mut host, "get_clip", json!({ "clip": clip })).unwrap().get("stabilize").is_none());
+        // What was measured is still known.
+        let on = run(&mut host, "stabilize", &json!({ "clips": [clip] })).unwrap();
+        assert!(matches!(on, Reply::Done(_)));
+        for (wrong, why) in [
+            (json!({ "clips": [words] }), "video file"),
+            (json!({ "clips": [clip], "smoothness": 50 }), "smoothness must be"),
+            (json!({ "clips": [clip], "off": true, "hold_still": true }), "goes with nothing"),
+            (json!({ "clips": [999] }), "no clip 999"),
+        ] {
+            let error = call(&mut host, "stabilize", wrong).unwrap_err();
+            assert!(error.contains(why), "{error}");
+        }
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

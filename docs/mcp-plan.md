@@ -160,4 +160,5 @@ one added.
   those means alone. Such a shape goes on top of everything, not right above the main track, or it
   would hide no text or overlay.
 - Also added: `save_frame`, `set_marker`, `get_chapters`, `paste_look`, `match_loudness`,
-  `dip_music`, `get_subtitles`, `replace_words`, `import_captions` and `export_captions`.
+  `dip_music`, `get_subtitles`, `replace_words`, `import_captions`, `export_captions` and
+  `stabilize`.

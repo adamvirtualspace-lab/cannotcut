@@ -24,8 +24,8 @@ use std::time::{Duration, Instant};
 
 use cannotcut_audio::{Mixer, frame_to_sample};
 use cannotcut_media::timing::{self, Work, timed};
-use cannotcut_media::{CHANNELS, give_way, ClipReader, FilmFormat, FilmPicture, FilmWriter, fit, picture_size};
-use cannotcut_timeline::{HideWay, Affine, ClipId, Drawn, Framing, Grade, Shot, Timeline, Title, shadow_offset};
+use cannotcut_media::{CHANNELS, give_way, ClipReader, FilmFormat, FilmPicture, FilmWriter, Held, fit, picture_size};
+use cannotcut_timeline::{BENT, HideWay, Affine, ClipId, Drawn, Framing, Grade, Shot, Timeline, Title, shadow_offset};
 
 const SAMPLE_RATE: u32 = 48_000;
 /// Sound is mixed this many samples at a time.
@@ -339,7 +339,10 @@ fn larger_than_fitted(framing: &Framing, film: (u32, u32), source: (u32, u32)) -
     let across = (across_x * width).hypot(across_y * height) / fitted.0 as f32;
     let up = (up_x * width).hypot(up_y * height) / fitted.1 as f32;
     // Held steady it is enlarged inside its own edges too.
-    let steady = framing.2.steadied().map_or(1.0, |[a, b, c, d, ..]| 1.0 / (a * d - b * c).abs().sqrt().max(0.1));
+    let steady = framing.2.steadied().map_or(1.0, |read| {
+        let [a, b, c, d, ..] = read.turned;
+        1.0 / (a * d - b * c).abs().sqrt().max(0.1)
+    });
     let seen = (across.max(up) * steady * 4.0 - 0.01).ceil() / 4.0;
     if seen <= 1.0 || source.0 <= fitted.0 {
         return None;
@@ -628,7 +631,7 @@ fn grade_shots(tables: &mut GradeTables, shots: &[Shot], ready: &mut ReadyShots)
         if grade.is_neutral() {
             continue;
         }
-        let seen_at = shot.framing.2.steadied().and_then(|steady| Affine(steady).inverse());
+        let seen_at = shot.framing.2.steadied().and_then(|steady| Affine(steady.turned).inverse());
         timed(Work::Grade, || {
             let only_colors = grade.blur_radius(area[3]) < 0.5 && grade.sharpen <= 0.0 && grade.vignette <= 0.0;
             let table = if only_colors { tables.of(grade) } else { None };
@@ -815,7 +818,12 @@ impl<'a> Composer<'a> {
                     timed(Work::Style, || paint_style(picture, &shot.framing.2, &shape, opacity, shown, pixel, true));
                 }
                 timed(Work::Lay, || match shot.framing.2.steadied() {
-                    Some(steady) => picture.lay_steady_over(layer, area, corners, opacity, shown, wash, steady),
+                    Some(steady) => {
+                        let bent = steady.bent();
+                        let bent = bent.as_deref().map(|places| (places, BENT.0, BENT.1));
+                        let held = Held { turned: steady.turned, bent };
+                        picture.lay_steady_over(layer, area, corners, opacity, shown, wash, held);
+                    }
                     None => picture.lay_over(layer, area, corners, opacity, shown, wash),
                 });
                 if styled {

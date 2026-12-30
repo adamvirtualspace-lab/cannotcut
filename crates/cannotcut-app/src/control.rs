@@ -167,11 +167,36 @@ impl App {
                     let _ = request.reply.send(Err(error.to_string()));
                 }
             }
+            Ok(Reply::First(work)) => {
+                let project = self.nest_step;
+                return crate::sound_tab::off_thread(work, move |done| match done {
+                    Ok(None) => Message::ControlAgain(project, request.clone()),
+                    Ok(Some(answer)) => {
+                        let _ = request.reply.send(Ok(answer));
+                        Message::Ignored
+                    }
+                    Err(error) => {
+                        let _ = request.reply.send(Err(error));
+                        Message::Ignored
+                    }
+                });
+            }
             Err(error) => {
                 let _ = request.reply.send(Err(error));
             }
         }
         Task::batch(tasks)
+    }
+
+    /// Carries out a request whose work beforehand is done, unless its clips' numbers mean
+    /// others by now: those of another project.
+    pub(crate) fn control_again(&mut self, project: u64, request: Request) -> Task<Message> {
+        if project == self.nest_step {
+            return self.control(request);
+        }
+        let error = "another project was opened in cannotcut meanwhile: nothing was changed".to_string();
+        let _ = request.reply.send(Err(error));
+        Task::none()
     }
 }
 

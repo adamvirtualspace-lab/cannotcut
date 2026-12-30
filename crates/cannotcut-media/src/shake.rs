@@ -1,6 +1,7 @@
 //! How a camera shook: what moved from each frame of a clip to the next, all of the picture
 //! together. Corners all over a small copy of a frame are looked for in the next one, and the one
-//! movement most of them agree on is the camera's; what moves by itself is outvoted.
+//! movement most of them agree on is the camera's; what moves by itself is outvoted. What the
+//! corners in each part of the picture do besides is how it bent.
 
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -26,18 +27,27 @@ pub struct Measured {
     /// picture, how far it turned anticlockwise, in radians, and the logarithm of how much it
     /// grew, both about the middle.
     pub moves: Vec<[f32; 4]>,
+    /// How far each of some places moved besides, across and up, in heights of the picture: row
+    /// by row from the top left, the picture's corners included.
+    pub bends: Vec<Vec<[f32; 2]>>,
 }
 
 /// Measures the frames `frames` of the clip at `path`. `told` is told how far it is, 0 to 1, and
 /// says whether to go on; None when it did not.
-pub fn measure_shake(path: &Path, frames: RangeInclusive<i64>, told: &dyn Fn(f32) -> bool) -> Result<Option<Measured>, Error> {
+/// Bending is measured at `places`, across and down.
+pub fn measure_shake(
+    path: &Path,
+    frames: RangeInclusive<i64>,
+    places: (usize, usize),
+    told: &dyn Fn(f32) -> bool,
+) -> Result<Option<Measured>, Error> {
     let mut reader = ClipReader::open(path, true)?;
     let size = reader.size();
     let (width, height) = crate::fit(size.0, size.1, SIDE, SIDE);
     let mut picture = FilmPicture::blank(width, height);
     let count = (frames.end() - frames.start() + 1).max(1) as f32;
     let mut before: Option<Vec<Level>> = None;
-    let mut moves = Vec::new();
+    let (mut moves, mut bends) = (Vec::new(), Vec::new());
     for frame in frames.clone() {
         if !told((frame - frames.start()) as f32 / count) {
             return Ok(None);
@@ -47,11 +57,13 @@ pub fn measure_shake(path: &Path, frames: RangeInclusive<i64>, told: &dyn Fn(f32
         }
         let now = pyramid(picture.luma());
         if let Some(before) = &before {
-            moves.push(movement(before, &now));
+            let (by, bend) = movement(before, &now, places);
+            moves.push(by);
+            bends.push(bend);
         }
         before = Some(now);
     }
-    Ok(Some(Measured { size, moves }))
+    Ok(Some(Measured { size, moves, bends }))
 }
 
 /// A picture's brightness, row by row.
@@ -244,10 +256,42 @@ fn fitted<'a>(pairs: impl Iterator<Item = &'a [[f32; 2]; 2]> + Clone) -> Option<
     Some([a, b, to[0] - a * from[0] + b * from[1], to[1] - b * from[0] - a * from[1]])
 }
 
-/// How the whole picture moved from one frame to the next: see [`Measured`]. Not at all where
-/// nothing tells, as from one shot to another.
-fn movement(before: &[Level], now: &[Level]) -> [f32; 4] {
-    const NONE: [f32; 4] = [0.0; 4];
+/// How each of `places` moved besides the whole picture, which moved `by`: what the corners near
+/// it did, less the fewer there are and the further off. In heights of the picture.
+fn bending(pairs: &[[[f32; 2]; 2]], by: Turned, width: f32, height: f32, (across, down): (usize, usize)) -> Vec<[f32; 2]> {
+    /// Corners that did something else altogether, in pixels, are of things moving by themselves.
+    const MOST: f32 = 3.5;
+    /// As much as this part of a corner right there that did nothing.
+    const STAID: f32 = 0.4;
+    let besides: Vec<([f32; 2], [f32; 2], f32)> = pairs
+        .iter()
+        .filter_map(|[from, to]| {
+            let whole = taken(by, *from);
+            let off = [to[0] - whole[0], to[1] - whole[1]];
+            let much = off[0].hypot(off[1]);
+            (much < MOST).then_some((*from, off, 1.0 / (1.0 + much * much)))
+        })
+        .collect();
+    let near = [width / (across - 1) as f32, height / (down - 1) as f32].map(|side| 0.5 * side);
+    let place = |at: usize| {
+        let x = ((at % across) as f32 / (across - 1) as f32 - 0.5) * width;
+        let y = (0.5 - (at / across) as f32 / (down - 1) as f32) * height;
+        let (mut sum, mut weight) = ([0.0; 2], STAID);
+        for (from, off, trust) in &besides {
+            let gone = ((from[0] - x) / near[0]).powi(2) + ((from[1] - y) / near[1]).powi(2);
+            let share = trust * (-gone / 2.0).exp();
+            sum = [sum[0] + off[0] * share, sum[1] + off[1] * share];
+            weight += share;
+        }
+        sum.map(|side| side / weight / height)
+    };
+    (0..across * down).map(place).collect()
+}
+
+/// How the whole picture moved from one frame to the next, and how it bent at `places`: see
+/// [`Measured`]. Not at all where nothing tells, as from one shot to another.
+fn movement(before: &[Level], now: &[Level], places: (usize, usize)) -> ([f32; 4], Vec<[f32; 2]>) {
+    let none = || ([0.0; 4], vec![[0.0; 2]; places.0 * places.1]);
     let (width, height) = (before[0].width as f32, before[0].height as f32);
     // From the middle, y up.
     let centred = |[x, y]: [f32; 2]| [x + 0.5 - width / 2.0, height / 2.0 - y - 0.5];
@@ -256,7 +300,7 @@ fn movement(before: &[Level], now: &[Level]) -> [f32; 4] {
         .filter_map(|from| Some([centred(from), centred(followed(before, now, from)?)]))
         .collect();
     if pairs.len() < 8 {
-        return NONE;
+        return none();
     }
     let agrees = |by: Turned, [from, to]: &[[f32; 2]; 2]| {
         let [x, y] = taken(by, *from);
@@ -282,10 +326,10 @@ fn movement(before: &[Level], now: &[Level]) -> [f32; 4] {
         }
     }
     let (count, Some(mut by)) = best else {
-        return NONE;
+        return none();
     };
     if count < (pairs.len() / 4).max(6) {
-        return NONE;
+        return none();
     }
     for _ in 0..3 {
         if let Some(better) = fitted(pairs.iter().filter(|pair| agrees(by, pair))) {
@@ -296,7 +340,11 @@ fn movement(before: &[Level], now: &[Level]) -> [f32; 4] {
     let made = [x / height, y / height, b.atan2(a), a.hypot(b).ln()];
     // More than any camera does in a frame is a mistake.
     let sound = made[0].abs() < 0.5 && made[1].abs() < 0.5 && made[2].abs() < 0.5 && made[3].abs() < 0.3;
-    if sound && made.iter().all(|value| value.is_finite()) { made } else { NONE }
+    if sound && made.iter().all(|value| value.is_finite()) {
+        (made, bending(&pairs, by, width, height, places))
+    } else {
+        none()
+    }
 }
 
 #[cfg(test)]
@@ -305,13 +353,19 @@ mod tests {
 
     /// A picture of soft blobs, as seen by a camera moved so.
     fn seen(by: [f32; 4], walker: f32) -> Vec<Level> {
+        bent(by, walker, 0.0)
+    }
+
+    /// The same, its upper half pulled to the right by `pull` pixels, more the higher.
+    fn bent(by: [f32; 4], walker: f32, pull: f32) -> Vec<Level> {
         let (width, height) = (480usize, 270usize);
         let [x, y, turn, grow] = by;
         let (sin, cos) = turn.sin_cos();
         let mut values = Vec::with_capacity(width * height);
         for row in 0..height {
             for column in 0..width {
-                let (across, up) = (column as f32 + 0.5 - 240.0 - x * 270.0, 135.0 - row as f32 - 0.5 - y * 270.0);
+                let pulled = pull * (1.0 - row as f32 / 135.0).max(0.0);
+                let (across, up) = (column as f32 + 0.5 - 240.0 - pulled - x * 270.0, 135.0 - row as f32 - 0.5 - y * 270.0);
                 let size = (-grow).exp();
                 let (mut u, v) = (size * (cos * across + sin * up), size * (cos * up - sin * across));
                 // Somebody crossing the picture by themself.
@@ -332,7 +386,7 @@ mod tests {
         let still = seen([0.0; 4], 0.0);
         for by in [[0.0; 4], [0.021, -0.013, 0.0, 0.0], [-0.05, 0.03, 0.02, 0.01], [0.004, 0.002, -0.03, -0.02]] {
             for walker in [0.0, 9.0] {
-                let found = movement(&still, &seen(by, walker));
+                let (found, _) = movement(&still, &seen(by, walker), (6, 4));
                 for (found, by) in found.iter().zip(by) {
                     assert!((found - by).abs() < 0.0008, "{found} for {by}, {walker}");
                 }
@@ -343,7 +397,25 @@ mod tests {
     #[test]
     fn nothing_moves_where_nothing_is_to_be_seen() {
         let blank = || pyramid((vec![40.0; 480 * 270], 480, 270));
-        assert_eq!(movement(&blank(), &blank()), [0.0; 4]);
-        assert_eq!(movement(&seen([0.0; 4], 0.0), &blank()), [0.0; 4]);
+        let none = ([0.0; 4], vec![[0.0; 2]; 24]);
+        assert_eq!(movement(&blank(), &blank(), (6, 4)), none);
+        assert_eq!(movement(&seen([0.0; 4], 0.0), &blank(), (6, 4)), none);
+    }
+
+    #[test]
+    fn a_picture_that_bends_is_told_from_one_that_moves() {
+        let still = seen([0.0; 4], 0.0);
+        let far = |bends: &[[f32; 2]]| bends.iter().flatten().fold(0.0f32, |most, side| most.max(side.abs())) * 270.0;
+        // Moved as a whole, nothing is left over.
+        let (_, straight) = movement(&still, &seen([0.02, -0.01, 0.01, 0.0], 0.0), (6, 4));
+        assert!(far(&straight) < 0.15, "{}", far(&straight));
+        // The top pulled two pixels to the right: with what the whole is taken to have moved, it
+        // comes out so, and the bottom unmoved.
+        let (by, bends) = movement(&still, &bent([0.0; 4], 0.0, 2.0), (6, 4));
+        let whole = |up: f32| (by[0] - by[2] * up) * 270.0;
+        let row = |at: usize| (0..6).map(|column| bends[at * 6 + column][0] * 270.0).sum::<f32>() / 6.0;
+        let (top, bottom) = (whole(0.5) + row(0), whole(-0.5) + row(3));
+        assert!(top > 1.0 && bottom.abs() < 0.4, "{top} {bottom}");
+        assert!(row(0) > 0.2 || (whole(0.5) - 2.0).abs() < 0.3, "{} {}", row(0), whole(0.5));
     }
 }

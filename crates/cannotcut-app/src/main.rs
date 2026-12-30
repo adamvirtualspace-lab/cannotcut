@@ -354,6 +354,8 @@ struct Away {
 enum Message {
     /// A request from another program, such as an AI agent (see `control`).
     Control(control::Request),
+    /// One whose work beforehand is done, asked of the project numbered so.
+    ControlAgain(u64, control::Request),
     /// The selected clip's media's see-through parts seen through, or not.
     TransparencyToggled(bool),
     /// What is typed in one of the number boxes in Details, as it is typed.
@@ -3448,6 +3450,7 @@ impl App {
             }
             Message::Exported(event) => self.export_event(event),
             Message::Control(request) => return self.control(request),
+            Message::ControlAgain(project, request) => return self.control_again(project, request),
             Message::TransparencyToggled(on) => {
                 let edit = self.each_selected("Transparency", |clip, _| Some(Edit::SetTransparency { clip: clip.id, on }));
                 if let Some(edit) = edit {

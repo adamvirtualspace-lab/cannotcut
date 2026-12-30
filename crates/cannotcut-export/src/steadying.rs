@@ -3,7 +3,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
-use cannotcut_timeline::{Clip, Move, Rate, Shake};
+use cannotcut_timeline::{BENDS, Bend, Clip, Move, Rate, Shake};
 
 /// Seconds measured before and after the part a clip shows, so that it can be trimmed longer.
 const SPARE: f64 = 1.0;
@@ -34,7 +34,7 @@ pub fn measured_shake(
     let first = (first - spare).max(0);
     let end = clip.media.available.map_or(i64::MAX, |available| available.duration - 1);
     let last = (last + spare).min(end).max(first);
-    let measured = cannotcut_media::measure_shake(&path, first..=last, told)
+    let measured = cannotcut_media::measure_shake(&path, first..=last, BENDS, told)
         .map_err(|error| format!("{}: {error}", clip.name))?;
     let Some(measured) = measured else {
         return Ok(None);
@@ -44,5 +44,6 @@ pub fn measured_shake(
     }
     let moves: Vec<Move> =
         measured.moves.iter().map(|[x, y, turn, grow]| Move { x: *x, y: *y, turn: *turn, grow: *grow }).collect();
-    Ok(Some(Arc::new(Shake::new(first, &moves, clip.media.rate, measured.size))))
+    let bends: Vec<Bend> = measured.bends.iter().filter_map(|bend| bend.as_slice().try_into().ok()).collect();
+    Ok(Some(Arc::new(Shake::new(first, &moves, &bends, clip.media.rate, measured.size))))
 }

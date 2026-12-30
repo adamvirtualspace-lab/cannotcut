@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 pub use audio::{AudioReader, CHANNELS, Waveform};
 pub use export::{png, 
-    AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, FilmWriter, MediaFacts, fit, picture_size,
+    AUDIO_BIT_RATE, ClipReader, FilmFormat, FilmPicture, Held, FilmWriter, MediaFacts, fit, picture_size,
     probe,
 };
 pub use shake::{Measured, measure_shake};

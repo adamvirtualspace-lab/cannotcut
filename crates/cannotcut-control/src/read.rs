@@ -128,6 +128,9 @@ fn clip_brief(clip: &Clip, start: i64, track: TrackKind) -> Value {
     if clip.transition_in.is_some() {
         has.push("transition");
     }
+    if clip.steady.is_some() {
+        has.push("stabilize");
+    }
     if clip.speed != 1.0 {
         has.push("speed");
     }
@@ -161,6 +164,9 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     value["transform"] = clip.transform.value();
     value["colour"] = clip.grade.value();
     value["style"] = clip.style.value();
+    if let Some(steady) = &clip.steady {
+        value["stabilize"] = crate::steady::described(steady);
+    }
     if let Some(title) = &clip.media.title {
         value["title"] = title.value();
         value["text_animation"] = clip.animation.value();

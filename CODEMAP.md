@@ -68,7 +68,7 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `subtitles.rs` | 446 | Tracks of captions: `subtitle_tracks` (which are), `subtitle_lines`, `find` and `rewrite` over several lines, `read_srt` / `write_srt`, `import`. |
 | `ripple.rs` | 507 | Time out of, or into, every track at once: `Change`, `sped` (pictures played faster in place of a cut), `carried` (words, shapes and music, not cut), `music_tracks`, `Fit`. Behind `Edit::RemoveTime` and `Edit::InsertTime`. |
 | `markers.rs` | 145 | `Marker`, `Timeline::markers` (kept as OTIO markers), `chapters` for YouTube. |
-| `steady.rs` | 395 | A clip's shake taken out: `Shake` (how the camera moved, frame to frame, kept in the project), `Steady` (smoothing, most zoom; `at` a media frame, reaching drawing as `Drawn::steady`). |
+| `steady.rs` | 600 | A clip's shake taken out: `Shake` (how the camera moved and the picture bent, frame to frame, kept in the project), `Steady` with its `Smoothing` (which `Parts`, how smooth, most zoom); `at` a media frame gives a `Read`, reaching drawing as `Drawn::steady`. |
 | `looks.rs` | 118 | `paste_look`: parts (`Part`) of a clip's look for another. |
 | `rest.rs` | 129 | Keeps what a file has that we do not know, to write it back. A new key of ours goes in `known`. |
 | `title.rs` | 339 | `Title` (words, `TitleFont`, size, colour, wrap); with a `Plate` it is a shape instead: a box with a roundness for each corner. `Plate::hides` (`Hide`) has it blur what is under it, or show it in big pixels, instead of its colour. Shapes go wherever text does (drawing, shadows, transitions); the viewer's shader draws them itself (`YuvPicture::shape`, `plate_distance`), a film `draw_plate`; `Edit::SetMedia` changes them. |
@@ -84,7 +84,7 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `spread.rs` | 196 | `spread`: rows of a picture shared between threads, which are kept and shared by all (`Workers`); `give_way`: run below other programs. |
 | `resize.rs` | 124 | `Resizer`: pictures to another size and format (swscale, on several threads). |
 | `timing.rs` | 73 | `timed`, `report`: where an export's time goes, with `CANNOTCUT_EXPORT_TIMES` set. |
-| `shake.rs` | 365 | `measure_shake`: how the camera moved, from corners followed from frame to frame. |
+| `shake.rs` | 421 | `measure_shake`: how the camera moved, from corners followed from frame to frame, and how the picture bent besides (`bending`). |
 | `audio.rs` | 417 | `AudioReader` (stereo f32 at any rate, from any sample), `Waveform` (peaks for drawing). |
 | `export.rs` | 2070 | `probe` → `MediaFacts` (what a file holds; works for sound alone), `picture_size`, `ClipReader` (full-size sequential decode), `FilmPicture` (`lay_over`, `adjust`, `recolor`, `paint`, `hide` for shapes that blur), `png`, `FilmWriter` (H.264 + AAC in MP4). |
 
@@ -126,6 +126,7 @@ seeking), `frame_dump`, `memory_probe`, `waveform_time`.
 | `control/batch.rs` | 165 | `batch`: steps tried on a `Draft` first, then one `Edit::Many`; `"$1"` is what step 1 made. |
 | `control/captions.rs` | 112 | Tools for captions and `.srt` files. |
 | `control/sound.rs` | 138 | Tools that listen: `measure_sound`, `match_loudness`, `find_silences`, `dip_music`. |
+| `control/steady.rs` | 255 | `stabilize`: measures on a thread that outlasts the request, keeps what it found (`JOBS`). |
 | `control/read.rs` | 418 | Tools that look: `get_project`, `get_clip`, `list_options`, `media_info`. |
 | `control/args.rs` | 117 | `Args`: arguments with clear errors. |
 | `control/link.rs` | 132 | `Contact` (port and token of a running editor), `settings_folder`. |
@@ -134,7 +135,7 @@ seeking), `frame_dump`, `memory_probe`, `waveform_time`.
 | `mcp/files.rs` | 216 | `FileHost`: edits a project file, saving after each change. |
 
 A new tool needs an entry in `tools.rs` and a branch in `change.rs` or `read.rs`; one that makes
-one edit also goes in `EDITS`, so `batch` takes it. Slow work is given back as `Reply::Work`.
+one edit also goes in `EDITS`, so `batch` takes it. Slow work is given back as `Reply::Work`; work before a change as `Reply::First`, after which the request is carried out again.
 
 ## cannotcut-app/src
 

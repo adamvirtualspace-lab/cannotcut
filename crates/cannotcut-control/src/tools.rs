@@ -308,6 +308,21 @@ fn build() -> Value {
             }),
             &["clip"],
         ),
+        tool(
+            "stabilize",
+            "Takes the shake out of handheld video clips, enlarging the picture a little to hide its moving edges. How the camera moved is measured first, about a second for each second of 4K; when that takes longer than 45 seconds the answer says \"measuring\" and nothing has changed yet: call again with the same arguments. Afterwards settings change at once. What is left out stays as it is on a clip already stabilized. Not for a batch.",
+            json!({
+                "clips": json!({ "type": "array", "items": { "type": "integer" }, "description": "The clips' numbers, such as [3, 7]" }),
+                "position": flag("Smooth moving across and up; true to begin with. Any of position, rotation and warp go together, one at least"),
+                "rotation": flag("Smooth tilting; true to begin with"),
+                "warp": flag("Smooth changes of size, and bend parts of the picture by themselves; true to begin with. Turn it off if things look like jelly"),
+                "smoothness": number("Seconds the camera's movement is smoothed over, 0.1 to 5; 1 to begin with"),
+                "most_zoom": number("How many times the picture is enlarged at most, 1.02 to 2; 1.25 to begin with. Too little leaves some shake"),
+                "hold_still": flag("As if on a tripod, for pictures not meant to move"),
+                "off": flag("Put the shake back"),
+            }),
+            &["clips"],
+        ),
         tool("seek", "Moves the playhead in cannotcut's window.", json!({ "frame": int("The frame to go to") }), &["frame"]),
         tool(
             "play",

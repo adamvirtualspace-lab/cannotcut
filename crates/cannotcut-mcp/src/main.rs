@@ -77,10 +77,17 @@ impl Server {
                 return Err("cannotcut is not open: start it, then try again".to_string());
             }
         }
-        self.files.refresh();
-        match cannotcut_control::run(&mut self.files, tool, args)? {
-            Reply::Done(answer) => Ok(answer),
-            Reply::Work(work) => work(),
+        loop {
+            self.files.refresh();
+            match cannotcut_control::run(&mut self.files, tool, args)? {
+                Reply::Done(answer) => return Ok(answer),
+                Reply::Work(work) => return work(),
+                Reply::First(work) => {
+                    if let Some(answer) = work()? {
+                        return Ok(answer);
+                    }
+                }
+            }
         }
     }
 }

@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use cannotcut_export::{can_steady, measured_shake, shown_frames};
-use cannotcut_timeline::{Clip, Shake, Steady};
+use cannotcut_timeline::{Clip, Parts, Shake, Smoothing, Steady};
 use iced::widget::{column, slider};
 
 use super::*;
@@ -44,7 +44,26 @@ pub enum SteadyAction {
     Smooth(f32),
     Most(f32),
     StillToggled,
+    PartToggled(Part),
     Released,
+}
+
+/// A movement that can be smoothed or left: see [`Parts`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Part {
+    Position,
+    Rotation,
+    Warp,
+}
+
+impl Part {
+    fn of(self, parts: &mut Parts) -> &mut bool {
+        match self {
+            Self::Position => &mut parts.position,
+            Self::Rotation => &mut parts.rotation,
+            Self::Warp => &mut parts.warp,
+        }
+    }
 }
 
 impl From<SteadyAction> for Message {
@@ -59,10 +78,13 @@ impl App {
         clip.media.file(self.project_folder.as_deref()).map(|path| file_key(&path))
     }
 
-    /// Whether the clip shows parts of its media that were not measured, as after trimming it.
+    /// Whether the clip shows parts of its media that were not measured, as after trimming it; or
+    /// is to be warped and was measured before that could be.
     fn is_past_measured(&self, clip: &Clip) -> bool {
         let (first, last) = shown_frames(clip, self.history.timeline().rate());
-        clip.steady.as_ref().is_some_and(|steady| !steady.shake().covers(first, last))
+        clip.steady.as_ref().is_some_and(|steady| {
+            !steady.shake().covers(first, last) || (steady.set().parts.warp && !steady.shake().has_bends())
+        })
     }
 
     /// Turns it on for the clips selected: at once for those whose shake is known, after
@@ -83,7 +105,9 @@ impl App {
                 continue;
             };
             let (first, last) = shown_frames(clip, rate);
-            let kept = self.steady_tab.kept.iter().rev().find(|(of, shake)| *of == key && shake.covers(first, last));
+            let kept = self.steady_tab.kept.iter().rev().find(|(of, shake)| {
+                *of == key && shake.covers(first, last) && shake.has_bends()
+            });
             match kept {
                 Some((_, shake)) => known.push((*id, key, shake.clone())),
                 None => unknown.push((clip.clone(), key)),
@@ -130,10 +154,8 @@ impl App {
             if let Some((_, clip, _)) = timeline.clip(id)
                 && self.steady_key(clip).as_ref() == Some(&key)
             {
-                let steady = match &clip.steady {
-                    Some(now) => Steady::new(shake.clone(), now.smooth(), now.most(), now.still()),
-                    None => Steady::new(shake.clone(), Steady::USUAL_SMOOTH, Steady::USUAL_MOST, false),
-                };
+                let set = clip.steady.as_ref().map_or(Smoothing::USUAL, Steady::set);
+                let steady = Steady::new(shake.clone(), set);
                 edits.push(Edit::SetSteady { clip: id, steady: Some(steady) });
             }
             self.steady_tab.kept.retain(|(of, kept)| *of != key || *kept != shake);
@@ -148,9 +170,10 @@ impl App {
     }
 
     /// Changes how the shake is taken out of each clip selected, where it is.
-    fn steady_changed(&self, change: impl Fn(&Steady) -> Steady) -> Option<Edit> {
+    fn steady_changed(&self, change: impl Fn(Smoothing) -> Smoothing) -> Option<Edit> {
         self.each_selected("Stabilize", |clip, _| {
-            let steady = Some(change(clip.steady.as_ref()?));
+            let steady = clip.steady.as_ref()?;
+            let steady = Some(steady.with(change(steady.set())));
             Some(Edit::SetSteady { clip: clip.id, steady })
         })
     }
@@ -205,18 +228,35 @@ impl App {
                 }
             }
             SteadyAction::Smooth(smooth) => {
-                let edit = self.steady_changed(|now| now.with(smooth, now.most(), now.still()));
+                let edit = self.steady_changed(|now| Smoothing { smooth, ..now });
                 self.drag_steady(edit);
             }
             SteadyAction::Most(most) => {
-                let edit = self.steady_changed(|now| now.with(now.smooth(), most, now.still()));
+                let edit = self.steady_changed(|now| Smoothing { most, ..now });
                 self.drag_steady(edit);
             }
             SteadyAction::StillToggled => {
                 let timeline = self.history.timeline();
                 let lead = self.selected_clip().and_then(|id| timeline.clip(id));
-                let still = lead.and_then(|(_, clip, _)| clip.steady.as_ref()).is_some_and(|steady| !steady.still());
-                if let Some(edit) = self.steady_changed(|now| now.with(now.smooth(), now.most(), still)) {
+                let still = lead.and_then(|(_, clip, _)| clip.steady.as_ref()).is_some_and(|steady| !steady.set().still);
+                if let Some(edit) = self.steady_changed(|now| Smoothing { still, ..now }) {
+                    return self.edit(&edit);
+                }
+            }
+            SteadyAction::PartToggled(part) => {
+                let timeline = self.history.timeline();
+                let lead = self.selected_clip().and_then(|id| timeline.clip(id));
+                let Some(steady) = lead.and_then(|(_, clip, _)| clip.steady.as_ref()) else {
+                    return Task::none();
+                };
+                let on = !*part.of(&mut steady.set().parts);
+                let edit = self.steady_changed(|now| {
+                    let mut parts = now.parts;
+                    *part.of(&mut parts) = on;
+                    // With none at all it would do nothing: that is what Off is for.
+                    if parts.is_none() { now } else { Smoothing { parts, ..now } }
+                });
+                if let Some(edit) = edit {
                     return self.edit(&edit);
                 }
             }
@@ -259,28 +299,51 @@ impl App {
         let line = |label: &'static str, slider: Element<'static, Message>, value: String| {
             row![dim(label.into()).width(LABEL_WIDTH), slider, small(value).width(VALUE_WIDTH)].spacing(8).align_y(Center)
         };
-        if !steady.still() {
-            let smooth = slider(Steady::SMOOTHS, steady.smooth(), |smooth| SteadyAction::Smooth(smooth).into())
+        let set = steady.set();
+        let part = |part: Part, words: &'static str, about: &'static str| {
+            let on = *part.of(&mut set.parts.clone());
+            let switch = button(small(words.into()))
+                .padding([4, 8])
+                .style(if on { theme::on } else { theme::normal })
+                .on_press(SteadyAction::PartToggled(part).into());
+            hint(switch, about)
+        };
+        rows = rows.push(
+            row![
+                part(Part::Position, "Position", "Smooths moving left, right, up and down"),
+                part(Part::Rotation, "Rotation", "Smooths tilting to one side or the other"),
+                part(Part::Warp, "Warp", "Smooths changes of size, and bends parts of the picture by themselves"),
+            ]
+            .spacing(4)
+            .wrap(),
+        );
+        if !set.still {
+            let smooth = slider(Smoothing::SMOOTHS, set.smooth, |smooth| SteadyAction::Smooth(smooth).into())
                 .step(0.05_f32)
                 .on_release(SteadyAction::Released.into());
-            rows = rows.push(line("Smoothness", smooth.into(), format!("{:.2} s", steady.smooth())));
+            rows = rows.push(line("Smoothness", smooth.into(), format!("{:.2} s", set.smooth)));
         }
-        let most = slider(Steady::MOSTS, steady.most(), |most| SteadyAction::Most(most).into())
+        let most = slider(Smoothing::MOSTS, set.most, |most| SteadyAction::Most(most).into())
             .step(0.01_f32)
             .on_release(SteadyAction::Released.into());
-        rows = rows.push(line("Most zoom", most.into(), format!("{:.0}%", steady.most() * 100.0)));
+        rows = rows.push(line("Most zoom", most.into(), format!("{:.0}%", set.most * 100.0)));
         let still = button(small("Hold still".into()))
             .padding([4, 8])
-            .style(if steady.still() { theme::on } else { theme::normal })
+            .style(if set.still { theme::on } else { theme::normal })
             .on_press(SteadyAction::StillToggled.into());
         rows = rows.push(hint(still, "As if the camera stood on a tripod, for pictures not meant to move"));
         rows = rows.push(dim(format!("Enlarged to {:.0}%.", steady.zoom() * 100.0)));
-        if steady.zoom() >= steady.most() - 0.001 {
+        if steady.wants_zoom() {
             rows = rows.push(dim("Some of the shake stays: more zoom would take out more.".into()));
         }
         if self.is_past_measured(clip) {
             let again = button(small("Measure again".into())).padding([4, 8]).on_press(SteadyAction::On.into());
-            rows = rows.push(dim("The clip now shows a part that was not measured.".into())).push(again);
+            let why = if set.parts.warp && !steady.shake().has_bends() {
+                "This was measured before there was warping."
+            } else {
+                "The clip now shows a part that was not measured."
+            };
+            rows = rows.push(dim(why.into())).push(again);
         }
         Some(rows.into())
     }
