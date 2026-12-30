@@ -217,7 +217,7 @@ const MAX_VOLUME: f32 = 4.0;
 const VOLUME_LABEL_WIDTH: f32 = 44.0;
 const VOLUME_SPACING: f32 = 8.0;
 /// The track buttons left of the timeline panel.
-const TRACK_BUTTONS_WIDTH: f32 = 3.0 * ICON_BUTTON_WIDTH + 2.0 * HEADER_SPACING + 8.0;
+const TRACK_BUTTONS_WIDTH: f32 = 4.0 * ICON_BUTTON_WIDTH + 3.0 * HEADER_SPACING + 8.0;
 /// The column they are in, with the handles that move tracks before them.
 const HEADER_WIDTH: f32 = lane_bar::TRACK_GRIP_WIDTH + TRACK_BUTTONS_WIDTH;
 /// Between the buttons beside a lane.
@@ -504,6 +504,8 @@ enum Message {
     ToggleMute(usize),
     /// Take a track's pictures out of the film, or show them again.
     ToggleHidden(usize),
+    /// A track goes, with everything on it.
+    RemoveTrack(usize),
     /// What is heard of the selected clip's sound.
     VocalsChosen(Vocals),
     /// A track's clips made to keep together, or to go where they are put.
@@ -1479,6 +1481,8 @@ struct Shown {
     /// How much of it there is something in, each way from its middle: the words of a title, a
     /// shape's box, all of any other picture.
     content: [f32; 2],
+    /// The room a title's words are set in, for the box behind them.
+    block: Option<cannotcut_export::Block>,
 }
 
 /// One of the pictures at the playhead: a clip on a video track, or one inside a nested
@@ -2433,7 +2437,7 @@ impl App {
                 reveal: shot.reveal,
                 title: shot.clip.media.title.clone(),
                 pose: shot.pose.clone(),
-                styled: shot.framing.2.is_on(),
+                styled: shot.framing.2.has_edges(),
                 media_frame: shot.media_frame.max(0) as u64,
                 location: self.location(shot),
                 name: shot.clip.name.clone(),
@@ -2701,7 +2705,7 @@ impl App {
                     .media
                     .title
                     .clone()
-                    .map(|title| (title, shot.pose.clone(), shot.framing.2.is_on()));
+                    .map(|title| (title, shot.pose.clone(), shot.framing.2.has_edges()));
                 (placed, words)
             })
             .unzip();
@@ -3704,6 +3708,7 @@ impl App {
                     return self.sound_edit(&Edit::SetMuted { track, muted });
                 }
             }
+            Message::RemoveTrack(index) => return self.edit(&Edit::RemoveTrack { index }),
             Message::ToggleHidden(track) => {
                 let hidden = self.history.timeline().track(track).map(|track| track.is_seen());
                 if let Some(hidden) = hidden {
@@ -4704,6 +4709,7 @@ impl App {
                     hardware: info.hardware,
                     size: info.size,
                     content: [1.0, 1.0],
+                    block: None,
                 };
                 let place = playback.ready.partition_point(|(at, ..)| *at <= frame);
                 playback.ready.insert(place, (frame, key, generation, shown));
@@ -4755,6 +4761,7 @@ impl App {
             hardware: info.hardware,
             size: info.size,
             content: [1.0, 1.0],
+            block: None,
         });
     }
 
@@ -4794,7 +4801,7 @@ impl App {
             .filter_map(|(place, layer)| {
                 let [id] = layer.key.as_slice() else { return None };
                 let shot = shots.iter().find(|shot| shot.key == layer.key).filter(|_| self.selected.contains(id))?;
-                Some((place, shot.clip.media.title.clone()?, shot.pose.clone(), shot.framing.2.is_on()))
+                Some((place, shot.clip.media.title.clone()?, shot.pose.clone(), shot.framing.2.has_edges()))
             })
             .collect();
         if found.is_empty() {
@@ -5342,12 +5349,23 @@ impl App {
         }
     }
 
+    /// How much of a layer's picture there is something in, the box behind its words too.
+    fn content_of(&self, layer: &Layer) -> Option<[f32; 2]> {
+        let shown = layer.shown.as_ref()?;
+        let (width, height) = self.frame_shape();
+        let aspect = width as f32 / height.max(1) as f32;
+        let behind = shown.block.and_then(|block| block.backdrop(&layer.framing.2.style.backdrop, aspect));
+        Some(behind.map_or(shown.content, |(plate, _)| {
+            [shown.content[0].max(plate.width), shown.content[1].max(plate.height)]
+        }))
+    }
+
     /// The clip on top at `at`, a point of the frame (-1 to 1 across, y up), as the viewer shows
     /// it at the playhead: a layer inside a nested project is its clip on this timeline.
     fn picture_at(&self, at: [f32; 2]) -> Option<ClipId> {
         self.layers.iter().rev().find_map(|layer| {
             let clip = *layer.key.first()?;
-            let placement = gizmo::part_of(self.layer_placement(layer)?, layer.shown.as_ref()?.content);
+            let placement = gizmo::part_of(self.layer_placement(layer)?, self.content_of(layer)?);
             let [x, y] = gizmo::on_picture(&placement, at)?;
             (x.abs() <= 1.0 && y.abs() <= 1.0).then_some(clip)
         })
@@ -5366,13 +5384,13 @@ impl App {
             .iter()
             .filter(|over| over.key.first() != Some(&clip.id))
             .filter_map(|over| {
-                Some(gizmo::part_of(self.layer_placement(over)?, over.shown.as_ref()?.content))
+                Some(gizmo::part_of(self.layer_placement(over)?, self.content_of(over)?))
             })
             .collect();
         let frame = self.frame_shape();
         let (picture, content) = if layer.key.len() == 1 {
             let shown = layer.shown.as_ref()?;
-            (shown.size, shown.content)
+            (shown.size, self.content_of(layer)?)
         } else {
             // A nested project is placed whole, as a picture the shape of the frame.
             (frame, [1.0, 1.0])
@@ -5427,6 +5445,10 @@ impl App {
         for layer in &self.layers {
             match layer.shown.as_ref().map(|shown| &shown.picture) {
                 Some(Displayed::Yuv(picture)) => {
+                    if let Some(block) = layer.shown.as_ref().and_then(|shown| shown.block) {
+                        let (framing, frame) = (&layer.framing, self.frame_shape());
+                        layers.extend(viewer::backdrop_layer(&block, picture.size(), frame, framing, layer.reveal));
+                    }
                     layers.push((picture.clone(), layer.framing.clone(), layer.reveal));
                 }
                 Some(Displayed::Image(_)) => return None,
@@ -5578,7 +5600,8 @@ impl App {
     fn title_shown(&mut self, title: &Title, pose: Option<&cannotcut_timeline::Pose>, styled: bool) -> Shown {
         let shown = self.title_drawn(title, pose, styled);
         let content = self.title_content(title, shown.size);
-        Shown { content, ..shown }
+        let block = cannotcut_export::Block::of(title, shown.size, pose);
+        Shown { content, block, ..shown }
     }
 
     /// [`title_shown`](Self::title_shown), but for how much of it the words take up.
@@ -5606,6 +5629,7 @@ impl App {
                 exact: true,
                 hardware: false,
                 content: [1.0, 1.0],
+                block: None,
             };
         }
         // The same words in another colour are drawn already.
@@ -5645,6 +5669,7 @@ impl App {
                 exact: true,
                 hardware: false,
                 content: [1.0, 1.0],
+                block: None,
             };
         }
         let near = self.titles.iter().position(|(drawn, drawn_size, _)| recolored(drawn) && *drawn_size == size);
@@ -5690,6 +5715,7 @@ impl App {
             exact: true,
             hardware: false,
             content: [1.0, 1.0],
+            block: None,
         }
     }
 
@@ -7095,6 +7121,7 @@ impl App {
             container(hint(add, about)).center_x(TRACK_BUTTONS_WIDTH).center_y(NEW_TRACK_HEIGHT)
         };
         let tracks = self.preview.as_ref().map_or(self.history.timeline(), |preview| &preview.timeline).tracks();
+        let tracks_there = tracks.len();
         // The top of the stack is the top lane.
         let buttons = tracks.enumerate().rev().map(|(index, track)| {
             let (magnet_style, magnet_ink, magnet_about): (
@@ -7140,8 +7167,17 @@ impl App {
             } else {
                 iced::widget::space().width(ICON_BUTTON_WIDTH).into()
             };
+            // The last one stays: there would be nowhere to put anything.
+            let remove = icon_button(Icon::Delete, theme::TEXT_DIM)
+                .on_press_maybe((tracks_there > 1).then_some(Message::RemoveTrack(index)))
+                .style(theme::quiet_danger);
+            let remove_about = if tracks_there > 1 {
+                "Delete the track and everything on it"
+            } else {
+                "The only track cannot be deleted"
+            };
             let buttons = container(
-                row![hint(magnet, magnet_about), hint(toggle, about), eye]
+                row![hint(magnet, magnet_about), hint(toggle, about), eye, hint(remove, remove_about)]
                     .spacing(HEADER_SPACING)
                     .align_y(Center),
             )

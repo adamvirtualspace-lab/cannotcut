@@ -455,6 +455,14 @@ pub fn danger(_: &Theme, status: button::Status) -> button::Style {
     shaded(DANGER, ON_DANGER, status)
 }
 
+/// [`quiet`] until the pointer is over it: one that takes something away, among other buttons.
+pub fn quiet_danger(theme: &Theme, status: button::Status) -> button::Style {
+    match status {
+        button::Status::Hovered | button::Status::Pressed => danger(theme, status),
+        _ => quiet(theme, status),
+    }
+}
+
 /// A switch that is on: Selecting, a muted track.
 pub fn on(_: &Theme, status: button::Status) -> button::Style {
     shaded(accent(), on_accent(), status)

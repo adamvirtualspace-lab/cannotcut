@@ -208,7 +208,7 @@ impl Framing {
     }
 
     pub fn is_identity(&self) -> bool {
-        self.0.iter().all(Transform::is_identity) && self.1.is_neutral() && !self.2.is_on()
+        self.0.iter().all(Transform::is_identity) && self.1.is_neutral() && !self.2.style.is_on()
     }
 
     /// The picture's own clip's transform.

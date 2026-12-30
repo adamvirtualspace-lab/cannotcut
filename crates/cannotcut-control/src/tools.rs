@@ -488,13 +488,14 @@ fn build() -> Value {
         ),
         tool(
             "set_style",
-            "Gives a clip (or text) a drop shadow, outline, inner line or inner shadow. Give only what changes in each part; a part given is turned on unless \"on\": false. Parts: shadow and inner_shadow {on, color [r,g,b], opacity, distance, radius, blur, angle, aim}, outline and inner_line {on, color, opacity, width}. Distances are shares of the frame's height (0.02 is small); aim \"light\" follows the project's light angle, \"own\" uses angle, {\"clip\": n} copies clip n's direction.",
+            "Gives a clip (or text) a drop shadow, outline, inner line or inner shadow, and text a backdrop: a box behind the words that fits itself to them, so no shape has to be made for it. Give only what changes in each part; a part given is turned on unless \"on\": false. Parts: shadow and inner_shadow {on, color [r,g,b], opacity, distance, radius, blur, angle, aim}, outline and inner_line {on, color, opacity, width}, backdrop {on, color, opacity, side, top, round} with side and top in heights of a line. Distances are shares of the frame's height (0.02 is small); aim \"light\" follows the project's light angle, \"own\" uses angle, {\"clip\": n} copies clip n's direction.",
             json!({
                 "clip": clip(),
                 "shadow": object("Drop shadow"),
                 "outline": object("Line round the outside"),
                 "inner_line": object("Line just inside the edge"),
                 "inner_shadow": object("Shadow inside the edge"),
+                "backdrop": object("Box behind the words of a text clip"),
                 "reset": flag("Start from none"),
             }),
             &["clip"],

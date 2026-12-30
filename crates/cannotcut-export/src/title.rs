@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
-use cannotcut_timeline::{Pose, Title, UnitLook};
+use cannotcut_timeline::{Backdrop, Plate, Pose, Title, UnitLook};
 
 use crate::fonts::{fallback, title_face, unseen};
 
@@ -69,6 +69,63 @@ pub fn title_content(title: &Title, size: (u32, u32)) -> [f32; 2] {
     ]
 }
 
+/// The room a title's words are set in, by the lines they fill rather than the letters there
+/// are, so that lines of the same size have backdrops as high. It is in the middle of the frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Block {
+    /// Its size, as shares of the frame's width and height.
+    pub width: f32,
+    pub height: f32,
+    /// How high one line is, as a share of the frame's height.
+    pub line: f32,
+    /// How much of the words is seen, by their animators.
+    pub seen: f32,
+}
+
+impl Block {
+    /// That of `title` on a picture of `size`, as `pose` has it; None when there are no words.
+    pub fn of(title: &Title, size: (u32, u32), pose: Option<&Pose>) -> Option<Self> {
+        if title.plate.is_some() || title.text.trim().is_empty() {
+            return None;
+        }
+        let (width, height) = (size.0.max(1) as f32, size.1.max(1) as f32);
+        let px = PxScale::from(title.size * height);
+        let mut faces = vec![(None, title_face(&title.font))];
+        let rows = set_rows(title, &mut faces, width, px);
+        let widest = rows.iter().map(|row| row_length(row)).fold(0.0, f32::max);
+        let primary = faces[0].1.as_scaled(px);
+        let block = (primary.height() + primary.line_gap()) * rows.len() as f32 - primary.line_gap();
+        Some(Self {
+            width: widest / width,
+            height: block / height,
+            line: primary.height() / height,
+            seen: pose.map_or(1.0, Pose::most_seen),
+        })
+    }
+
+    /// The box `backdrop` puts behind it in a frame `aspect` times as wide as high, and how
+    /// opaque that is; None when nothing of it is seen.
+    pub fn backdrop(&self, backdrop: &Backdrop, aspect: f32) -> Option<(Plate, f32)> {
+        let opacity = backdrop.opacity * self.seen;
+        if !backdrop.on || opacity <= 0.0 {
+            return None;
+        }
+        let (side, top) = (2.0 * backdrop.side * self.line, 2.0 * backdrop.top * self.line);
+        let mut plate = Plate {
+            width: self.width + side / aspect,
+            height: self.height + top,
+            round: [0.0; 4],
+            hides: None,
+        }
+        .within();
+        // As round as one line's would be, however many there are.
+        let radius = backdrop.round * (self.line + top) / 2.0;
+        let most = (plate.width * aspect).min(plate.height) / 2.0;
+        plate.round = [(radius / most).min(1.0); 4];
+        Some((plate, opacity))
+    }
+}
+
 /// A shape's cover, from its distances: its edge is a pixel wide.
 fn draw_plate(title: &Title, width: usize, height: usize) -> Vec<f32> {
     let mut cover = title_distances(title, &[], width, height);
@@ -88,26 +145,20 @@ struct Laid {
     baseline: f32,
 }
 
-/// Draws `title` as [`draw_title`] does, each of its characters placed as `pose` has its units
-/// at the moment: moved, scaled and turned about the middle of its unit, faded and blurred.
-pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) -> TitlePicture {
-    let width = (size.0 & !1).max(2);
-    let height = (size.1 & !1).max(2);
-    if title.plate.is_some() {
-        let cover = draw_plate(title, width as usize, height as usize);
-        return colored(title, width, height, &cover);
-    }
-    let mut cover = vec![0.0f32; width as usize * height as usize];
-    // The title's face first; then, as characters it lacks come up, faces that have them.
-    let mut faces: Vec<(Option<fontdb::ID>, FontArc)> = vec![(None, title_face(&title.font))];
-    let px = PxScale::from(title.size * height as f32);
-    // The lines are spaced as the title's own face spaces them.
-    let primary = faces[0].1.clone();
-    let scaled = primary.as_scaled(px);
-    let line_height = scaled.height() + scaled.line_gap();
-    let widest = title.wrap.map(|wrap| wrap * width as f32);
-    // Laid out once to measure, each row from 0; then where they go.
-    let mut rows: Vec<Vec<(usize, usize, GlyphId, f32, f32)>> = Vec::new();
+/// A line of a title: which character of the text each glyph is, which of the faces it is from,
+/// and where across it starts and ends.
+type Row = Vec<(usize, usize, GlyphId, f32, f32)>;
+
+fn row_length(row: &Row) -> f32 {
+    let start = row.first().map_or(0.0, |(.., start, _)| *start);
+    row.last().map_or(0.0, |(.., end)| *end) - start
+}
+
+/// The lines of `title` on a picture `width` pixels wide, wrapped, each from wherever it starts.
+/// Faces for characters the title's own lacks are added to `faces`.
+fn set_rows(title: &Title, faces: &mut Vec<(Option<fontdb::ID>, FontArc)>, width: f32, px: PxScale) -> Vec<Row> {
+    let widest = title.wrap.map(|wrap| wrap * width);
+    let mut rows: Vec<Row> = Vec::new();
     let mut character = 0;
     for line in title.text.split('\n') {
         let mut glyphs = Vec::new();
@@ -116,7 +167,7 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         let mut previous: Option<(usize, GlyphId)> = None;
         for letter in line.chars() {
             if letter != '\r' {
-                let (face, id) = glyph_for(&mut faces, letter);
+                let (face, id) = glyph_for(faces, letter);
                 let font = faces[face].1.as_scaled(px);
                 if let Some((before, previous)) = previous
                     && before == face
@@ -141,13 +192,33 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
             }
         }
     }
+    rows
+}
+
+/// Draws `title` as [`draw_title`] does, each of its characters placed as `pose` has its units
+/// at the moment: moved, scaled and turned about the middle of its unit, faded and blurred.
+pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) -> TitlePicture {
+    let width = (size.0 & !1).max(2);
+    let height = (size.1 & !1).max(2);
+    if title.plate.is_some() {
+        let cover = draw_plate(title, width as usize, height as usize);
+        return colored(title, width, height, &cover);
+    }
+    let mut cover = vec![0.0f32; width as usize * height as usize];
+    // The title's face first; then, as characters it lacks come up, faces that have them.
+    let mut faces: Vec<(Option<fontdb::ID>, FontArc)> = vec![(None, title_face(&title.font))];
+    let px = PxScale::from(title.size * height as f32);
+    // The lines are spaced as the title's own face spaces them.
+    let primary = faces[0].1.clone();
+    let scaled = primary.as_scaled(px);
+    let line_height = scaled.height() + scaled.line_gap();
+    let rows = set_rows(title, &mut faces, width as f32, px);
     let block = line_height * rows.len() as f32 - scaled.line_gap();
     let mut baseline = (height as f32 - block) / 2.0 + scaled.ascent();
     let mut laid = Vec::new();
     for row in rows {
         let start = row.first().map_or(0.0, |(.., start, _)| *start);
-        let end = row.last().map_or(0.0, |(.., end)| *end);
-        let left = (width as f32 - (end - start)) / 2.0 - start;
+        let left = (width as f32 - row_length(&row)) / 2.0 - start;
         laid.extend(row.into_iter().map(|(character, face, id, x, _)| Laid {
             character,
             face,
@@ -508,6 +579,46 @@ pub fn to_yuv([red, green, blue]: [u8; 3]) -> (u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_backdrop_fits_the_words_and_is_as_high_for_each_line() {
+        let size = (1920, 1080);
+        let aspect = 1920.0 / 1080.0;
+        let set = Backdrop { on: true, side: 0.5, top: 0.25, round: 1.0, ..Backdrop::NONE };
+        let block = |text: &str| Block::of(&Title { size: 0.1, ..Title::new(text) }, size, None).unwrap();
+        let plate = |text: &str| block(text).backdrop(&set, aspect).unwrap().0;
+        // As high with letters that hang down as without, and longer for longer words.
+        let (short, long) = (plate("nun"), plate("Klik Export, gypsy"));
+        assert_eq!(short.height, long.height);
+        assert!((short.height - 0.15).abs() < 1e-4, "{}", short.height);
+        assert!(long.width > short.width);
+        assert_eq!(short.round, [1.0; 4]);
+        // The letters are inside it, with the room asked for beside them.
+        let title = Title { size: 0.1, ..Title::new("Klik Export, gypsy") };
+        let [wide, high] = title_content(&title, size);
+        assert!(long.width > wide && long.height > high - 0.03);
+        assert!((long.width - block("Klik Export, gypsy").width - 0.1 / aspect).abs() < 1e-4);
+        // Two lines: higher, its corners no rounder.
+        let two = plate("Klik\nExport");
+        assert!(two.height > short.height + 0.09);
+        assert!((two.round[0] * two.height - short.round[0] * short.height).abs() < 1e-3);
+        // Off, for a shape, or with nothing written, there is none.
+        assert!(block("a").backdrop(&Backdrop { on: false, ..set }, aspect).is_none());
+        assert!(Block::of(&Title::new("  "), size, None).is_none());
+        let plate = Plate { width: 0.2, height: 0.2, round: [0.0; 4], hides: None };
+        assert!(Block::of(&Title::shape(plate), size, None).is_none());
+    }
+
+    #[test]
+    fn a_backdrop_comes_with_the_first_letter() {
+        let mut animation = TextAnimation::NONE;
+        animation.set(Slot::In, Some(Animator { opacity: 0.0, ..Animator::STILL }));
+        let seen = |at: f32| pose("abcd", &animation, at, 10.0).most_seen();
+        assert_eq!(seen(0.0), 0.0);
+        assert_eq!(seen(9.0), 1.0);
+        let (early, later) = (seen(0.05), seen(0.2));
+        assert!(early > 0.0 && early <= later, "{early} {later}");
+    }
 
     #[test]
     fn words_are_drawn_in_the_middle_of_the_frame() {

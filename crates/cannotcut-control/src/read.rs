@@ -279,6 +279,7 @@ pub fn options(topic: &str) -> Result<Value, String> {
                     "outline": "line round the outside: on, color, opacity, width",
                     "inner_line": "line just inside the edge: on, color, opacity, width",
                     "inner_shadow": "shadow cast inwards from the edge: as shadow",
+                    "backdrop": "text clips only: a box behind the words that fits itself to them: on, color, opacity, side and top (the room beside and above them, in heights of a line), round (0 square to 1 round ends)",
                 },
                 "aim": "\"light\" follows the project's light angle (set_light), \"own\" uses the shadow's own angle, {\"clip\": n} falls the way clip n's shadow does",
                 "units": format!("distance (to {MOST_DISTANCE}), radius (to {MOST_RADIUS}), blur (to {}) and width (to {MOST_WIDTH}) are shares of the frame's height", StyleProperty::ShadowBlur.range().1),

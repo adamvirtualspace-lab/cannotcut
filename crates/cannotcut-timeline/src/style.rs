@@ -1,7 +1,7 @@
 //! How a clip's picture is set off from what is under it: a shadow falling from it, a line
 //! round its outside, a line just inside its edge, and a shadow falling inside it. Each follows
 //! the picture's shape: the letters of words, or a picture's own transparency; otherwise its
-//! rectangle, as placed.
+//! rectangle, as placed. Words can have a backdrop too: a box behind all of them.
 //!
 //! Sizes are shares of the frame's height, so a film looks the same at any size. Directions are
 //! the way a shadow falls, in degrees clockwise from straight right on screen: 90 is down.
@@ -52,6 +52,22 @@ pub struct Line {
     pub width: f32,
 }
 
+/// A box behind words, as large as they are and some room round them. Its sizes are shares of
+/// the height of a line, so they suit words of any size. Pictures and shapes have none.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    pub on: bool,
+    pub color: [u8; 3],
+    pub opacity: f32,
+    /// The room left and right of the words.
+    pub side: f32,
+    /// The room above and below them.
+    pub top: f32,
+    /// How round its corners are: at 1, one of a single line has round ends. More lines do not
+    /// make them rounder.
+    pub round: f32,
+}
+
 /// Everything that sets a clip's picture off from what is under it.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Style {
@@ -59,6 +75,7 @@ pub struct Style {
     pub outline: Line,
     pub inner_line: Line,
     pub inner_shadow: Shadow,
+    pub backdrop: Backdrop,
 }
 
 /// The longest a shadow falls, as a share of the frame's height.
@@ -68,6 +85,8 @@ pub const MOST_RADIUS: f32 = 0.2;
 pub const MOST_BLUR: f32 = 0.2;
 /// The widest a line goes.
 pub const MOST_WIDTH: f32 = 0.05;
+/// The most room a backdrop leaves round the words, in heights of a line.
+pub const MOST_ROOM: f32 = 2.0;
 
 impl Shadow {
     /// Off; down and to the right, soft and black when turned on.
@@ -93,6 +112,18 @@ impl Line {
     };
 }
 
+impl Backdrop {
+    /// Off; dark, nearly solid and a little round when turned on.
+    pub const NONE: Backdrop = Backdrop {
+        on: false,
+        color: [16, 20, 30],
+        opacity: 0.85,
+        side: 0.5,
+        top: 0.2,
+        round: 0.35,
+    };
+}
+
 impl Default for Style {
     fn default() -> Self {
         Self::NONE
@@ -112,10 +143,16 @@ impl Style {
             distance: 0.01,
             ..Shadow::NONE
         },
+        backdrop: Backdrop::NONE,
     };
 
     /// Whether any of it is on.
     pub fn is_on(&self) -> bool {
+        self.has_edges() || self.backdrop.on
+    }
+
+    /// Whether any shadow or line is on: what follows the picture's edge.
+    pub fn has_edges(&self) -> bool {
         self.shadow.on || self.outline.on || self.inner_line.on || self.inner_shadow.on
     }
 
@@ -154,6 +191,14 @@ impl Style {
             "outline": line(&self.outline),
             "inner_line": line(&self.inner_line),
             "inner_shadow": shadow(&self.inner_shadow),
+            "backdrop": {
+                "on": self.backdrop.on,
+                "color": self.backdrop.color,
+                "opacity": self.backdrop.opacity,
+                "side": self.backdrop.side,
+                "top": self.backdrop.top,
+                "round": self.backdrop.round,
+            },
         })
     }
 
@@ -211,11 +256,23 @@ impl Style {
                 width: number(value, "width", start.width),
             }
         };
+        let backdrop = value.get("backdrop").map_or(Backdrop::NONE, |value| {
+            let start = Backdrop::NONE;
+            Backdrop {
+                on: on(value),
+                color: color(value, start.color),
+                opacity: number(value, "opacity", start.opacity),
+                side: number(value, "side", start.side),
+                top: number(value, "top", start.top),
+                round: number(value, "round", start.round),
+            }
+        });
         let mut style = Style {
             shadow: shadow(value.get("shadow"), Style::NONE.shadow),
             outline: line(value.get("outline"), Style::NONE.outline),
             inner_line: line(value.get("inner_line"), Style::NONE.inner_line),
             inner_shadow: shadow(value.get("inner_shadow"), Style::NONE.inner_shadow),
+            backdrop,
         };
         for property in StyleProperty::ALL {
             let (low, high) = property.range();
@@ -243,10 +300,14 @@ pub enum StyleProperty {
     InnerShadowRadius,
     InnerShadowBlur,
     InnerShadowAngle,
+    BackdropOpacity,
+    BackdropSide,
+    BackdropTop,
+    BackdropRound,
 }
 
 impl StyleProperty {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 18] = [
         Self::ShadowOpacity,
         Self::ShadowDistance,
         Self::ShadowRadius,
@@ -261,6 +322,10 @@ impl StyleProperty {
         Self::InnerShadowRadius,
         Self::InnerShadowBlur,
         Self::InnerShadowAngle,
+        Self::BackdropOpacity,
+        Self::BackdropSide,
+        Self::BackdropTop,
+        Self::BackdropRound,
     ];
 
     fn field(self, style: &mut Style) -> &mut f32 {
@@ -279,6 +344,10 @@ impl StyleProperty {
             Self::InnerShadowRadius => &mut style.inner_shadow.radius,
             Self::InnerShadowBlur => &mut style.inner_shadow.blur,
             Self::InnerShadowAngle => &mut style.inner_shadow.angle,
+            Self::BackdropOpacity => &mut style.backdrop.opacity,
+            Self::BackdropSide => &mut style.backdrop.side,
+            Self::BackdropTop => &mut style.backdrop.top,
+            Self::BackdropRound => &mut style.backdrop.round,
         }
     }
 
@@ -297,7 +366,10 @@ impl StyleProperty {
             Self::ShadowOpacity
             | Self::OutlineOpacity
             | Self::InnerLineOpacity
-            | Self::InnerShadowOpacity => (0.0, 1.0),
+            | Self::InnerShadowOpacity
+            | Self::BackdropOpacity
+            | Self::BackdropRound => (0.0, 1.0),
+            Self::BackdropSide | Self::BackdropTop => (0.0, MOST_ROOM),
             Self::ShadowDistance | Self::InnerShadowDistance => (0.0, MOST_DISTANCE),
             Self::ShadowRadius | Self::InnerShadowRadius => (0.0, MOST_RADIUS),
             Self::ShadowBlur | Self::InnerShadowBlur => (0.0, MOST_BLUR),
@@ -328,6 +400,10 @@ impl StyleProperty {
             Self::InnerShadowRadius => "inner_shadow_radius",
             Self::InnerShadowBlur => "inner_shadow_blur",
             Self::InnerShadowAngle => "inner_shadow_angle",
+            Self::BackdropOpacity => "backdrop_opacity",
+            Self::BackdropSide => "backdrop_side",
+            Self::BackdropTop => "backdrop_top",
+            Self::BackdropRound => "backdrop_round",
         }
     }
 }
@@ -373,8 +449,9 @@ impl Drawn {
         see_through: true,
     };
 
-    pub fn is_on(&self) -> bool {
-        self.style.is_on()
+    /// Whether it has shadows or lines; a backdrop is a picture of its own, under this one.
+    pub fn has_edges(&self) -> bool {
+        self.style.has_edges()
     }
 }
 
@@ -413,6 +490,7 @@ mod tests {
                 aim: Aim::Own,
                 ..Style::NONE.inner_shadow
             },
+            backdrop: Backdrop { on: true, color: [1, 2, 3], side: 1.25, ..Backdrop::NONE },
             ..Style::NONE
         };
         assert_eq!(Style::from_value(&style.value()), style);
@@ -421,6 +499,10 @@ mod tests {
         // Out of range comes back within it.
         let wild = Style::from_value(&json!({ "outline": { "on": true, "width": 9.0 } }));
         assert_eq!(wild.outline.width, MOST_WIDTH);
+        // A file from before there were backdrops has none.
+        assert_eq!(wild.backdrop, Backdrop::NONE);
+        let boxed = Style { backdrop: style.backdrop, ..Style::NONE };
+        assert!(boxed.is_on() && !boxed.has_edges());
         let mut keys = Keyframes::<StyleProperty>::default();
         keys.put(StyleProperty::ShadowAngle, 10, 90.0);
         keys.put(StyleProperty::ShadowAngle, 20, 0.0);

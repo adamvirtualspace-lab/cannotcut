@@ -738,7 +738,13 @@ fn merge(into: &mut Value, patch: &Map<String, Value>, what: &str) -> Result<(),
     Ok(())
 }
 
-const STYLE_PARTS: [&str; 4] = ["shadow", "outline", "inner_line", "inner_shadow"];
+const STYLE_PARTS: [&str; 5] = ["shadow", "outline", "inner_line", "inner_shadow", "backdrop"];
+
+/// Whether a clip is words, which alone have a backdrop.
+fn need_words(clip: &Clip) -> Result<(), String> {
+    let words = clip.media.title.as_ref().is_some_and(|title| title.plate.is_none());
+    if words { Ok(()) } else { Err("a backdrop is for text clips".to_string()) }
+}
 
 fn set_style(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     let (_, clip, _) = find(timeline, args.clip_id()?)?;
@@ -748,6 +754,9 @@ fn set_style(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     for part in STYLE_PARTS {
         if let Some(patch) = args.object(part)? {
             given = true;
+            if part == "backdrop" {
+                need_words(clip)?;
+            }
             // Asking for a part's look means wanting to see it, unless said otherwise.
             if !patch.contains_key("on") {
                 value[part]["on"] = json!(true);
@@ -760,7 +769,7 @@ fn set_style(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         }
     }
     if !given && !reset {
-        return Err("give shadow, outline, inner_line or inner_shadow (each only what changes), or reset".to_string());
+        return Err("give shadow, outline, inner_line, inner_shadow or backdrop (each only what changes), or reset".to_string());
     }
     let style = Style::from_value(&value);
     let keyed = StyleProperty::ALL
@@ -1025,7 +1034,18 @@ fn key_edit(timeline: &Timeline, args: &Args, put: bool) -> Result<Edit, String>
                     | StyleProperty::ShadowAngle => style.shadow.on = true,
                     StyleProperty::OutlineOpacity | StyleProperty::OutlineWidth => style.outline.on = true,
                     StyleProperty::InnerLineOpacity | StyleProperty::InnerLineWidth => style.inner_line.on = true,
-                    _ => style.inner_shadow.on = true,
+                    StyleProperty::InnerShadowOpacity
+                    | StyleProperty::InnerShadowDistance
+                    | StyleProperty::InnerShadowRadius
+                    | StyleProperty::InnerShadowBlur
+                    | StyleProperty::InnerShadowAngle => style.inner_shadow.on = true,
+                    StyleProperty::BackdropOpacity
+                    | StyleProperty::BackdropSide
+                    | StyleProperty::BackdropTop
+                    | StyleProperty::BackdropRound => {
+                        need_words(clip)?;
+                        style.backdrop.on = true;
+                    }
                 }
             }
             Edit::SetStyle { clip: id, style, keyframes }

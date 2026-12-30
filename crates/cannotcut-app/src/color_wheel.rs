@@ -17,6 +17,7 @@ pub enum Ink {
     Outline,
     InnerLine,
     InnerShadow,
+    Backdrop,
 }
 
 impl Ink {
@@ -28,6 +29,7 @@ impl Ink {
             Self::Outline => Some(&mut style.outline.color),
             Self::InnerLine => Some(&mut style.inner_line.color),
             Self::InnerShadow => Some(&mut style.inner_shadow.color),
+            Self::Backdrop => Some(&mut style.backdrop.color),
         }
     }
 }

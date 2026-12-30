@@ -152,6 +152,7 @@ pub fn content_box(alpha: &[u8], width: usize, height: usize) -> Option<[f32; 4]
 }
 
 /// A picture's shape where it is placed in the frame.
+#[derive(Clone, Copy)]
 pub struct Shape<'a> {
     /// Where the picture goes: from -1 to 1 across it to -1 to 1 across the frame, y up.
     pub placement: Affine,
@@ -199,7 +200,7 @@ impl Shape<'_> {
     }
 
     /// The point of the picture (-1 to 1 across it, y up) placed at `point` of the frame.
-    fn picture_point(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
+    pub fn picture_point(&self, [x, y]: [f32; 2]) -> Option<[f32; 2]> {
         let [a, b, c, d, e, f] = self.placement.0;
         let determinant = a * d - b * c;
         if determinant.abs() < 1e-12 {
@@ -211,7 +212,7 @@ impl Shape<'_> {
 
     /// How long a pixel of the picture is in the frame, in shares of its height: the mean of
     /// its width and height there.
-    fn pixel_share(&self, width: usize, height: usize) -> f32 {
+    pub fn pixel_share(&self, width: usize, height: usize) -> f32 {
         let [a, b, c, d, _, _] = self.placement.0;
         let across = self.metric([a, b]);
         let up = self.metric([c, d]);

@@ -2372,7 +2372,7 @@ impl App {
     }
 
     /// The selected clip's shadows and lines: a drop shadow, an outline, an inner line and an
-    /// inner shadow, each turned on with its colour, and its numbers keyable as the transform's.
+    /// inner shadow, and for words a backdrop, each turned on with its colour, and its numbers keyable as the transform's.
     fn style_controls(&self, clip: &Clip) -> Element<'_, Message> {
         let offset = self.clip_at_playhead().map_or(0, |(_, _, offset)| offset);
         let now = self
@@ -2516,6 +2516,32 @@ impl App {
                 }));
             if inner.aim == Aim::Own {
                 rows = rows.push(line(StyleProperty::InnerShadowAngle, "Direction", degrees(inner.angle)));
+            }
+        }
+
+        if clip.media.title.as_ref().is_some_and(|title| title.plate.is_none()) {
+            rows = rows.push(rule());
+            let backdrop = now.backdrop;
+            rows = rows.push(heading(
+                "Backdrop",
+                switch(backdrop.on, |mut style, on| {
+                    style.backdrop.on = on;
+                    style
+                }),
+            ));
+            if backdrop.on {
+                rows = rows
+                    .push(
+                        ui_text("A box behind the words that fits itself to them. Its space is in heights of a line.")
+                            .size(theme::text_size(DETAIL_TEXT_SIZE))
+                            .font(theme::small_font())
+                            .color(theme::TEXT_DIM),
+                    )
+                    .push(swatches(Ink::Backdrop, backdrop.color))
+                    .push(line(StyleProperty::BackdropOpacity, "Opacity", percent(backdrop.opacity)))
+                    .push(line(StyleProperty::BackdropSide, "Side space", percent(backdrop.side)))
+                    .push(line(StyleProperty::BackdropTop, "Top space", percent(backdrop.top)))
+                    .push(line(StyleProperty::BackdropRound, "Roundness", percent(backdrop.round)));
             }
         }
         scrollable(rows.padding(PANEL_PADDING)).height(Fill).into()

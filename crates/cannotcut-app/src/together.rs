@@ -74,6 +74,8 @@ pub fn with_style(was: &Style, made: &Style, own: Style) -> Style {
     shadow(&was.inner_shadow, &made.inner_shadow, &mut own.inner_shadow);
     line(&was.outline, &made.outline, &mut own.outline);
     line(&was.inner_line, &made.inner_line, &mut own.inner_line);
+    own.backdrop.on = changed(was.backdrop.on, made.backdrop.on, own.backdrop.on);
+    own.backdrop.color = changed(was.backdrop.color, made.backdrop.color, own.backdrop.color);
     own
 }
 
@@ -213,11 +215,14 @@ mod tests {
         let mut made = was;
         made.outline.on = true;
         made.outline.width = 0.02;
+        made.backdrop.on = true;
         let mut own = was;
         own.outline.color = [1, 2, 3];
         own.shadow.on = true;
+        own.backdrop.color = [4, 5, 6];
         let result = with_style(&was, &made, own);
-        assert!(result.outline.on && result.shadow.on);
+        assert!(result.outline.on && result.shadow.on && result.backdrop.on);
+        assert_eq!(result.backdrop.color, [4, 5, 6]);
         assert_eq!((result.outline.color, result.outline.width), ([1, 2, 3], 0.02));
         assert_eq!(with_style(&was, &made, was), made);
     }

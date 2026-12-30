@@ -176,6 +176,26 @@ pub struct Composite {
     pub layers: Vec<(YuvPicture, Framing, Reveal)>,
 }
 
+/// The box behind words set in `block`, as a layer to go under theirs; None when they have none.
+/// Their picture is of `size` and goes where `framing` has it.
+pub fn backdrop_layer(
+    block: &cannotcut_export::Block,
+    size: (u32, u32),
+    frame: (u32, u32),
+    framing: &Framing,
+    reveal: Reveal,
+) -> Option<(YuvPicture, Framing, Reveal)> {
+    let backdrop = &framing.2.style.backdrop;
+    let aspect = frame.0 as f32 / frame.1.max(1) as f32;
+    let (plate, opacity) = block.backdrop(backdrop, aspect)?;
+    let [red, green, blue] = backdrop.color;
+    let color = [red, green, blue, (opacity * 255.0).round() as u8];
+    // Only the words have the shadows and lines.
+    let plain = Drawn { style: cannotcut_timeline::Style::NONE, ..framing.2 };
+    let framing = Framing(framing.0.clone(), framing.1.clone(), plain);
+    Some((YuvPicture::shape(size, color, plate), framing, reveal))
+}
+
 impl<Message> shader::Program<Message> for Composite {
     type State = ();
     type Primitive = Self;
@@ -875,7 +895,7 @@ fn style_uniforms(
     pixel: f32,
 ) -> [f32; 32] {
     let mut uniforms = [0.0; 32];
-    if !drawn.is_on() {
+    if !drawn.has_edges() {
         return uniforms;
     }
     let style = &drawn.style;
@@ -1213,6 +1233,56 @@ mod drawing_tests {
             assert!(sum < 640 * 360, "{way:?}: {sum} off in all");
             // White words are no more than a grey smear.
             assert!((20..190).contains(&most), "{way:?}: {most}");
+        }
+    }
+
+    /// The box behind words is the same on the GPU as in a film, also turned and stretched.
+    #[test]
+    fn a_backdrop_is_drawn_as_in_a_film() {
+        let _alone = crate::alone_on_the_gpu();
+        let instance = wgpu::Instance::default();
+        let Ok(adapter) = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default())) else {
+            eprintln!("no GPU to try it on");
+            return;
+        };
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default())).unwrap();
+        let format = wgpu::TextureFormat::Rgba8Unorm;
+        let mut pipeline = <Pipeline as shader::Pipeline>::new(&device, &queue, format);
+        for (rotation, scale_x) in [(0.0, 1.0), (25.0, 1.3)] {
+            let title = Title { size: 0.1, ..Title::new("Klik Export\nFor Unreal.") };
+            let mut timeline = Timeline::new("t", Rate::new(30, 1));
+            timeline.apply(&Edit::SetCanvas { size: Some(SIZE) }).unwrap();
+            let clip = NewClip::title(title.clone(), 30, Rate::new(30, 1));
+            let place = Edit::Place { track: 0, at: 0, clip, mode: Placement::Overwrite };
+            let clip = timeline.apply(&place).unwrap().unwrap();
+            let mut style = cannotcut_timeline::Style::NONE;
+            style.backdrop.on = true;
+            style.backdrop.color = [40, 160, 220];
+            timeline.apply(&Edit::SetStyle { clip, style, keyframes: Default::default() }).unwrap();
+            let transform = cannotcut_timeline::Transform {
+                rotation, scale_x, y: 0.2, ..cannotcut_timeline::Transform::IDENTITY
+            };
+            timeline.apply(&Edit::SetTransform { clip, transform }).unwrap();
+            let shots = timeline.shots_at(0);
+            let block = cannotcut_export::Block::of(&title, SIZE, None).unwrap();
+            let letters = cannotcut_export::draw_title(&title, SIZE).alpha;
+            let words = YuvPicture::words(SIZE, title.color, letters, None);
+            let framing = shots[0].framing.clone();
+            let layers = vec![
+                backdrop_layer(&block, SIZE, SIZE, &framing, shots[0].reveal).unwrap(),
+                (words, framing, shots[0].reveal),
+            ];
+            let composite = Composite { frame: SIZE, view: FrameView::FIT, layers };
+            let drawn = draw(&composite, &mut pipeline, &device, &queue, format);
+            let (_, _, film) = cannotcut_export::frame_rgb(&timeline, None, 0).unwrap();
+            let (mut far, mut boxed) = (0, 0);
+            for (drawn, film) in drawn.chunks_exact(4).zip(film.chunks_exact(3)) {
+                // Green: chroma, at half the size in a film, tells least there.
+                far += usize::from((i32::from(drawn[1]) - i32::from(film[1])).abs() > 24);
+                boxed += usize::from((100..180).contains(&film[1]));
+            }
+            assert!(boxed > 10_000, "{boxed} pixels of the box");
+            assert!(far < 640 * 360 / 200, "{far} pixels differ, turned {rotation}");
         }
     }
 

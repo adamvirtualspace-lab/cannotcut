@@ -514,6 +514,21 @@ impl Pose {
             .iter()
             .all(|layer| layer.looks.iter().all(|look| *look == UnitLook::REST))
     }
+
+    /// How much is seen of the character most is seen of, 0 to 1: a backdrop shows as much, so
+    /// it is there from the first letter to the last.
+    pub fn most_seen(&self) -> f32 {
+        let characters = self.0.iter().map(|layer| layer.of_character.len()).max().unwrap_or(0);
+        let seen = (0..characters).filter_map(|character| {
+            let mut looks = self.0.iter().filter_map(|layer| {
+                let unit = (*layer.of_character.get(character)?)?;
+                Some(layer.looks.get(unit)?.opacity)
+            });
+            let first = looks.next()?;
+            Some(looks.fold(first, |seen, opacity| seen * opacity))
+        });
+        seen.reduce(f32::max).unwrap_or(1.0).clamp(0.0, 1.0)
+    }
 }
 
 /// Which unit each character of `text` belongs to, and how many units there are. Spaces and

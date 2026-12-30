@@ -10,7 +10,7 @@ mod title;
 pub use choices::{Options, Quality, Resolution};
 pub use fonts::{font_file, installed_font, installed_fonts, warm_fonts};
 pub use shape::{Shape, content_box, signed_distances};
-pub use title::{TitlePicture, draw_posed_title, draw_title, title_content, title_distances, to_yuv};
+pub use title::{Block, TitlePicture, draw_posed_title, draw_title, title_content, title_distances, to_yuv};
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -739,7 +739,15 @@ impl<'a> Composer<'a> {
                 let shown = mask.is_some().then_some(&shown as &(dyn Fn(f32, f32) -> f32 + Sync));
                 let wash = wash.map(|wash| (wash.color, wash.amount));
                 let (width, height) = (film_size.0 as usize, film_size.1 as usize);
-                let styled = shot.framing.2.is_on();
+                let styled = shot.framing.2.has_edges();
+                if shot.framing.2.style.backdrop.on
+                    && let Some(block) = Block::of(title, film_size, shot.pose.as_ref())
+                {
+                    let shape = Shape { placement: Affine(corners), aspect, field: None, content: None };
+                    timed(Work::Style, || {
+                        paint_backdrop(picture, &shot.framing.2.style.backdrop, &block, &shape, opacity, shown, wash);
+                    });
+                }
                 let hides = title.plate.and_then(|plate| plate.hides);
                 let field = (styled || hides.is_some()).then(|| {
                     &*field.get_or_insert_with(|| {
@@ -787,7 +795,7 @@ impl<'a> Composer<'a> {
                 let shown = |x: f32, y: f32| mask.map_or(1.0, |mask| mask.seen([x, y], aspect));
                 let shown = mask.is_some().then_some(&shown as &(dyn Fn(f32, f32) -> f32 + Sync));
                 let wash = wash.map(|wash| (wash.color, wash.amount));
-                let styled = shot.framing.2.is_on();
+                let styled = shot.framing.2.has_edges();
                 let shape = Shape {
                     placement: Affine(corners),
                     aspect,
@@ -809,6 +817,39 @@ impl<'a> Composer<'a> {
 /// Words drawn for the film: what they say, their picture, how much of each pixel they cover,
 /// and once asked for, how far each pixel is from the letters' edge and where the letters lie.
 type DrawnTitle = (Title, FilmPicture, Vec<u8>, Option<(Vec<f32>, Option<[f32; 4]>)>);
+
+/// Paints the box behind words, whose picture is placed as `shape` is, as the viewer draws it: as
+/// a shape in one colour, under everything else of theirs.
+fn paint_backdrop(
+    picture: &mut FilmPicture,
+    backdrop: &cannotcut_timeline::Backdrop,
+    block: &Block,
+    shape: &Shape,
+    seen: f32,
+    shown: Option<&(dyn Fn(f32, f32) -> f32 + Sync)>,
+    wash: Option<([f32; 3], f32)>,
+) {
+    let Some((plate, opacity)) = block.backdrop(backdrop, shape.aspect) else {
+        return;
+    };
+    let (width, height) = picture.size();
+    let (wide, high) = (width as f32, height as f32);
+    let pixel = 1.0 / high.max(1.0);
+    let share = shape.pixel_share(width as usize, height as usize);
+    let mut color = backdrop.color.map(|channel| f32::from(channel) / 255.0);
+    if let Some((to, amount)) = wash {
+        color = std::array::from_fn(|channel| color[channel] + (to[channel] - color[channel]) * amount);
+    }
+    let covers = Shape { content: Some([-plate.width, -plate.height, plate.width, plate.height]), ..*shape };
+    picture.paint(color, covers.bounds(2.0 * pixel), &|x, y| {
+        let Some([across, up]) = shape.picture_point([x, y]) else {
+            return 0.0;
+        };
+        let at = [across * wide / 2.0, -up * high / 2.0];
+        let distance = plate.distance(at, plate.width * wide, plate.height * high) * share;
+        (0.5 - distance / pixel).clamp(0.0, 1.0) * opacity * seen * shown.map_or(1.0, |shown| shown(x, y))
+    });
+}
 
 /// Paints a picture's drop shadow and outline under where it is laid (with `under`), or its
 /// inner shadow and inner line over it, as the viewer's shader draws them. `seen` is how much

@@ -45,7 +45,7 @@ pub use otio::FORMAT;
 pub use nest::{Nested, Projects, Shot, Sound, Swell, frame_to_sample};
 pub use transform::{Affine, Framing, Key, Keyed, Keyframes, Property, Transform, transform_at};
 pub use style::{
-    Aim, Drawn, Line, MOST_DISTANCE, MOST_RADIUS, MOST_WIDTH, Shadow, Style, StyleProperty,
+    Aim, Backdrop, Drawn, Line, MOST_DISTANCE, MOST_RADIUS, MOST_ROOM, MOST_WIDTH, Shadow, Style, StyleProperty,
     shadow_offset,
 };
 pub use title::{Hide, HideWay, Plate, Title, TitleFont};
