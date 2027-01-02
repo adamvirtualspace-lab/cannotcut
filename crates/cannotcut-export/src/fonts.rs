@@ -153,7 +153,7 @@ pub fn installed_font(name: &str) -> Option<&'static str> {
 }
 
 /// The installed face `id`, read in once and kept.
-fn load(id: ID) -> Option<FontArc> {
+pub(crate) fn load(id: ID) -> Option<FontArc> {
     static LOADED: OnceLock<Mutex<HashMap<ID, Option<FontArc>>>> = OnceLock::new();
     let loaded = LOADED.get_or_init(Mutex::default);
     if let Some(font) = loaded.lock().ok()?.get(&id) {
@@ -165,6 +165,31 @@ fn load(id: ID) -> Option<FontArc> {
         .map(FontArc::new);
     loaded.lock().ok()?.insert(id, font.clone());
     font
+}
+
+/// The faces that have emoji in colour, by what they are called on Windows and elsewhere; only
+/// one that keeps them as outlines will do.
+const COLORED: [&str; 3] = ["Segoe UI Emoji", "Noto Color Emoji", "Twemoji Mozilla"];
+
+/// The installed face emoji are drawn from in colour, read in once and kept; None when there is
+/// none.
+pub(crate) fn color_face() -> Option<&'static (ID, rustybuzz::Face<'static>)> {
+    static FACE: OnceLock<Option<(ID, rustybuzz::Face<'static>)>> = OnceLock::new();
+    FACE.get_or_init(|| {
+        let known = |name: &&str| {
+            let named = |face: &&FaceInfo| face.families.iter().any(|(family, _)| family.eq_ignore_ascii_case(name));
+            database().faces().find(named).map(|face| face.id)
+        };
+        COLORED.iter().filter_map(known).find_map(|id| {
+            let (data, index) = database().with_face_data(id, |data, index| {
+                let face = ttf_parser::Face::parse(data, index).ok()?;
+                face.tables().colr.is_some().then(|| (data.to_vec(), index))
+            })??;
+            // As long as the program runs, which it is used for.
+            Some((id, rustybuzz::Face::from_slice(Vec::leak(data), index)?))
+        })
+    })
+    .as_ref()
 }
 
 /// The face file of one of the faces shipped with the editor, which uses them for its own

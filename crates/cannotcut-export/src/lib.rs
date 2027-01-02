@@ -3,6 +3,7 @@
 
 mod awake;
 mod choices;
+mod emoji;
 mod fonts;
 mod shape;
 mod steadying;

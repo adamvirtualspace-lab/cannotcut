@@ -116,6 +116,29 @@ impl YuvPicture {
         }))
     }
 
+    /// Words with emoji among them, in colours of their own.
+    pub fn colored_words(drawn: cannotcut_export::TitlePicture, field: Option<Vec<f32>>) -> Self {
+        let serial = next_serial();
+        Self(Arc::new(Planes {
+            serial,
+            width: drawn.width,
+            height: drawn.height,
+            luma: drawn.luma,
+            chroma: drawn.chroma,
+            alpha: Some(Arc::new(drawn.alpha)),
+            cover: serial,
+            plain: false,
+            field: field.map(Arc::new),
+            plate: None,
+            colors: Colors { matrix: Matrix::Bt709, full_range: false },
+        }))
+    }
+
+    /// Whether it is all in one colour, so that it can be had in another.
+    pub fn is_plain(&self) -> bool {
+        self.0.plain
+    }
+
     /// The same words in another colour, as opaque: next to nothing to draw or upload.
     pub fn recolored(&self, color: [u8; 4]) -> Self {
         let (luma, chroma) = one_color(color);
@@ -1417,6 +1440,21 @@ mod drawing_tests {
                 }
             }
         }
+        // An emoji among them keeps its colours, and the words theirs.
+        let words = cannotcut_export::draw_title(&Title::new("HI \u{2764}\u{FE0F}"), SIZE);
+        if !words.colored {
+            eprintln!("no emoji in colour on this computer");
+            return;
+        }
+        let whites = words.luma.iter().zip(&words.alpha).filter(|(luma, alpha)| **luma == 235 && **alpha == 255).count();
+        let picture = YuvPicture::colored_words(words, None);
+        assert!(!picture.is_plain());
+        let layers = vec![(picture, shot.framing.clone(), shot.reveal)];
+        let drawn = draw(&Composite { frame: SIZE, view: FrameView::FIT, layers }, &mut pipeline, &device, &queue, format);
+        let count = |is: fn(u8, u8, u8) -> bool| drawn.chunks_exact(4).filter(|pixel| is(pixel[0], pixel[1], pixel[2])).count();
+        assert!(count(|red, green, blue| red > 180 && green < 90 && blue < 90) > 200);
+        let white = count(|red, green, blue| red > 245 && green > 245 && blue > 245);
+        assert!(white > 50 && white.abs_diff(whites) < whites / 10, "{white} {whites}");
     }
 
     fn draw(

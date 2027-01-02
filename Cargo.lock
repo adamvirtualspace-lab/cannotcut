@@ -503,10 +503,12 @@ name = "cannotcut-export"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "ab_glyph_rasterizer",
  "cannotcut-audio",
  "cannotcut-media",
  "cannotcut-timeline",
  "fontdb",
+ "rustybuzz",
  "ttf-parser",
 ]
 

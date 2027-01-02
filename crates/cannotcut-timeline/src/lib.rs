@@ -33,7 +33,7 @@ use std::fmt;
 
 pub use animate::{
     Animator, Curve, Field, Order, Pose, PoseLayer, Slot, TEXT_PROPERTIES, TextAnimation,
-    TextProperty, Unit, UnitLook, pose, text_presets, units_of,
+    TextProperty, Unit, UnitLook, is_joined, pose, text_presets, units_of,
 };
 pub use edit::{Edge, Edit, EditError, History, Lifted, NewClip, Placement, most_crossed};
 pub use grade::{

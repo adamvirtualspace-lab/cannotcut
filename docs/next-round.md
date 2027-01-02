@@ -1,6 +1,6 @@
 # Next round for cannotcut
 
-Collected 2 January 2027, while editing Devlog 12. **2 is built** (2 January); the rest waits for "execute".
+Collected 2 January 2027, while editing Devlog 12. **1 and 2 are built** (2 January); the rest waits for "execute".
 
 | # | What | From | Size |
 |---|---|---|---|
@@ -11,9 +11,9 @@ Collected 2 January 2027, while editing Devlog 12. **2 is built** (2 January); t
 | 5 | Subtitles with the spoken word highlighted | Claude | medium |
 | 6 | Photos that come in at a useful length | Claude | small |
 
-Suggested order: ~~2~~, 1, 6, 3, 5, 4.
+Suggested order: ~~2~~, ~~1~~, 6, 3, 5, 4.
 
-## 1. Emoji in colour
+## 1. Emoji in colour (built)
 
 **Now:** an emoji typed in a text clip comes out as a white line drawing. Seen on "2 years later, the
 game is nowhere to be seen 🤣" (0:04 to 0:07).
@@ -28,6 +28,15 @@ one. `ab_glyph` then gives only the glyph's outline, and `colored` fills the who
 - Shadow, outline and animators should work on emoji as on letters.
 - Emoji made of several characters (skin tones, families, flags) need joining into one glyph.
 - Test: a red heart is red in the viewer and in the export, and the words beside it stay white.
+
+**Built differently:**
+- `cannotcut-export/src/emoji.rs` reads the layers with `ttf-parser` and joins characters with `rustybuzz`;
+  both were in the program already. It also draws gradients, which newer emoji fonts have.
+- They are drawn about as high as a line, a little smaller than their font has them.
+- A plain sign such as → or ✓ stays in the title's colour. A heart without the mark that asks for an emoji
+  does too; the Windows emoji panel (Win + .) adds that mark.
+- The emoji are the computer's own, so a film made on Windows 11 has Windows 11's. Windows has no flags: they
+  come out as two letters.
 
 ## 2. Transition out (built)
 

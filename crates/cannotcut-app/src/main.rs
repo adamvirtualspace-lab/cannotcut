@@ -118,6 +118,14 @@ const DIALOG_WIDTH: f32 = 380.0;
 /// How long a transition is when first put in.
 const TRANSITION_SECONDS: f64 = 0.5;
 
+/// A title as drawn, for the viewer: its words' colour is put in there, emoji bring theirs.
+fn words_picture(title: &Title, drawn: cannotcut_export::TitlePicture, field: Option<Vec<f32>>) -> YuvPicture {
+    if drawn.colored {
+        return YuvPicture::colored_words(drawn, field);
+    }
+    YuvPicture::words((drawn.width, drawn.height), title.color, drawn.alpha, field)
+}
+
 /// A clip's way in or out, by the end of it that is at.
 pub(crate) fn way_at(clip: &cannotcut_timeline::Clip, edge: Edge) -> Option<Transition> {
     match edge {
@@ -5716,8 +5724,8 @@ impl App {
             drawn.color[3] == title.color[3] && Title { color: title.color, ..drawn.clone() } == *title
         };
         if let Some(pose) = pose.filter(|pose| !pose.is_rest()) {
-            let kept = self.posed_title.as_ref().filter(|(kept, kept_size, kept_pose, kept_styled, _)| {
-                recolored(kept) && *kept_size == size && kept_pose == pose && *kept_styled == styled
+            let kept = self.posed_title.as_ref().filter(|(kept, kept_size, kept_pose, kept_styled, picture)| {
+                (kept == title || picture.is_plain() && recolored(kept)) && *kept_size == size && kept_pose == pose && *kept_styled == styled
             });
             let picture = match kept {
                 Some((kept, .., picture)) if kept == title => picture.clone(),
@@ -5736,7 +5744,7 @@ impl App {
                             drawn.height as usize,
                         )
                     });
-                    let picture = YuvPicture::words((drawn.width, drawn.height), title.color, drawn.alpha, field);
+                    let picture = words_picture(title, drawn, field);
                     self.posed_title = Some((title.clone(), size, pose.clone(), styled, picture.clone()));
                     picture
                 }
@@ -5751,7 +5759,9 @@ impl App {
                 block: None,
             };
         }
-        let near = self.titles.iter().position(|(drawn, drawn_size, _)| recolored(drawn) && *drawn_size == size);
+        let near = self.titles.iter().position(|(drawn, drawn_size, picture)| {
+            picture.is_plain() && recolored(drawn) && *drawn_size == size
+        });
         let picture = match self
             .titles
             .iter()
@@ -5778,8 +5788,7 @@ impl App {
                     drawn.width as usize,
                     drawn.height as usize,
                 );
-                let picture =
-                    YuvPicture::words((drawn.width, drawn.height), title.color, drawn.alpha, Some(field));
+                let picture = words_picture(title, drawn, Some(field));
                 self.titles.push((title.clone(), size, picture.clone()));
                 if self.titles.len() > DRAWN_TITLES {
                     self.titles.remove(0);

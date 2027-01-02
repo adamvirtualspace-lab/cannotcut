@@ -4,9 +4,10 @@
 use std::ops::Range;
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
-use cannotcut_timeline::{Backdrop, Plate, Pose, Title, UnitLook};
+use cannotcut_timeline::{Backdrop, Plate, Pose, Title, UnitLook, is_joined};
 
-use crate::fonts::{fallback, title_face, unseen};
+use crate::emoji::{self, Ink};
+use crate::fonts::{fallback, load, title_face, unseen};
 
 /// A title drawn as 4:2:0 planes, BT.709 limited range: luma, a (Cb, Cr) pair per two by two
 /// pixels, and how much of each pixel the words cover, 0 to 255. Rows are packed.
@@ -16,6 +17,8 @@ pub struct TitlePicture {
     pub luma: Vec<u8>,
     pub chroma: Vec<u8>,
     pub alpha: Vec<u8>,
+    /// Whether it has emoji in colours of their own; all of it is in the title's otherwise.
+    pub colored: bool,
 }
 
 /// Draws `title` on a see-through picture of `size`, the frame's shape, its lines centred
@@ -142,16 +145,38 @@ struct Laid {
     face: usize,
     id: GlyphId,
     x: f32,
+    advance: f32,
     baseline: f32,
+    /// Drawn in its own colours rather than the title's.
+    colored: bool,
 }
 
-/// A line of a title: which character of the text each glyph is, which of the faces it is from,
-/// and where across it starts and ends.
-type Row = Vec<(usize, usize, GlyphId, f32, f32)>;
+/// A glyph of a line of a title: which character of the text it is, which of the faces it is
+/// from, where across it starts and ends, and how far from there it is drawn.
+#[derive(Clone, Copy)]
+struct Set {
+    character: usize,
+    face: usize,
+    id: GlyphId,
+    start: f32,
+    end: f32,
+    offset: [f32; 2],
+    colored: bool,
+}
+
+type Row = Vec<Set>;
 
 fn row_length(row: &Row) -> f32 {
-    let start = row.first().map_or(0.0, |(.., start, _)| *start);
-    row.last().map_or(0.0, |(.., end)| *end) - start
+    row.last().map_or(0.0, |glyph| glyph.end) - row.first().map_or(0.0, |glyph| glyph.start)
+}
+
+/// How large emoji are beside how large their font makes them: about as high as a line, so that
+/// those of two lines do not touch.
+const EMOJI_SIZE: f32 = 0.78;
+
+/// How many pixels a unit of the emoji `font` is at `px`.
+fn emoji_unit(font: &FontArc, px: PxScale) -> f32 {
+    EMOJI_SIZE * px.y / font.height_unscaled()
 }
 
 /// The lines of `title` on a picture `width` pixels wide, wrapped, each from wherever it starts.
@@ -165,7 +190,34 @@ fn set_rows(title: &Title, faces: &mut Vec<(Option<fontdb::ID>, FontArc)>, width
         let mut blank = Vec::new();
         let mut caret = 0.0;
         let mut previous: Option<(usize, GlyphId)> = None;
-        for letter in line.chars() {
+        let letters: Vec<char> = line.chars().collect();
+        let mut at = 0;
+        while at < letters.len() {
+            let letter = letters[at];
+            // An emoji is as many characters as belong to it, one picture or more.
+            let after = (at + 1..letters.len()).find(|next| !is_joined(&letters, *next)).unwrap_or(letters.len());
+            if let Some((face, parts)) = emoji_for(faces, &letters[at..after]) {
+                let unit = emoji_unit(&faces[face].1, px);
+                for part in parts.iter() {
+                    let end = caret + part.advance * unit;
+                    glyphs.push(Set {
+                        character,
+                        face,
+                        id: GlyphId(part.id),
+                        start: caret,
+                        end,
+                        offset: [part.offset[0] * unit, -part.offset[1] * unit],
+                        colored: part.colored,
+                    });
+                    blank.push(false);
+                    caret = end;
+                }
+                previous = None;
+                character += after - at;
+                at = after;
+                continue;
+            }
+            at += 1;
             if letter != '\r' {
                 let (face, id) = glyph_for(faces, letter);
                 let font = faces[face].1.as_scaled(px);
@@ -175,7 +227,7 @@ fn set_rows(title: &Title, faces: &mut Vec<(Option<fontdb::ID>, FontArc)>, width
                     caret += font.kern(previous, id);
                 }
                 let end = caret + font.h_advance(id);
-                glyphs.push((character, face, id, caret, end));
+                glyphs.push(Set { character, face, id, start: caret, end, offset: [0.0; 2], colored: false });
                 blank.push(letter.is_whitespace());
                 caret = end;
                 previous = Some((face, id));
@@ -187,7 +239,7 @@ fn set_rows(title: &Title, faces: &mut Vec<(Option<fontdb::ID>, FontArc)>, width
         match widest {
             None => rows.push(glyphs),
             Some(widest) => {
-                let spans: Vec<(f32, f32)> = glyphs.iter().map(|(.., start, end)| (*start, *end)).collect();
+                let spans: Vec<(f32, f32)> = glyphs.iter().map(|glyph| (glyph.start, glyph.end)).collect();
                 rows.extend(wrapped(&spans, &blank, widest).into_iter().map(|row| glyphs[row].to_vec()));
             }
         }
@@ -217,14 +269,16 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
     let mut baseline = (height as f32 - block) / 2.0 + scaled.ascent();
     let mut laid = Vec::new();
     for row in rows {
-        let start = row.first().map_or(0.0, |(.., start, _)| *start);
+        let start = row.first().map_or(0.0, |glyph| glyph.start);
         let left = (width as f32 - row_length(&row)) / 2.0 - start;
-        laid.extend(row.into_iter().map(|(character, face, id, x, _)| Laid {
-            character,
-            face,
-            id,
-            x: left + x,
-            baseline,
+        laid.extend(row.into_iter().map(|glyph| Laid {
+            character: glyph.character,
+            face: glyph.face,
+            id: glyph.id,
+            x: left + glyph.start + glyph.offset[0],
+            advance: glyph.end - glyph.start,
+            baseline: baseline + glyph.offset[1],
+            colored: glyph.colored,
         }));
         baseline += line_height;
     }
@@ -241,7 +295,7 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
                     let Some(Some(unit)) = layer.of_character.get(glyph.character) else {
                         continue;
                     };
-                    let right = glyph.x + faces[glyph.face].1.as_scaled(px).h_advance(glyph.id);
+                    let right = glyph.x + glyph.advance;
                     let [left, top, far, bottom] = &mut boxes[*unit];
                     *left = left.min(glyph.x);
                     *far = far.max(right);
@@ -257,12 +311,11 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         _ => Vec::new(),
     };
 
+    let picture = (width as usize, height as usize);
+    // What is drawn in colours of its own, over the letters; none of it until there is some.
+    let mut inks: Option<Inks> = None;
     for glyph in &laid {
         let placed = glyph.id.with_scale_and_position(px, point(glyph.x, glyph.baseline));
-        let Some(outlined) = faces[glyph.face].1.outline_glyph(placed) else {
-            continue;
-        };
-        let bounds = outlined.px_bounds();
         // Where the glyph goes from where it rests, how much of it is seen, how blurred.
         let mut placing = Placing::REST;
         if let Some(pose) = pose.filter(|_| !still) {
@@ -277,6 +330,19 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         if placing.opacity <= 0.0 {
             continue;
         }
+        if glyph.colored {
+            let [red, green, blue, _] = title.color;
+            if let Some(drawn) = emoji::drawn(glyph.id.0, emoji_unit(&faces[glyph.face].1, px), [red, green, blue]) {
+                // On whole pixels, where it is as sharp as it was drawn.
+                let at = [glyph.x.round() + drawn.left as f32, glyph.baseline.round() + drawn.top as f32];
+                inks.get_or_insert_with(|| Inks::new(picture)).put(&drawn, at, &placing);
+            }
+            continue;
+        }
+        let Some(outlined) = faces[glyph.face].1.outline_glyph(placed) else {
+            continue;
+        };
+        let bounds = outlined.px_bounds();
         if placing.is_still() {
             let opacity = placing.opacity;
             outlined.draw(|x, y, coverage| {
@@ -307,11 +373,138 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
             blur(&mut own, own_width, own_height, placing.blur);
         }
         let origin = [bounds.min.x - pad as f32, bounds.min.y - pad as f32];
-        let picture = (width as usize, height as usize);
-        lay(&mut cover, picture, &own, (own_width, own_height), origin, &placing);
+        lay(picture, (own_width, own_height), origin, &placing, |at| [own[at]], |at, [coverage]| {
+            cover[at] = cover[at].max(coverage);
+        });
     }
 
-    colored(title, width, height, &cover)
+    let mut drawn = colored(title, width, height, &cover);
+    if let Some(inks) = inks {
+        inks.onto(&mut drawn, &cover, title.color);
+    }
+    drawn
+}
+
+/// What of a title is in colours of its own: for each pixel its colours and how much of it is
+/// seen, and the part of the picture there is any in (left, top, right, bottom).
+struct Inks {
+    size: (usize, usize),
+    cells: Vec<Ink>,
+    part: [usize; 4],
+}
+
+impl Inks {
+    fn new(size: (usize, usize)) -> Self {
+        Self { size, cells: vec![[0.0; 4]; size.0 * size.1], part: [size.0, size.1, 0, 0] }
+    }
+
+    /// Lays `drawn` over what there is, its top left corner at `origin` at rest.
+    fn put(&mut self, drawn: &emoji::Drawn, origin: [f32; 2], placing: &Placing) {
+        let (width, height) = self.size;
+        let (cells, part) = (&mut self.cells, &mut self.part);
+        let mut over = |at: usize, ink: Ink| {
+            let (x, y) = (at % width, at / width);
+            *part = [part[0].min(x), part[1].min(y), part[2].max(x + 1), part[3].max(y + 1)];
+            let under = cells[at];
+            cells[at] = std::array::from_fn(|channel| ink[channel] + under[channel] * (1.0 - ink[3]));
+        };
+        if placing.is_still() {
+            let (left, top) = (origin[0] as i64, origin[1] as i64);
+            for (at, ink) in drawn.inks.iter().enumerate().filter(|(_, ink)| ink[3] > 0.0) {
+                let (x, y) = (left + (at % drawn.width) as i64, top + (at / drawn.width) as i64);
+                if (0..width as i64).contains(&x) && (0..height as i64).contains(&y) {
+                    over(y as usize * width + x as usize, ink.map(|channel| channel * placing.opacity));
+                }
+            }
+            return;
+        }
+        // With room round it to blur into.
+        let pad = (placing.blur * 2.0).ceil() as usize + 1;
+        let (own_width, own_height) = (drawn.width + 2 * pad, drawn.height + 2 * pad);
+        let own: [Vec<f32>; 4] = std::array::from_fn(|channel| {
+            let mut plane = vec![0.0; own_width * own_height];
+            for (row, inks) in drawn.inks.chunks_exact(drawn.width).enumerate() {
+                let start = (row + pad) * own_width + pad;
+                for (cell, ink) in plane[start..].iter_mut().zip(inks) {
+                    *cell = ink[channel];
+                }
+            }
+            if placing.blur >= 0.5 {
+                blur(&mut plane, own_width, own_height, placing.blur);
+            }
+            plane
+        });
+        let origin = [origin[0] - pad as f32, origin[1] - pad as f32];
+        let read = |at: usize| std::array::from_fn(|channel| own[channel][at]);
+        lay(self.size, (own_width, own_height), origin, placing, read, |at, ink| {
+            if ink[3] > 0.0 {
+                over(at, ink);
+            }
+        });
+    }
+
+    /// Puts it over the letters of `drawn`, which cover each pixel as much as `cover` says in
+    /// `color`.
+    fn onto(&self, drawn: &mut TitlePicture, cover: &[f32], color: [u8; 4]) {
+        /// How far colours go on past the edge of what is seen, in pixels: the picture is read
+        /// between its pixels, and its colours at half its size.
+        const PAST: usize = 2;
+        let (width, height) = self.size;
+        let [left, top, right, bottom] = self.part;
+        if left >= right {
+            return;
+        }
+        // Whole pairs of pixels each way, as colours are kept for.
+        let (left, top) = (left.saturating_sub(PAST) & !1, top.saturating_sub(PAST) & !1);
+        let (right, bottom) = ((right + PAST + 1).min(width) & !1, (bottom + PAST + 1).min(height) & !1);
+        let [red, green, blue, opacity] = color;
+        let words = [red, green, blue].map(|channel| f32::from(channel) / 255.0);
+        // The colours as multiplied by how much is seen, letters and all.
+        let both = |x: usize, y: usize| -> Ink {
+            let (ink, cover) = (self.cells[y * width + x], cover[y * width + x].clamp(0.0, 1.0) * (1.0 - self.cells[y * width + x][3]));
+            [ink[0] + words[0] * cover, ink[1] + words[1] * cover, ink[2] + words[2] * cover, ink[3] + cover]
+        };
+        let sum = |a: Ink, b: Ink| -> Ink { std::array::from_fn(|channel| a[channel] + b[channel]) };
+        let plain = |ink: Ink| [0, 1, 2].map(|channel| (ink[channel] / ink[3]).clamp(0.0, 1.0));
+        const SEEN: f32 = 1.0 / 512.0;
+        // Each pixel's colour: where nothing is seen, that of what is seen near by.
+        let wide = right - left;
+        let mut inks: Vec<([f32; 3], f32)> = Vec::with_capacity(wide * (bottom - top));
+        for y in top..bottom {
+            for x in left..right {
+                let own = both(x, y);
+                if own[3] > SEEN {
+                    inks.push((plain(own), own[3]));
+                    continue;
+                }
+                let near = (y.saturating_sub(PAST)..(y + PAST + 1).min(height))
+                    .flat_map(|y| (x.saturating_sub(PAST)..(x + PAST + 1).min(width)).map(move |x| (x, y)))
+                    .fold([0.0; 4], |near, (x, y)| sum(near, both(x, y)));
+                inks.push((if near[3] > SEEN { plain(near) } else { words }, own[3]));
+            }
+        }
+        let bytes = |color: [f32; 3]| color.map(|channel| (channel * 255.0).round() as u8);
+        for (at, (color, seen)) in inks.iter().enumerate() {
+            let place = (top + at / wide) * width + left + at % wide;
+            drawn.luma[place] = to_yuv(bytes(*color)).0;
+            drawn.alpha[place] = (seen.clamp(0.0, 1.0) * f32::from(opacity)).round() as u8;
+        }
+        for y in (0..bottom - top).step_by(2) {
+            for x in (0..wide).step_by(2) {
+                let four = [y * wide + x, y * wide + x + 1, (y + 1) * wide + x, (y + 1) * wide + x + 1];
+                let whole = four.into_iter().fold([0.0; 4], |whole, at| {
+                    let (color, seen) = inks[at];
+                    // One not seen counts next to nothing beside one that is.
+                    let share = seen + 1e-3;
+                    sum(whole, [color[0] * share, color[1] * share, color[2] * share, share])
+                });
+                let (_, blue, red) = to_yuv(bytes(plain(whole)));
+                let place = (top + y) / 2 * width + left + x;
+                drawn.chroma[place..place + 2].copy_from_slice(&[blue, red]);
+            }
+        }
+        drawn.colored = true;
+    }
 }
 
 /// The picture of a title that covers each pixel as much as `cover` says, 0 to 1.
@@ -331,6 +524,7 @@ fn colored(title: &Title, width: u32, height: u32, cover: &[f32]) -> TitlePictur
         luma: vec![y; pixels],
         chroma: [cb, cr].repeat(pixels / 4),
         alpha,
+        colored: false,
     }
 }
 
@@ -404,14 +598,26 @@ fn glyph_for(faces: &mut Vec<(Option<fontdb::ID>, FontArc)>, letter: char) -> (u
     let Some((id, font)) = fallback(letter) else {
         return (0, own);
     };
-    let face = match faces.iter().position(|(known, _)| *known == Some(id)) {
-        Some(face) => face,
-        None => {
-            faces.push((Some(id), font));
-            faces.len() - 1
-        }
-    };
+    let face = place_of(faces, id, font);
     (face, faces[face].1.glyph_id(letter))
+}
+
+/// Which of `faces` the installed face `id` is, `font`: added when it is not there yet.
+fn place_of(faces: &mut Vec<(Option<fontdb::ID>, FontArc)>, id: fontdb::ID, font: FontArc) -> usize {
+    faces.iter().position(|(known, _)| *known == Some(id)).unwrap_or_else(|| {
+        faces.push((Some(id), font));
+        faces.len() - 1
+    })
+}
+
+/// The glyphs `letters` is drawn with as an emoji in colour, and which of `faces` they are from.
+fn emoji_for(
+    faces: &mut Vec<(Option<fontdb::ID>, FontArc)>,
+    letters: &[char],
+) -> Option<(usize, std::sync::Arc<Vec<emoji::Part>>)> {
+    let parts = emoji::shaped(letters)?;
+    let id = emoji::face_id()?;
+    Some((place_of(faces, id, load(id)?), parts))
 }
 
 /// Where a glyph goes from where it rests: a 2x2 matrix row by row and an offset, in pixels
@@ -501,15 +707,15 @@ fn box_pass(values: &[f32], out: &mut [f32], reach: usize) {
     }
 }
 
-/// Lays a glyph drawn on its own (`own`, its top left corner at `origin` where it rests in the
-/// picture) into `cover`, placed by `placing`.
-fn lay(
-    cover: &mut [f32],
+/// Lays a glyph drawn on its own, its top left corner at `origin` where it rests in the picture,
+/// placed by `placing`: `own` gives each of its cells, and `put` takes what comes to each pixel.
+fn lay<const N: usize>(
     (width, height): (usize, usize),
-    own: &[f32],
     (own_width, own_height): (usize, usize),
     origin: [f32; 2],
     placing: &Placing,
+    own: impl Fn(usize) -> [f32; N],
+    mut put: impl FnMut(usize, [f32; N]),
 ) {
     let [a, b, c, d] = placing.matrix;
     let determinant = a * d - b * c;
@@ -535,10 +741,13 @@ fn lay(
     let bottom = (high(1).ceil().max(0.0) as usize).min(height);
     let read = |x: i64, y: i64| {
         if x < 0 || y < 0 || x >= own_width as i64 || y >= own_height as i64 {
-            0.0
+            [0.0; N]
         } else {
-            own[y as usize * own_width + x as usize]
+            own(y as usize * own_width + x as usize)
         }
+    };
+    let between = |a: [f32; N], b: [f32; N], share: f32| -> [f32; N] {
+        std::array::from_fn(|channel| a[channel] + (b[channel] - a[channel]) * share)
     };
     for y in top..bottom {
         for x in left..right {
@@ -550,14 +759,9 @@ fn lay(
             let (column, row) = (rest_x.floor(), rest_y.floor());
             let (across, down) = (rest_x - column, rest_y - row);
             let (column, row) = (column as i64, row as i64);
-            let upper = read(column, row) + (read(column + 1, row) - read(column, row)) * across;
-            let lower =
-                read(column, row + 1) + (read(column + 1, row + 1) - read(column, row + 1)) * across;
-            let coverage = (upper + (lower - upper) * down) * placing.opacity;
-            if coverage > 0.0 {
-                let at = y * width + x;
-                cover[at] = cover[at].max(coverage);
-            }
+            let upper = between(read(column, row), read(column + 1, row), across);
+            let lower = between(read(column, row + 1), read(column + 1, row + 1), across);
+            put(y * width + x, between(upper, lower, down).map(|value| value * placing.opacity));
         }
     }
 }
@@ -778,6 +982,83 @@ mod tests {
         for letter in ["→", "✓", "★"] {
             assert_ne!(drawn(letter), boxed, "{letter} was drawn as the missing box");
         }
+    }
+
+    /// How red, green and blue the picture is at a pixel, and how much of it is seen.
+    fn color_at(picture: &TitlePicture, x: usize, y: usize) -> ([f32; 3], u8) {
+        let wide = picture.width as usize;
+        let luma = (f32::from(picture.luma[y * wide + x]) - 16.0) / 219.0;
+        let pair = y / 2 * wide + (x & !1);
+        let [blue, red] = [0, 1].map(|channel| (f32::from(picture.chroma[pair + channel]) - 128.0) / 224.0);
+        let (red, blue) = (luma + 1.5748 * red, luma + 1.8556 * blue);
+        ([red, (luma - 0.2126 * red - 0.0722 * blue) / 0.7152, blue], picture.alpha[y * wide + x])
+    }
+
+    #[test]
+    fn an_emoji_has_its_own_colours_and_the_words_theirs() {
+        const SIZE: (u32, u32) = (640, 360);
+        let title = Title { size: 0.3, ..Title::new("HI \u{2764}\u{FE0F}") };
+        let drawn = draw_title(&title, SIZE);
+        if !drawn.colored {
+            // No face on this computer has them.
+            return;
+        }
+        let seen: Vec<(usize, [f32; 3])> = (0..SIZE.0 as usize * SIZE.1 as usize)
+            .filter_map(|at| {
+                let (color, alpha) = color_at(&drawn, at % SIZE.0 as usize, at / SIZE.0 as usize);
+                (alpha > 250).then_some((at % SIZE.0 as usize, color))
+            })
+            .collect();
+        let red = |[red, green, blue]: [f32; 3]| red > 0.7 && green < 0.4 && blue < 0.4;
+        let white = |color: [f32; 3]| color.iter().all(|channel| *channel > 0.97);
+        let edge = seen.iter().filter(|(_, color)| red(*color)).map(|(x, _)| *x).min().unwrap();
+        assert!(seen.iter().filter(|(_, color)| red(*color)).count() > 1000);
+        // Left of the heart, past the gap before it, are the words, white all through. The heart
+        // may have a dark rim.
+        let empty = |x: &usize| (0..SIZE.1 as usize).all(|y| color_at(&drawn, *x, y).1 == 0);
+        let gap = (0..edge).rev().find(empty).unwrap();
+        let words: Vec<_> = seen.iter().filter(|(x, _)| *x < gap).collect();
+        assert!(words.len() > 1000 && words.iter().all(|(_, color)| white(*color)));
+        // Just past its edge nothing is seen, but what is there is red, not the words' white.
+        let (across, down) = (edge + 20, SIZE.1 as usize / 2);
+        let out = (edge.saturating_sub(40)..across).rev().find(|x| color_at(&drawn, *x, down).1 == 0).unwrap();
+        assert!(!white(color_at(&drawn, out, down).0), "{:?}", color_at(&drawn, out, down));
+        // Words alone are in one colour, whatever mark for emoji is in them.
+        assert!(!draw_title(&Title::new("HI \u{2764}"), SIZE).colored);
+        // As see-through as the title is.
+        let faint = draw_title(&Title { color: [255, 255, 255, 128], ..title.clone() }, SIZE);
+        assert_eq!(faint.alpha.iter().max(), Some(&128));
+    }
+
+    #[test]
+    fn emoji_move_turn_and_blur_as_letters_do() {
+        use cannotcut_timeline::{Animator, Curve, Slot, TextAnimation, pose};
+        const SIZE: (u32, u32) = (320, 180);
+        // A family is one letter to an animator, though it is written with five characters.
+        let text = "\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F466}";
+        let title = Title { size: 0.3, ..Title::new(text) };
+        let still = draw_title(&title, SIZE);
+        if !still.colored {
+            return;
+        }
+        let mut animation = TextAnimation::NONE;
+        let start = Animator { move_y: 0.25, rotation: 40.0, blur: 0.01, curve: Curve::Linear, ..Animator::STILL };
+        animation.set(Slot::In, Some(start));
+        let at = |seconds: f32| pose(text, &animation, seconds, 10.0);
+        assert_eq!(at(0.0).0[0].looks.len(), 1);
+        let moved = draw_posed_title(&title, SIZE, Some(&at(0.0)));
+        let middle = |picture: &TitlePicture| {
+            let (mut sum, mut whole) = (0.0, 0.0);
+            for (place, alpha) in picture.alpha.iter().enumerate() {
+                sum += f64::from(*alpha) * (place / SIZE.0 as usize) as f64;
+                whole += f64::from(*alpha);
+            }
+            (sum / whole, whole)
+        };
+        let ((rest, whole), (lower, as_much)) = (middle(&still), middle(&moved));
+        assert!((lower - rest - 45.0).abs() < 3.0, "{rest} {lower}");
+        assert!((as_much / whole - 1.0).abs() < 0.05, "{whole} {as_much}");
+        assert!(moved.colored && draw_posed_title(&title, SIZE, Some(&at(5.0))).alpha == still.alpha);
     }
 
     #[test]

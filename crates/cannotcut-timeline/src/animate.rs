@@ -531,16 +531,38 @@ impl Pose {
     }
 }
 
+/// Whether the character at `at` of `letters` is part of what is before it, as one sign: a skin
+/// tone, the mark that asks for an emoji in colour, what is joined on to one (a family is three
+/// people joined), the second letter of a flag.
+pub fn is_joined(letters: &[char], at: usize) -> bool {
+    let sign = |letter: char| letter >= '\u{2190}';
+    let of_flag = |letter: &char| ('\u{1F1E6}'..='\u{1F1FF}').contains(letter);
+    let (Some(letter), Some(before)) = (letters.get(at), at.checked_sub(1).map(|before| letters[before])) else {
+        return false;
+    };
+    if before.is_whitespace() {
+        return false;
+    }
+    match letter {
+        '\u{FE0E}' | '\u{FE0F}' | '\u{20E3}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}' => true,
+        '\u{200D}' => sign(before),
+        // Letters come in pairs: the third is the first of another flag.
+        letter if of_flag(letter) => letters[..at].iter().rev().take_while(|letter| of_flag(letter)).count() % 2 == 1,
+        letter => before == '\u{200D}' && sign(*letter),
+    }
+}
+
 /// Which unit each character of `text` belongs to, and how many units there are. Spaces and
 /// line ends belong to none.
 pub fn units_of(text: &str, unit: Unit) -> (Vec<Option<usize>>, usize) {
     let mut of_character = Vec::new();
     let mut count = 0;
     let mut in_unit = false;
-    for character in text.chars() {
+    let letters: Vec<char> = text.chars().collect();
+    for (at, &character) in letters.iter().enumerate() {
         let blank = character.is_whitespace();
         let starts = match unit {
-            Unit::Character => !blank,
+            Unit::Character => !blank && !is_joined(&letters, at),
             Unit::Word => !blank && !in_unit,
             Unit::Line => !blank && !in_unit,
         };
@@ -737,6 +759,22 @@ pub fn text_presets(slot: Slot) -> Vec<(&'static str, Animator)> {
 mod tests {
     use super::*;
     use crate::transform::Keyframes;
+
+    #[test]
+    fn what_is_written_as_one_sign_moves_as_one() {
+        let units = |text: &str| units_of(text, Unit::Character).1;
+        // A heart in colour, a thumb in a skin tone, a family, two flags, a key.
+        for (text, count) in [
+            ("\u{2764}\u{FE0F}", 1),
+            ("a\u{1F44D}\u{1F3FD}b", 3),
+            ("\u{1F469}\u{200D}\u{1F469}\u{200D}\u{1F466}", 1),
+            ("\u{1F1EE}\u{1F1E9}\u{1F1EF}\u{1F1F5}", 2),
+            ("1\u{FE0F}\u{20E3}", 1),
+            ("\u{1F923}\u{1F923}", 2),
+        ] {
+            assert_eq!(units(text), count, "{text}");
+        }
+    }
 
     #[test]
     fn text_splits_into_units() {

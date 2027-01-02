@@ -6,8 +6,10 @@ license.workspace = true
 
 [dependencies]
 ab_glyph.workspace = true
+ab_glyph_rasterizer.workspace = true
 cannotcut-audio.workspace = true
 cannotcut-media.workspace = true
 cannotcut-timeline.workspace = true
 fontdb.workspace = true
+rustybuzz.workspace = true
 ttf-parser.workspace = true
