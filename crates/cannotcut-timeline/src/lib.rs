@@ -10,6 +10,7 @@
 mod animate;
 mod edit;
 mod grade;
+mod highlight;
 mod model;
 mod nest;
 mod otio;
@@ -44,6 +45,7 @@ pub use model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MOST_VOLUME, Media, Soften, PITCHES, Rate, SPEEDS, Timeline, Track,
     PHOTO_EXTENSIONS, PHOTO_SECONDS, TrackKind, VolumeProperty, FOLDER_SEPARATOR, Vocals, is_in_folder, parent_folder,
 };
+pub use highlight::Highlight;
 pub use otio::FORMAT;
 pub use steady::{BENDS, BENT, Bend, Move, Parts, Read, Shake, Smoothing, Steady};
 pub use nest::{Nested, Projects, Shot, Sound, Swell, frame_to_sample};

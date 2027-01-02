@@ -571,6 +571,18 @@ impl Clip {
         ))
     }
 
+    /// Which of its words is spoken `offset` timeline frames into the clip, at `rate`, counted
+    /// from its first; None before that, and for a clip whose words do not light up.
+    pub fn word_at(&self, offset: i64, rate: Rate) -> Option<usize> {
+        let title = self.media.title.as_ref()?;
+        let highlight = title.highlight.as_ref().filter(|highlight| highlight.on)?;
+        let seconds = |frame: f64| (frame / rate.as_f64()) as f32;
+        let (from, to) = (self.source_start as f64, self.source_start as f64 + self.duration as f64 * self.speed);
+        // A word is lit from the frame nearest to its start.
+        let at = self.source_start as f64 + (offset as f64 + 0.5) * self.speed;
+        highlight.word_at(&title.text, seconds(at), seconds(from), seconds(to))
+    }
+
     /// How loud its sound plays `offset` timeline frames into the clip.
     pub fn volume_at(&self, offset: i64) -> f32 {
         self.volume_keys

@@ -53,7 +53,7 @@ use cannotcut_timeline::{
     Affine, Asset, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Plate, Title, TitleFont, TrackKind,
     Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
-    CANVAS_SIDES, MOST_VOLUME, PHOTO_EXTENSIONS, Transition, Vocals, VolumeProperty,
+    CANVAS_SIDES, Highlight, MOST_VOLUME, PHOTO_EXTENSIONS, Transition, Vocals, VolumeProperty,
 };
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
@@ -124,6 +124,18 @@ fn words_picture(title: &Title, drawn: cannotcut_export::TitlePicture, field: Op
         return YuvPicture::colored_words(drawn, field);
     }
     YuvPicture::words((drawn.width, drawn.height), title.color, drawn.alpha, field)
+}
+
+/// Gives words or a shape `color`, `opacity` opaque, or the word being spoken: those that light up.
+fn title_inked(title: &mut Title, ink: Ink, color: [u8; 3], opacity: u8) {
+    if ink == Ink::Spoken {
+        if let Some(highlight) = &mut title.highlight {
+            highlight.color = color;
+        }
+        return;
+    }
+    let [red, green, blue] = color;
+    title.color = [red, green, blue, opacity];
 }
 
 /// A clip's way in or out, by the end of it that is at.
@@ -641,6 +653,8 @@ enum Message {
     FontNameCopied(String),
     FontSearched(String),
     /// The selected text clip's size, while its slider is dragged.
+    /// Whether the words of a text clip light up as they are spoken.
+    HighlightSet(bool),
     TitleSizeChanged(f32),
     TitleSizeReleased,
     /// The width the selected text clip's lines wrap within, while its slider is dragged.
@@ -2489,7 +2503,7 @@ impl App {
                 key: shot.key.clone(),
                 framing: shot.framing.clone(),
                 reveal: shot.reveal,
-                title: shot.clip.media.title.clone(),
+                title: shot.title(),
                 pose: shot.pose.clone(),
                 styled: shot.framing.2.has_edges(),
                 media_frame: shot.media_frame.max(0) as u64,
@@ -2755,10 +2769,7 @@ impl App {
             .map(|shot| {
                 let placed = (shot.key.clone(), shot.framing.clone(), shot.reveal);
                 let words = shot
-                    .clip
-                    .media
-                    .title
-                    .clone()
+                    .title()
                     .map(|title| (title, shot.pose.clone(), shot.framing.2.has_edges()));
                 (placed, words)
             })
@@ -4251,7 +4262,7 @@ impl App {
                 if typing.is_none() {
                     return Task::none();
                 }
-                if let Some(edit) = self.title_edit(|title| title.text = text.clone()) {
+                if let Some(edit) = self.title_edit(|title| *title = title.with_text(text.clone())) {
                     let carries_on = typing.is_some() && self.typing == typing;
                     let applied = if carries_on {
                         self.history.apply_onto_last(&edit)
@@ -4271,6 +4282,17 @@ impl App {
                     return self.edit(&edit);
                 }
             }
+            Message::HighlightSet(on) => {
+                let edit = self.title_edit(|title| {
+                    if title.plate.is_none() {
+                        let highlight = title.highlight.take().unwrap_or_default();
+                        title.highlight = Some(Highlight { on, ..highlight });
+                    }
+                });
+                if let Some(edit) = edit {
+                    return self.edit(&edit);
+                }
+            }
             Message::FontsListed(names) => self.installed_fonts = combo_box::State::new(names),
             Message::FontNameCopied(name) => {
                 self.notice = Some(format!("Copied \"{name}\""));
@@ -4284,14 +4306,14 @@ impl App {
             Message::ColorChanged(ink, hsv) => {
                 self.wheel_color = hsv;
                 self.color_typed = None;
-                let [red, green, blue] = color_wheel::from_hsv(hsv);
-                if ink != Ink::Fill {
-                    return match self.style_inked(ink, [red, green, blue]) {
+                let color = color_wheel::from_hsv(hsv);
+                if !matches!(ink, Ink::Fill | Ink::Spoken) {
+                    return match self.style_inked(ink, color) {
                         Some(style) => self.update(Message::StyleChanged(style)),
                         None => Task::none(),
                     };
                 }
-                if let Some(edit) = self.title_edit(|title| title.color = [red, green, blue, title.color[3]]) {
+                if let Some(edit) = self.title_edit(|title| title_inked(title, ink, color, title.color[3])) {
                     let mut timeline = self.history.timeline().clone();
                     if timeline.apply(&edit).is_ok() {
                         self.title_drag = Some(edit);
@@ -4300,7 +4322,7 @@ impl App {
                     }
                 }
             }
-            Message::ColorReleased(Ink::Fill) => return self.update(Message::TitleSizeReleased),
+            Message::ColorReleased(Ink::Fill | Ink::Spoken) => return self.update(Message::TitleSizeReleased),
             Message::ColorReleased(_) => return self.update(Message::StyleReleased),
             // One at a time: opening it for a colour closes it for another.
             Message::ColorWheelToggled(ink) => {
@@ -4910,7 +4932,7 @@ impl App {
             .filter_map(|(place, layer)| {
                 let [id] = layer.key.as_slice() else { return None };
                 let shot = shots.iter().find(|shot| shot.key == layer.key).filter(|_| self.selected.contains(id))?;
-                Some((place, shot.clip.media.title.clone()?, shot.pose.clone(), shot.framing.2.has_edges()))
+                Some((place, shot.title()?, shot.pose.clone(), shot.framing.2.has_edges()))
             })
             .collect();
         if found.is_empty() {
@@ -4961,8 +4983,8 @@ impl App {
     /// How much of a frame of `size` the words or shape of `title` take up: see
     /// [`gizmo::Gizmo::content`].
     fn title_content(&mut self, title: &Title, size: (u32, u32)) -> [f32; 2] {
-        // Whatever their colour.
-        let title = Title { color: [255; 4], ..title.clone() };
+        // Whatever their colours.
+        let title = Title { color: [255; 4], highlight: None, ..title.clone() };
         let place = self.title_contents.iter().position(|(kept, at, _)| *at == size && *kept == title);
         let entry = match place {
             Some(place) => self.title_contents.remove(place),
@@ -5031,9 +5053,8 @@ impl App {
     /// Gives one of the selected clip's colours `color`: one step to undo.
     fn color_set(&mut self, ink: Ink, color: [u8; 3]) -> Task<Message> {
         // On all of them, also when the first has it already.
-        let edit = if ink == Ink::Fill {
-            let [red, green, blue] = color;
-            self.title_edit(|title| title.color = [red, green, blue, 255])
+        let edit = if matches!(ink, Ink::Fill | Ink::Spoken) {
+            self.title_edit(|title| title_inked(title, ink, color, 255))
         } else {
             self.each_selected("Shadow and lines", |clip, offset| {
                 let mut style = clip.style_at(offset);
@@ -5055,6 +5076,9 @@ impl App {
         if ink == Ink::Fill {
             let [red, green, blue, _] = clip.media.title.as_ref()?.color;
             return Some([red, green, blue]);
+        }
+        if ink == Ink::Spoken {
+            return Some(clip.media.title.as_ref()?.highlight.as_ref()?.color);
         }
         ink.in_style(&mut clip.style_at(offset)).copied()
     }

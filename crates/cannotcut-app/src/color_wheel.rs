@@ -13,6 +13,8 @@ use crate::Message;
 pub enum Ink {
     /// That of words or a shape.
     Fill,
+    /// That of the word being spoken.
+    Spoken,
     Shadow,
     Outline,
     InnerLine,
@@ -21,10 +23,10 @@ pub enum Ink {
 }
 
 impl Ink {
-    /// Its colour in `style`; none for the words' or shape's own, which is not kept there.
+    /// Its colour in `style`; none for the words' or shape's own, which are not kept there.
     pub fn in_style(self, style: &mut Style) -> Option<&mut [u8; 3]> {
         match self {
-            Self::Fill => None,
+            Self::Fill | Self::Spoken => None,
             Self::Shadow => Some(&mut style.shadow.color),
             Self::Outline => Some(&mut style.outline.color),
             Self::InnerLine => Some(&mut style.inner_line.color),

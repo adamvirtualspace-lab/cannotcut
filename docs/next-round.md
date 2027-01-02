@@ -1,6 +1,6 @@
 # Next round for cannotcut
 
-Collected 2 January 2027, while editing Devlog 12. **1, 2, 3 and 6 are built** (2 January); the rest waits for "execute".
+Collected 2 January 2027, while editing Devlog 12. **1, 2, 3, 5 and 6 are built** (2 January); the rest waits for "execute".
 
 | # | What | From | Size |
 |---|---|---|---|
@@ -8,10 +8,10 @@ Collected 2 January 2027, while editing Devlog 12. **1, 2, 3 and 6 are built** (
 | ~~2~~ | Transition out (built) | Adam | medium |
 | ~~3~~ | Voice cleanup: softer P and S (built) | Adam | medium |
 | 4 | Clips that stay with their picture | Claude | large |
-| 5 | Subtitles with the spoken word highlighted | Claude | medium |
+| ~~5~~ | Subtitles with the spoken word highlighted (built) | Claude | medium |
 | ~~6~~ | Photos that come in at a useful length (built) | Claude | small |
 
-Suggested order: ~~2~~, ~~1~~, ~~6~~, ~~3~~, 5, 4.
+Suggested order: ~~2~~, ~~1~~, ~~6~~, ~~3~~, ~~5~~, 4.
 
 ## Also built: a volume for each track
 
@@ -88,7 +88,7 @@ commit notes and 58 node counts then changed late, with nothing to warn about it
 - When an edit on a magnetic track would leave other tracks behind, say so, with "Move them too".
   This alone would have caught it, and is a good first step.
 
-## 5. Subtitles with the spoken word highlighted
+## 5. Subtitles with the spoken word highlighted (built)
 
 **Now:** a text clip has one colour. Devlog 12's look took 683 white lines plus 1,780 orange one-word
 clips laid exactly on top. Changing a word means changing both.
@@ -96,6 +96,14 @@ clips laid exactly on top. Changing a word means changing both.
 **Wanted:** a "highlight" on a text clip: a colour, and when each word starts.
 - One clip per line. The Subtitles tab edits it as now.
 - Word times come from a captions file that has them, or are spread evenly over the line.
+
+**Built:** `Title::highlight` (`cannotcut-timeline/src/highlight.rs`), drawn with the same letters in both colours.
+- "Spoken word" in the Clip tab: on or off, and its colour. Works on several lines at once.
+- Times come from WebVTT (`.vtt`) with times among the words, as YouTube's own captions have, or from Whisper's
+  `.srt` with `--highlight_words`. Else the words share the line, longer ones more of it.
+- Changing a word keeps the times of the others. Cutting a line or changing the film's rate keeps them too.
+- MCP: `highlight` and `word_starts` on `add_text` and `set_clip`.
+- An exported `.srt` has the lines but not the word times. Old projects with a clip a word are not converted.
 
 ## 6. Photos that come in at a useful length (built)
 

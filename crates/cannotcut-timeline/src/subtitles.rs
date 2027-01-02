@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::highlight::{Highlight, filled, lengths};
 use crate::edit::{Edit, NewClip, Placement};
 use crate::model::{Clip, ClipId, Rate, Timeline, Track, TrackKind};
 use crate::title::Title;
@@ -179,22 +180,24 @@ pub fn rewrite(timeline: &Timeline, words: Vec<(ClipId, String)>) -> Option<Edit
         .filter_map(|(id, text)| {
             let (_, clip, _) = timeline.clip(id)?;
             let title = clip.media.title.as_ref().filter(|title| title.text != text)?;
-            let media = Arc::new(clip.media.with_title(Title { text, ..title.clone() }));
+            let media = Arc::new(clip.media.with_title(title.with_text(text)));
             Some(Edit::SetMedia { clip: id, media })
         })
         .collect();
     (!edits.is_empty()).then_some(Edit::Many { label: "Replace words", edits })
 }
 
-/// One entry of an `.srt` file, its times in milliseconds.
+/// One entry of a captions file, its times in milliseconds.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Cue {
     pub start: i64,
     pub end: i64,
     pub text: String,
+    /// When each of its words starts, where the file says; empty where it does not.
+    pub words: Vec<i64>,
 }
 
-/// The text of an `.srt` file: UTF-8, or UTF-16 with a mark at its start, or else what Windows
+/// The text of a captions file: UTF-8, or UTF-16 with a mark at its start, or else what Windows
 /// wrote before those.
 pub fn decode(bytes: &[u8]) -> String {
     let wide = |swap: bool| {
@@ -214,8 +217,90 @@ pub fn decode(bytes: &[u8]) -> String {
     }
 }
 
-/// The entries of an `.srt` file in order, without marks for italics and the like. One without
-/// words or time is left out.
+/// An entry's words without their marks, and what the marks said of when they are spoken.
+struct Marked {
+    text: String,
+    /// Times among the words (`<00:00:01.500>`, as WebVTT has them), by the letter they are before.
+    stamps: Vec<(usize, i64)>,
+    /// The letter an underlined part begins at, as Whisper marks the word being spoken.
+    underlined: Option<usize>,
+}
+
+impl Marked {
+    /// When each word starts by its stamps; the rest share the time between.
+    fn starts(&self, start: i64, end: i64) -> Vec<i64> {
+        if self.stamps.is_empty() {
+            return Vec::new();
+        }
+        let mut known = Vec::new();
+        let mut before = 0;
+        for at in word_places(&self.text) {
+            // Said right before the word, or before the space there.
+            let own = self.stamps.iter().rev().find(|(place, _)| *place <= at && *place >= before);
+            known.push(own.map(|(_, time)| (time - start) as f32));
+            before = at + 1;
+        }
+        let made = filled(&known, &lengths(&self.text), 0.0, (end - start) as f32);
+        made.into_iter().map(|at| start + at.round() as i64).collect()
+    }
+}
+
+/// The letter each word of `text` begins at.
+fn word_places(text: &str) -> Vec<usize> {
+    let letters: Vec<char> = text.chars().collect();
+    (0..letters.len())
+        .filter(|at| !letters[*at].is_whitespace() && at.checked_sub(1).is_none_or(|before| letters[before].is_whitespace()))
+        .collect()
+}
+
+/// Entries that show one line again and again, each time with another word underlined, made into
+/// one with the time of each word. `marked` are the underlined places.
+fn joined(cues: Vec<(Cue, Option<usize>)>) -> Vec<Cue> {
+    /// The most between two entries of one line, in milliseconds.
+    const APART: i64 = 100;
+    /// A line, and for each word when it was underlined.
+    type Group = (Cue, Vec<Option<i64>>, usize);
+    let mut made: Vec<Group> = Vec::new();
+    for (cue, place) in cues {
+        let places = word_places(&cue.text);
+        let word = place.and_then(|place| places.iter().rposition(|at| *at <= place));
+        let goes_on = made.last().is_some_and(|(last, known, _)| {
+            let spoken = known.iter().rposition(Option::is_some);
+            last.text == cue.text
+                && (cue.start - last.end).abs() <= APART
+                && word.is_none_or(|word| spoken.is_none_or(|spoken| word > spoken))
+                && (word.is_some() || spoken.is_some())
+        });
+        if goes_on {
+            let (last, known, times) = made.last_mut().expect("there is one it goes on from");
+            last.end = cue.end.max(last.end);
+            *times += 1;
+            if let Some(word) = word {
+                known[word] = Some(cue.start);
+            }
+        } else {
+            let mut known = vec![None; places.len()];
+            if let Some(word) = word {
+                known[word] = Some(cue.start);
+            }
+            made.push((cue, known, 1));
+        }
+    }
+    made.into_iter()
+        .map(|(mut cue, known, times)| {
+            // A word underlined once is only that.
+            if times > 1 && cue.words.is_empty() && known.iter().any(Option::is_some) {
+                let known: Vec<Option<f32>> = known.iter().map(|at| at.map(|at| (at - cue.start) as f32)).collect();
+                let starts = filled(&known, &lengths(&cue.text), 0.0, (cue.end - cue.start) as f32);
+                cue.words = starts.into_iter().map(|at| cue.start + at.round() as i64).collect();
+            }
+            cue
+        })
+        .collect()
+}
+
+/// The entries of an `.srt` or WebVTT (`.vtt`) file in order, without marks for italics and the
+/// like. One without words or time is left out.
 pub fn read_srt(text: &str) -> Vec<Cue> {
     fn time(text: &str) -> Option<i64> {
         let text = text.trim().replace(',', ".");
@@ -225,26 +310,41 @@ pub fn read_srt(text: &str) -> Vec<Cue> {
         let hours: i64 = parts.next().map_or(Some(0), |hours| hours.trim().parse().ok())?;
         Some((hours * 60 + minutes) * 60_000 + (seconds * 1000.0).round() as i64)
     }
-    fn plain(text: &str) -> String {
-        let mut plain = String::new();
+    fn plain(text: &str, web: bool) -> Marked {
+        let said = |text: &str| if web { unescaped(text) } else { text.to_string() };
+        let (mut plain, mut stamps, mut underlined) = (String::new(), Vec::new(), None);
         let mut rest = text;
         while let Some(at) = rest.find(['<', '{']) {
             let (before, mark) = rest.split_at(at);
-            plain.push_str(before);
+            plain.push_str(&said(before));
             let close = if mark.starts_with('<') { '>' } else { '}' };
-            let is_mark = mark.starts_with("{\\")
+            let stamp = mark.starts_with('<').then(|| time(&mark[1..mark.find('>')?])).flatten();
+            let is_mark = stamp.is_some()
+                || mark.starts_with("{\\")
                 || mark[1..].trim_start_matches('/').starts_with(|letter: char| letter.is_ascii_alphabetic());
             match mark.find(close).filter(|_| is_mark && (mark.starts_with('<') || mark.starts_with("{\\"))) {
-                Some(end) => rest = &mark[end + 1..],
+                Some(end) => {
+                    let place = plain.chars().count();
+                    stamps.extend(stamp.map(|time| (place, time)));
+                    if mark[..end].eq_ignore_ascii_case("<u") {
+                        underlined = underlined.or(Some(place));
+                    }
+                    rest = &mark[end + 1..];
+                }
                 None => {
                     plain.push_str(&mark[..1]);
                     rest = &mark[1..];
                 }
             }
         }
-        plain.push_str(rest);
-        plain.trim().to_string()
+        plain.push_str(&said(rest));
+        let blank = plain.chars().take_while(|letter| letter.is_whitespace()).count();
+        for place in stamps.iter_mut().map(|(place, _)| place).chain(&mut underlined) {
+            *place = place.saturating_sub(blank);
+        }
+        Marked { text: plain.trim().to_string(), stamps, underlined }
     }
+    let web = text.trim_start_matches('\u{feff}').starts_with("WEBVTT");
     let lines: Vec<&str> = text.lines().map(|line| line.trim_end_matches('\r')).collect();
     let times: Vec<(usize, i64, i64)> = lines
         .iter()
@@ -255,20 +355,42 @@ pub fn read_srt(text: &str) -> Vec<Cue> {
             Some((at, time(start)?, time(end.split_whitespace().next()?)?))
         })
         .collect();
-    let mut cues: Vec<Cue> = Vec::new();
+    // YouTube's own captions show the line before over each, word by word and then once more.
+    let rolling = web && lines.iter().any(|line| line.split('<').skip(1).any(|mark| mark.starts_with(|letter: char| letter.is_ascii_digit())));
+    let mut above = String::new();
+    let mut cues: Vec<(Cue, Option<usize>)> = Vec::new();
     for (index, (at, start, end)) in times.iter().enumerate() {
         let mut until = times.get(index + 1).map_or(lines.len(), |(next, ..)| *next);
         // The next one's number is right over its time.
         if until < lines.len() && until > at + 1 && lines[until - 1].trim().chars().all(|letter| letter.is_ascii_digit()) {
             until -= 1;
         }
-        let words = plain(&lines[at + 1..until].join("\n"));
-        if !words.is_empty() && end > start {
-            cues.push(Cue { start: *start, end: *end, text: words });
+        let mut own: Vec<&str> = lines[at + 1..until].to_vec();
+        if web {
+            // An empty line ends an entry there: what follows is a note, or the next one's name.
+            own.truncate(own.iter().position(|line| line.is_empty()).unwrap_or(own.len()));
+        }
+        if rolling {
+            let shown: Vec<String> = own.iter().map(|line| plain(line, web).text).filter(|line| !line.is_empty()).collect();
+            if !above.is_empty() {
+                own.retain(|line| plain(line, web).text != above);
+            }
+            above = shown.last().cloned().unwrap_or_default();
+        }
+        let words = plain(&own.join("\n"), web);
+        if !words.text.is_empty() && end > start {
+            let starts = words.starts(*start, *end);
+            cues.push((Cue { start: *start, end: *end, text: words.text, words: starts }, words.underlined));
         }
     }
-    cues.sort_by_key(|cue| cue.start);
-    cues
+    cues.sort_by_key(|(cue, _)| cue.start);
+    joined(cues)
+}
+
+/// `text` with the signs WebVTT has to spell out.
+fn unescaped(text: &str) -> String {
+    let signs = [("&lt;", "<"), ("&gt;", ">"), ("&nbsp;", " "), ("&lrm;", ""), ("&rlm;", ""), ("&amp;", "&")];
+    signs.iter().fold(text.to_string(), |text, (spelled, sign)| text.replace(spelled, sign))
 }
 
 /// `lines` as an `.srt` file. Those without words are left out.
@@ -289,7 +411,7 @@ pub fn write_srt(lines: &[Line], rate: Rate) -> String {
 }
 
 /// The edit that puts `cues` on a new track on top, as text clips that look like `like`; without
-/// it, white words low in the picture. Where two are shown at once, the first ends as the second
+/// it, white words low in the picture. Where the file says when each word is spoken, they light up. Where two are shown at once, the first ends as the second
 /// comes. None when there is nothing to put.
 pub fn import(timeline: &Timeline, cues: &[Cue], like: Option<&Clip>) -> Option<Edit> {
     let rate = timeline.rate();
@@ -305,6 +427,8 @@ pub fn import(timeline: &Timeline, cues: &[Cue], like: Option<&Clip>) -> Option<
         Some(clip)
     })?;
     let title = words(&like)?.clone();
+    let timed = cues.iter().any(|cue| !cue.words.is_empty());
+    let highlight = title.highlight.clone().or_else(|| timed.then(Highlight::new));
     let track = timeline.tracks().len();
     let mut edits = vec![Edit::AddTrack { index: track, kind: TrackKind::Video, name: "Subtitles".to_string() }];
     let mut last = 0;
@@ -316,7 +440,10 @@ pub fn import(timeline: &Timeline, cues: &[Cue], like: Option<&Clip>) -> Option<
             continue;
         }
         last = end;
-        let title = Title { text: cue.text.clone(), ..title.clone() };
+        let begins = start as f64 / rate.as_f64();
+        let starts = cue.words.iter().map(|at| (*at as f64 / 1000.0 - begins).max(0.0) as f32).collect();
+        let highlight = highlight.clone().map(|highlight| Highlight { on: highlight.on || timed, starts, ..highlight });
+        let title = Title { text: cue.text.clone(), highlight, ..title.clone() };
         let clip = Clip {
             name: title.label(),
             media: Arc::new(like.media.with_title(title)),
@@ -428,12 +555,74 @@ mod tests {
     }
 
     #[test]
+    fn files_with_the_time_of_each_word_light_them_up() {
+        // WebVTT with times among the words, a name for an entry, a note, and a line rolling up.
+        let web = "WEBVTT\nKind: captions\n\nfirst\n00:00:01.000 --> 00:00:03.000 align:start\n \nhello<00:00:01.500><c> big</c><00:00:02.000><c> world</c>\n\nNOTE nothing\n\n\
+            00:00:03.000 --> 00:00:03.010\nhello big world\n \n\n\
+            00:00:03.010 --> 00:00:05.000\nhello big world\nTom &amp;<00:00:04.000><c> Jerry</c>\n\n\
+            00:00:05.000 --> 00:00:06.000\nTom &amp; Jerry\nyes\n";
+        let cues = read_srt(web);
+        let told: Vec<(&str, &[i64])> = cues.iter().map(|cue| (cue.text.as_str(), cue.words.as_slice())).collect();
+        assert_eq!(told, [
+            ("hello big world", &[1000, 1500, 2000][..]),
+            ("Tom & Jerry", &[3010, 3670, 4000]),
+            ("yes", &[]),
+        ]);
+        // Whisper's, with the word spoken underlined in one entry after another.
+        let whisper = "1\n00:00:01,000 --> 00:00:01,400\n<u>We</u> made it\n\n2\n00:00:01,400 --> 00:00:01,600\nWe made it\n\n\
+            3\n00:00:01,600 --> 00:00:02,000\nWe <u>made</u> it\n\n4\n00:00:02,000 --> 00:00:03,000\nWe made <u>it</u>\n\n\
+            5\n00:00:03,000 --> 00:00:04,000\n<u>We</u> made it\n\n6\n00:00:04,000 --> 00:00:05,000\nWe <u>made</u> it\n\n\
+            7\n00:00:08,000 --> 00:00:09,000\nonly <u>this</u>\n";
+        let cues = read_srt(whisper);
+        let told: Vec<(i64, i64, &[i64])> = cues.iter().map(|cue| (cue.start, cue.end, cue.words.as_slice())).collect();
+        assert_eq!(told, [(1000, 3000, &[1000, 1600, 2000][..]), (3000, 5000, &[3000, 4000, 4625]), (8000, 9000, &[])]);
+
+        let timeline = captions(&[]);
+        let mut made = timeline.clone();
+        made.apply(&import(&timeline, &cues, None).unwrap()).unwrap();
+        let word = |frame: i64| made.shots_at(frame).first().and_then(|shot| shot.word);
+        // From 1 s on, at 25 frames a second.
+        assert_eq!([25, 39, 40, 49, 50, 74, 75, 100].map(word), [0, 0, 1, 1, 2, 2, 0, 1].map(Some));
+        // Words in that are changed all over keep their times, and a file without times, none.
+        let id = made.subtitle_lines(1)[0].clip;
+        made.apply(&rewrite(&made, vec![(id, "We built it".into())]).unwrap()).unwrap();
+        assert_eq!(made.shots_at(40)[0].word, Some(1));
+        let drawn = made.shots_at(40)[0].title().unwrap();
+        assert_eq!(drawn.highlight, Some(Highlight { word: Some(1), ..Highlight::new() }));
+        let plain = import(&timeline, &read_srt("1\n00:00:01,000 --> 00:00:02,000\nhi\n"), None).unwrap();
+        made = timeline.clone();
+        made.apply(&plain).unwrap();
+        assert_eq!(made.clip(made.subtitle_lines(1)[0].clip).unwrap().1.media.title.as_ref().unwrap().highlight, None);
+    }
+
+    #[test]
+    fn a_line_cut_or_slowed_lights_the_same_words() {
+        let mut timeline = captions(&["one two three four"]);
+        let id = timeline.subtitle_lines(0)[0].clip;
+        let set = |timeline: &mut Timeline, starts: Vec<f32>| {
+            let clip = timeline.clip(id).unwrap().1;
+            let title = clip.media.title.clone().unwrap();
+            let title = Title { highlight: Some(Highlight { starts, ..Highlight::new() }), ..title };
+            let media = Arc::new(clip.media.with_title(title));
+            timeline.apply(&Edit::SetMedia { clip: id, media }).unwrap();
+        };
+        set(&mut timeline, vec![0.0, 0.2, 0.4, 0.8]);
+        timeline.apply(&Edit::Split { track: 0, at: 12 }).unwrap();
+        let word = |timeline: &Timeline, frame: i64| timeline.shots_at(frame)[0].word;
+        assert_eq!([0, 5, 11, 12, 20].map(|frame| word(&timeline, frame)), [0, 1, 2, 2, 3].map(Some));
+        timeline.apply(&Edit::SetRate { rate: Rate::new(50, 1), chosen: true }).unwrap();
+        assert_eq!([0, 10, 23, 24, 40].map(|frame| word(&timeline, frame)), [0, 1, 2, 2, 3].map(Some));
+        let again = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        assert_eq!(word(&again, 40), Some(3));
+    }
+
+    #[test]
     fn untidy_files_are_read() {
         let text = "\u{feff}1\n00:00:01,000 --> 00:00:02,500 X1:10\n<i>Hi</i> {\\an8}there 2 < 3\n2024\n\n\n00:01.0 --> 00:03.0\nno number\n3\n0:00:05,000 --> 0:00:04,000\nbackwards\n";
         let cues = read_srt(&decode(text.as_bytes()));
         assert_eq!(cues, [
-            Cue { start: 1000, end: 2500, text: "Hi there 2 < 3\n2024".into() },
-            Cue { start: 1000, end: 3000, text: "no number".into() },
+            Cue { start: 1000, end: 2500, text: "Hi there 2 < 3\n2024".into(), words: vec![] },
+            Cue { start: 1000, end: 3000, text: "no number".into(), words: vec![] },
         ]);
         // Two at once: the second waits for the first.
         let timeline = captions(&[]);

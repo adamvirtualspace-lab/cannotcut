@@ -461,6 +461,29 @@ mod tests {
     }
 
     #[test]
+    fn a_lines_words_light_up_when_told() {
+        let mut host = memory();
+        let args = json!({ "text": "we made it", "at": 10, "duration": 60, "highlight": "#00ff00", "word_starts": [0, 15, 40] });
+        let clip = call(&mut host, "add_text", args).unwrap()["clip"].clone();
+        let shown = |host: &mut Memory| call(host, "get_clip", json!({ "clip": clip })).unwrap();
+        assert_eq!(shown(&mut host)["word_starts"], json!([0, 15, 40]));
+        assert_eq!(shown(&mut host)["title"]["highlight"]["color"], "#00ff00");
+        assert_eq!(host.timeline().shots_at(30).last().unwrap().word, Some(1));
+        // Trimmed, they are still spoken when they were.
+        call(&mut host, "trim_clip", json!({ "clip": clip, "edge": "start", "frames": 20 })).unwrap();
+        assert_eq!(shown(&mut host)["word_starts"], json!([-20, -5, 20]));
+        call(&mut host, "set_clip", json!({ "clip": clip, "word_starts": [-20, 0, 20], "text": "we built it" })).unwrap();
+        assert_eq!(shown(&mut host)["word_starts"], json!([-20, 0, 20]));
+        call(&mut host, "set_clip", json!({ "clip": clip, "word_starts": [], "highlight": "off" })).unwrap();
+        assert_eq!(shown(&mut host)["title"]["highlight"]["on"], false);
+        assert_eq!(host.timeline().shots_at(50).last().unwrap().word, None);
+        for wrong in [json!([0, 1]), json!([5, 1, 9]), json!("x")] {
+            assert!(call(&mut host, "set_clip", json!({ "clip": clip, "word_starts": wrong })).is_err());
+        }
+        assert!(call(&mut host, "set_clip", json!({ "clip": clip, "highlight": "orange" })).is_err());
+    }
+
+    #[test]
     fn words_get_a_backdrop_and_shapes_do_not() {
         let mut host = memory();
         let clip = call(&mut host, "add_text", json!({ "text": "Hi", "at": 0, "duration": 30 })).unwrap()["clip"].clone();

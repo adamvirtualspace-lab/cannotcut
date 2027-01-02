@@ -475,7 +475,7 @@ impl App {
             .width(Fill)
             .height(Fill);
         let files = row![
-            button(small("Import .srt...".to_string()).color(theme::ON_BUTTON))
+            button(small("Import captions...".to_string()).color(theme::ON_BUTTON))
                 .padding([3, 8])
                 .style(theme::normal)
                 .on_press(tell(SubtitleAction::ImportAsked)),
@@ -535,7 +535,7 @@ fn line_words<'a>(words: &str, lit: &[(Range<usize>, bool)], size: f32) -> Eleme
 async fn pick_captions(dialog: rfd::AsyncFileDialog) -> Option<PathBuf> {
     let dialog = dialog
         .set_title("Import captions")
-        .add_filter("Captions", &["srt"])
+        .add_filter("Captions", &["srt", "vtt"])
         .add_filter("All files", &["*"]);
     Some(dialog.pick_file().await?.path().to_path_buf())
 }

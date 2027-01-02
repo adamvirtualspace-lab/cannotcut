@@ -44,7 +44,8 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Add tracks above or below the others with the + buttons beside them; drag a track by the dots at its left to move it up or down
 - Select several clips and change them all at once in *Details*: text font and size, colour, position, shadows, speed, volume and more
 - Right-click a clip or media to put another file in its place; its length, look and keyframes stay
-- See all captions in the *Subtitles* tab: find and replace words, import and export `.srt`
+- See all captions in the *Subtitles* tab: find and replace words, import `.srt` and `.vtt`, export `.srt`
+- Light up each word of a caption as it is spoken, in a colour of your own, with one clip a line
 - Take time out of every track at once, or add some: <kbd>Shift</kbd>+drag on the ruler, then right-click it
 - Tighten the pauses in a voice, shown on the timeline before anything is cut
 - Put markers on the ruler (<kbd>M</kbd>), and copy them as YouTube chapters

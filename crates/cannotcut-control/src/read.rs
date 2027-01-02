@@ -178,6 +178,14 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     }
     if let Some(title) = &clip.media.title {
         value["title"] = title.value();
+        if let Some(highlight) = &title.highlight {
+            let rate = timeline.rate().as_f64();
+            let from = clip.source_start as f64;
+            let second = |at: f64| (at / rate) as f32;
+            let starts = highlight.starts_of(&title.text, second(from), second(from + clip.duration as f64 * clip.speed));
+            let frame = |start: &f32| ((f64::from(*start) * rate - from) / clip.speed).round() as i64;
+            value["word_starts"] = json!(starts.iter().map(frame).collect::<Vec<_>>());
+        }
         value["text_animation"] = clip.animation.value();
     }
     if let Some(transition) = &clip.transition_in {

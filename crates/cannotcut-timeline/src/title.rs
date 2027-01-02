@@ -2,6 +2,8 @@
 
 use serde_json::{Value, json};
 
+use crate::highlight::Highlight;
+
 /// The face a title is set in: one of three shipped with the editor, or one installed on the
 /// computer, by its name ("Segoe UI Bold").
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -65,6 +67,8 @@ pub struct Title {
     pub wrap: Option<f32>,
     /// A shape drawn in the colour instead of words, which there are none of then.
     pub plate: Option<Plate>,
+    /// Its words lighting up as they are spoken.
+    pub highlight: Option<Highlight>,
 }
 
 /// A shape that hides what is under it, rather than covering it with its colour. What is under
@@ -194,6 +198,7 @@ impl Title {
             color: [255, 255, 255, 255],
             wrap: Some(Self::DEFAULT_WRAP),
             plate: None,
+            highlight: None,
         }
     }
 
@@ -231,6 +236,9 @@ impl Title {
         if let Some(plate) = &self.plate {
             value["shape"] = plate.value();
         }
+        if let Some(highlight) = &self.highlight {
+            value["highlight"] = highlight.value();
+        }
         value
     }
 
@@ -251,6 +259,7 @@ impl Title {
             title.color = color;
         }
         title.plate = value.get("shape").filter(|shape| shape.is_object()).map(Plate::from_value);
+        title.highlight = value.get("highlight").filter(|highlight| highlight.is_object()).map(Highlight::from_value);
         // Files from before titles wrapped keep their lines as they are written.
         title.wrap = value
             .get("wrap")
@@ -263,7 +272,7 @@ impl Title {
 }
 
 /// `#rrggbb` or `#rrggbbaa`.
-fn parse_color(text: &str) -> Option<[u8; 4]> {
+pub(crate) fn parse_color(text: &str) -> Option<[u8; 4]> {
     let digits = text.strip_prefix('#')?;
     if !matches!(digits.len(), 6 | 8) || !digits.is_ascii() {
         return None;
@@ -286,6 +295,7 @@ mod tests {
             color: [255, 128, 0, 200],
             wrap: Some(0.6),
             plate: None,
+            highlight: None,
         };
         assert_eq!(Title::from_value(&title.value()), title);
         // One that does not wrap says nothing of it, as files did before titles could.

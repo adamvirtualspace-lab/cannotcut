@@ -708,8 +708,7 @@ impl<'a> Composer<'a> {
             timed(Work::Clear, || picture.clear());
         }
         for (shot, ready) in shots.iter().zip(ready) {
-            let clip = shot.clip;
-            if let Some(title) = &clip.media.title {
+            if let Some(title) = &shot.title() {
                 // Words moving by their animators are drawn afresh for each frame; still ones
                 // once.
                 let posed = shot.pose.as_ref().filter(|pose| !pose.is_rest());

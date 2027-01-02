@@ -73,6 +73,7 @@ pub(crate) fn known() -> &'static Known {
             title: json!({
                 "text": 0, "font": 0, "size": 0, "color": 0, "wrap": 0,
                 "shape": { "width": 0, "height": 0, "round": 0, "hides": { "way": 0, "size": 0 } },
+                "highlight": { "on": 0, "color": 0, "starts": 0 },
             }),
             grade: Value::Object(grade),
         }

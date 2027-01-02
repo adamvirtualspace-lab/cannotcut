@@ -18,6 +18,8 @@ use crate::model::{
 };
 use crate::transform::{Framing, Transform};
 use crate::animate::Pose;
+use crate::highlight::Highlight;
+use crate::title::Title;
 use crate::style::{Aim, Drawn, Shadow};
 use crate::transition::{Phase, Reveal};
 
@@ -509,6 +511,7 @@ impl Timeline {
                     framing: Framing(vec![clip.transform_at(0)], clip.picture_grade(), Drawn::NONE),
                     reveal: Reveal::FULL,
                     pose: None,
+                    word: None,
                 }),
                 Some(nested) => {
                     let mut shot = nested.timeline.first_shot_of(photos)?;
@@ -719,6 +722,7 @@ fn shots_through<'a>(
             ),
             reveal: phase.reveal,
             pose: clip.pose_at(offset, timeline.rate()),
+            word: clip.word_at(offset, timeline.rate()),
         });
         return;
     };
@@ -792,9 +796,19 @@ pub struct Shot<'a> {
     pub reveal: Reveal,
     /// For words, how they look by their animators at this frame; None without animators.
     pub pose: Option<Pose>,
+    /// For words that light up as they are spoken, which one is.
+    pub word: Option<usize>,
 }
 
 impl Shot<'_> {
+    /// The words or shape to draw, with the word being spoken marked. Alike when they look alike.
+    pub fn title(&self) -> Option<Title> {
+        let title = self.clip.media.title.as_ref()?;
+        let highlight = title.highlight.as_ref().filter(|_| self.word.is_some());
+        let highlight = highlight.map(|highlight| Highlight { starts: Vec::new(), word: self.word, ..highlight.clone() });
+        Some(Title { highlight, ..title.clone() })
+    }
+
     /// The media file to decode, with relative paths of the timeline asked starting at
     /// `project_folder`. None when the media is missing.
     pub fn file(&self, project_folder: Option<&Path>) -> Option<PathBuf> {

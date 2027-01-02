@@ -1685,7 +1685,7 @@ impl App {
             .on_press(Message::TextAdded);
         let about = "Puts words over the picture at the playhead. Select the text clip to \
             change its words, face, size and colour; place it with Transform.";
-        let import = button(labelled(Icon::Text, "Import captions (.srt)", theme::ON_BUTTON))
+        let import = button(labelled(Icon::Text, "Import captions (.srt, .vtt)", theme::ON_BUTTON))
             .on_press(Message::Subtitles(crate::subtitle_panel::SubtitleAction::ImportAsked));
         column![
             add,
@@ -1811,6 +1811,41 @@ impl App {
             .and_then(|preview| Some(preview.timeline.clip(clip)?.1.media.title.as_ref()?.color))
             .unwrap_or(title.color);
         self.color_controls(clip, Ink::Fill, [red, green, blue])
+    }
+
+    /// Whether a text clip's words light up as they are spoken, and in what colour.
+    fn highlight_controls(&self, clip: ClipId, title: &Title) -> Element<'_, Message> {
+        // As its colour is dragged, before that is an edit.
+        let dragged = (self.title_drag.as_ref().and(self.preview.as_ref()))
+            .and_then(|preview| preview.timeline.clip(clip)?.1.media.title.as_ref()?.highlight.as_ref());
+        let highlight = dragged.or(title.highlight.as_ref());
+        let on = highlight.is_some_and(|highlight| highlight.on);
+        let small = |words: String| {
+            ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM)
+        };
+        let switch = button(ui_text(if on { "On" } else { "Off" }).size(theme::text_size(DETAIL_TEXT_SIZE)))
+            .padding([4, 8])
+            .style(if on { theme::on } else { theme::normal })
+            .on_press(Message::HighlightSet(!on));
+        let mut rows = column![
+            row![
+                small("Spoken word".to_string()).width(DETAIL_LABEL_WIDTH),
+                hint(switch, "Lights up each word in a colour of its own as it is spoken"),
+            ]
+            .spacing(8)
+            .align_y(Center),
+        ]
+        .spacing(8);
+        if let Some(highlight) = highlight.filter(|highlight| highlight.on) {
+            let timed = highlight.starts.len() == title.text.split_whitespace().count() && !highlight.starts.is_empty();
+            let about = if timed {
+                "Each word has a time of its own."
+            } else {
+                "The words share the line's time, longer ones more of it. Captions with word times (.vtt, or Whisper's .srt) are exact."
+            };
+            rows = rows.push(self.color_controls(clip, Ink::Spoken, highlight.color)).push(small(about.to_string()));
+        }
+        rows.into()
     }
 
     /// A shape's size, colour and corners.
@@ -2038,6 +2073,7 @@ impl App {
         }
         let wrap = wrap_row;
         let color = self.selected_clip().map(|clip| self.fill_controls(clip, title));
+        let highlight = self.selected_clip().map(|clip| self.highlight_controls(clip, title));
         let look = column![
             row![label("Face"), Row::with_children(faces).spacing(4)].spacing(8).align_y(Center),
             row![label(""), installed_row].spacing(8).align_y(Center),
@@ -2051,7 +2087,7 @@ impl App {
             wrap,
         ]
         .spacing(8);
-        column![section("Text".to_string())].push(words).push(look).push(color)
+        column![section("Text".to_string())].push(words).push(look).push(color).push(highlight)
         .spacing(8)
         .into()
     }

@@ -4,7 +4,7 @@
 use std::ops::Range;
 
 use ab_glyph::{Font, FontArc, GlyphId, PxScale, ScaleFont, point};
-use cannotcut_timeline::{Backdrop, Plate, Pose, Title, UnitLook, is_joined};
+use cannotcut_timeline::{Backdrop, Plate, Pose, Title, Unit, UnitLook, is_joined, units_of};
 
 use crate::emoji::{self, Ink};
 use crate::fonts::{fallback, load, title_face, unseen};
@@ -312,6 +312,11 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
     };
 
     let picture = (width as usize, height as usize);
+    // The word being spoken is in a colour of its own.
+    let lit = title.highlight.as_ref().and_then(|highlight| {
+        let (words, _) = units_of(&title.text, Unit::Word);
+        Some((words, highlight.word?, highlight.color.map(|channel| f32::from(channel) / 255.0)))
+    });
     // What is drawn in colours of its own, over the letters; none of it until there is some.
     let mut inks: Option<Inks> = None;
     for glyph in &laid {
@@ -343,6 +348,11 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
             continue;
         };
         let bounds = outlined.px_bounds();
+        let lit = lit.as_ref().filter(|(words, word, _)| words.get(glyph.character) == Some(&Some(*word)));
+        let lit = lit.map(|(.., color)| *color);
+        if let Some(color) = lit {
+            inks.get_or_insert_with(|| Inks::new(picture)).ink = color;
+        }
         if placing.is_still() {
             let opacity = placing.opacity;
             outlined.draw(|x, y, coverage| {
@@ -350,8 +360,11 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
                 let y = bounds.min.y as i64 + i64::from(y);
                 if (0..i64::from(width)).contains(&x) && (0..i64::from(height)).contains(&y) {
                     let at = y as usize * width as usize + x as usize;
-                    // Where glyphs overlap, the more covered wins: no seams.
-                    cover[at] = cover[at].max(coverage * opacity);
+                    match inks.as_mut().filter(|_| lit.is_some()) {
+                        Some(inks) => inks.cover(at, coverage * opacity),
+                        // Where glyphs overlap, the more covered wins: no seams.
+                        None => cover[at] = cover[at].max(coverage * opacity),
+                    }
                 }
             });
             continue;
@@ -374,7 +387,10 @@ pub fn draw_posed_title(title: &Title, size: (u32, u32), pose: Option<&Pose>) ->
         }
         let origin = [bounds.min.x - pad as f32, bounds.min.y - pad as f32];
         lay(picture, (own_width, own_height), origin, &placing, |at| [own[at]], |at, [coverage]| {
-            cover[at] = cover[at].max(coverage);
+            match inks.as_mut().filter(|_| lit.is_some()) {
+                Some(inks) => inks.cover(at, coverage),
+                None => cover[at] = cover[at].max(coverage),
+            }
         });
     }
 
@@ -391,11 +407,25 @@ struct Inks {
     size: (usize, usize),
     cells: Vec<Ink>,
     part: [usize; 4],
+    /// What letters put in are coloured.
+    ink: [f32; 3],
 }
 
 impl Inks {
     fn new(size: (usize, usize)) -> Self {
-        Self { size, cells: vec![[0.0; 4]; size.0 * size.1], part: [size.0, size.1, 0, 0] }
+        Self { size, cells: vec![[0.0; 4]; size.0 * size.1], part: [size.0, size.1, 0, 0], ink: [0.0; 3] }
+    }
+
+    /// Has a letter cover the pixel `at` this much, unless another does more.
+    fn cover(&mut self, at: usize, coverage: f32) {
+        if coverage <= self.cells[at][3] {
+            return;
+        }
+        let (x, y) = (at % self.size.0, at / self.size.0);
+        let part = &mut self.part;
+        *part = [part[0].min(x), part[1].min(y), part[2].max(x + 1), part[3].max(y + 1)];
+        let [red, green, blue] = self.ink.map(|channel| channel * coverage);
+        self.cells[at] = [red, green, blue, coverage];
     }
 
     /// Lays `drawn` over what there is, its top left corner at `origin` at rest.
@@ -1028,6 +1058,51 @@ mod tests {
         // As see-through as the title is.
         let faint = draw_title(&Title { color: [255, 255, 255, 128], ..title.clone() }, SIZE);
         assert_eq!(faint.alpha.iter().max(), Some(&128));
+    }
+
+    #[test]
+    fn the_word_being_spoken_has_a_colour_of_its_own() {
+        use cannotcut_timeline::{Animator, Highlight, Slot, TextAnimation, pose};
+        let size = (1280, 720);
+        let words = Title { size: 0.2, ..Title::new("HHH HHH HHH") };
+        let spoken = |word| Title {
+            highlight: Some(Highlight { color: [255, 120, 0], word: Some(word), ..Highlight::new() }),
+            ..words.clone()
+        };
+        let plain = draw_title(&words, size);
+        // How many pixels of each third of the words are orange, and how many white.
+        let counted = |drawn: &TitlePicture| {
+            let columns = (0..1280).filter(|x| (0..720).any(|y| drawn.alpha[y * 1280 + x] > 200));
+            let (left, right) = (columns.clone().min().unwrap(), columns.max().unwrap() + 1);
+            [0, 1, 2].map(|third| {
+                let wide = (right - left) / 3;
+                let (mut orange, mut white) = (0, 0);
+                for (x, y) in (0..720).flat_map(|y| (left + third * wide..left + (third + 1) * wide).map(move |x| (x, y))) {
+                    let ([red, green, blue], seen) = color_at(drawn, x, y);
+                    if seen == 255 {
+                        orange += i32::from((red - 1.0).abs() < 0.06 && (green - 0.47).abs() < 0.08 && blue < 0.1);
+                        white += i32::from(red.min(green).min(blue) > 0.93);
+                    }
+                }
+                (orange, white)
+            })
+        };
+        for word in 0..3 {
+            let drawn = draw_title(&spoken(word), size);
+            // The same letters as without, all of the one word in its colour and the others not.
+            assert!(drawn.alpha.iter().zip(&plain.alpha).all(|(lit, was)| lit.abs_diff(*was) <= 1));
+            for (third, (orange, white)) in counted(&drawn).into_iter().enumerate() {
+                let (most, none) = if third == word { (orange, white) } else { (white, orange) };
+                assert!(most > 2000 && none == 0, "word {word}, {third}: {orange} orange, {white} white");
+            }
+        }
+        // Moved by an animator it is still the one.
+        let mut animation = TextAnimation::NONE;
+        animation.set(Slot::In, Some(Animator { rotation: 20.0, blur: 0.002, ..Animator::STILL }));
+        let title = spoken(1);
+        let turned = draw_posed_title(&title, size, Some(&pose(&title.text, &animation, 0.3, 3.0)));
+        let [first, middle, last] = counted(&turned);
+        assert!(middle.0 > 1000 && first.0 == 0 && last.0 == 0 && first.1 > 1000);
     }
 
     #[test]

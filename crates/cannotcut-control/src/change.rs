@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cannotcut_timeline::{
-    CANVAS_SIDES, FRAME_RATES, Rate, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME,
+    CANVAS_SIDES, FRAME_RATES, Rate, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Highlight, Keyed, Keyframes, MOST_VOLUME,
     NewClip, PITCHES, Part, Placement, Property, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
     TextAnimation, TextProperty, Timeline, Plate, Title, TitleFont, ToneCurve, Track, TrackKind,
     Transform, Transition, Vocals, VolumeProperty, Unit, Order, Curve, Field, Fit, Hide, HideWay, presets, text_presets,
@@ -312,11 +312,12 @@ fn unknown_font(font: &str) -> String {
     why
 }
 
-/// The words, face, size and colour in `args`, over `title`.
-fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
+/// The words, face, size and colour in `args`, over `title`. `time` gives the seconds of the
+/// clip's own time at a frame counted from its start.
+fn titled(mut title: Title, args: &Args, time: impl Fn(i64) -> f32) -> Result<(Title, bool), String> {
     let mut changed = false;
     if let Some(text) = args.text("text")? {
-        title.text = text.to_string();
+        title = title.with_text(text);
         changed = true;
     }
     if let Some(font) = args.text("font")? {
@@ -354,6 +355,36 @@ fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
             return Err(format!("color \"{color}\" is not \"#rrggbb\" or \"#rrggbbaa\""));
         };
         title.color = [bytes[0], bytes[1], bytes[2], bytes.get(3).copied().unwrap_or(255)];
+        changed = true;
+    }
+    if let Some(highlight) = args.text("highlight")? {
+        let now = title.highlight.take().unwrap_or_default();
+        title.highlight = Some(match highlight {
+            "off" => Highlight { on: false, ..now },
+            "on" => Highlight { on: true, ..now },
+            color => {
+                let hex = color.strip_prefix('#').unwrap_or(color);
+                let bytes = u32::from_str_radix(hex, 16).ok().filter(|_| hex.len() == 6);
+                let [_, red, green, blue] = bytes
+                    .ok_or_else(|| format!("highlight \"{color}\" is not \"#rrggbb\", \"on\" or \"off\""))?
+                    .to_be_bytes();
+                Highlight { on: true, color: [red, green, blue], ..now }
+            }
+        });
+        changed = true;
+    }
+    if let Some(starts) = args.get("word_starts") {
+        let frames: Option<Vec<i64>> = starts.as_array().and_then(|starts| starts.iter().map(Value::as_i64).collect());
+        let frames = frames.ok_or("\"word_starts\" must be a list of frames")?;
+        let count = title.text.split_whitespace().count();
+        if !frames.is_empty() && frames.len() != count {
+            return Err(format!("word_starts has {} frames, and there are {count} words: give one for each, or [] to share the time", frames.len()));
+        }
+        if !frames.is_sorted() {
+            return Err("word_starts must be in order".to_string());
+        }
+        let now = title.highlight.take().unwrap_or_default();
+        title.highlight = Some(Highlight { starts: frames.into_iter().map(time).collect(), ..now });
         changed = true;
     }
     if let Some(plate) = &mut title.plate {
@@ -405,7 +436,7 @@ fn titled(mut title: Title, args: &Args) -> Result<(Title, bool), String> {
 
 fn add_shape(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<Edit, String> {
     let rate = timeline.rate();
-    let (shape, _) = titled(Title::shape(Plate { width: 0.5, height: 0.3, round: [0.0; 4], hides: None }), args)?;
+    let (shape, _) = titled(Title::shape(Plate { width: 0.5, height: 0.3, round: [0.0; 4], hides: None }), args, |_| 0.0)?;
     let at = args.int("at")?.or(playhead).unwrap_or(0).max(0);
     let duration = args.int("duration")?.unwrap_or_else(|| (TEXT_SECONDS * rate.as_f64()).round() as i64);
     if duration < 1 {
@@ -427,7 +458,7 @@ fn add_shape(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<
 
 fn add_text(timeline: &Timeline, playhead: Option<i64>, args: &Args) -> Result<Edit, String> {
     let rate = timeline.rate();
-    let (title, _) = titled(Title::new("Text"), args)?;
+    let (title, _) = titled(Title::new("Text"), args, |frame| (frame as f64 / rate.as_f64()) as f32)?;
     if title.text.trim().is_empty() {
         return Err("\"text\" is needed".to_string());
     }
@@ -629,22 +660,24 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     if let Some(on) = args.flag("transparency")? {
         edits.push(Edit::SetTransparency { clip: clip.id, on });
     }
-    let words = ["text", "font", "size", "color", "wrap"].iter().chain(&SHAPE_ARGUMENTS).any(|name| args.has(name));
+    let words = ["text", "font", "size", "color", "wrap", "highlight", "word_starts"].iter().chain(&SHAPE_ARGUMENTS).any(|name| args.has(name));
     if words {
         let Some(title) = clip.media.title.clone() else {
             return Err("text, font, size, color, wrap, width, height and round are for text clips and shapes".to_string());
         };
         let given = |names: &[&str]| names.iter().any(|name| args.has(name));
-        if title.plate.is_some() && given(&["text", "font", "size", "wrap"]) {
-            return Err("text, font, size and wrap are for text clips; this is a shape".to_string());
+        if title.plate.is_some() && given(&["text", "font", "size", "wrap", "highlight", "word_starts"]) {
+            return Err("text, font, size, wrap, highlight and word_starts are for text clips; this is a shape".to_string());
         }
         if title.plate.is_none() && given(&SHAPE_ARGUMENTS) {
             return Err("width, height and round are for shapes; this is a text clip".to_string());
         }
-        let (title, _) = titled(title, args)?;
+        let rate = timeline.rate().as_f64();
+        let time = |frame: i64| ((clip.source_start as f64 + frame as f64 * clip.speed) / rate) as f32;
+        let (title, _) = titled(title, args, time)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }
-    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, pitch, fade_in, fade_out, soften_s, soften_p, limit_peaks, transparency, text, font, size, color, wrap")
+    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, pitch, fade_in, fade_out, soften_s, soften_p, limit_peaks, transparency, text, font, size, color, wrap, highlight, word_starts")
 }
 
 /// Refuses changing numbers that go by their keyframes: their own value would not be seen.
