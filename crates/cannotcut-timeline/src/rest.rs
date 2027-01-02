@@ -44,7 +44,7 @@ pub(crate) fn known() -> &'static Known {
         let mut transform = Transform::IDENTITY.value();
         // As files had it before width and height were apart.
         transform["scale"] = Value::Null;
-        let project = json!({ "format": 0, "rate": null, "light": 0, "canvas": 0, "assets": 0, "folders": 0 });
+        let project = json!({ "format": 0, "rate": null, "rate_chosen": 0, "light": 0, "canvas": 0, "assets": 0, "folders": 0 });
         let clip = json!({
             "volume": 0, "volume_keys": keys::<VolumeProperty>(), "vocals": 0, "transparency": 0,
             "pitch": 0, "fade_in": 0, "fade_out": 0, "limit": 0, "dips": 0, "steady": 0,

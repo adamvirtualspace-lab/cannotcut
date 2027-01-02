@@ -541,6 +541,22 @@ mod tests {
     }
 
     #[test]
+    fn the_frame_rate_is_set_and_clips_stay_when_they_were() {
+        let mut host = memory();
+        let clip = call(&mut host, "add_text", json!({ "text": "Hi", "at": 30, "duration": 60 })).unwrap()["clip"].clone();
+        call(&mut host, "set_frame_rate", json!({ "fps": 29.97 })).unwrap();
+        assert_eq!(host.timeline().rate(), Rate::new(30000, 1001));
+        call(&mut host, "set_frame_rate", json!({ "fps": 60 })).unwrap();
+        let shown = call(&mut host, "get_clip", json!({ "clip": clip })).unwrap();
+        assert_eq!((&shown["start"], &shown["end"]), (&json!(60), &json!(180)));
+        assert_eq!(call(&mut host, "get_project", json!({})).unwrap()["fps_chosen"], true);
+        assert!(call(&mut host, "set_frame_rate", json!({ "fps": 500 })).unwrap_err().contains("from 1 to 240"));
+        assert!(call(&mut host, "set_frame_rate", json!({})).is_err());
+        call(&mut host, "set_frame_rate", json!({ "from_first_clip": true })).unwrap();
+        assert!(!host.timeline().is_rate_chosen());
+    }
+
+    #[test]
     fn a_batch_is_one_step_and_all_or_nothing() {
         let mut host = memory();
         let steps = json!([

@@ -401,6 +401,22 @@ impl<P: Keyed> Keyframes<P> {
         self.0.iter_mut().flatten().for_each(|key| key.at += by);
     }
 
+    /// Moves every key to where `to` takes it, which leaves them in order; of several that come
+    /// to the same frame the last stays.
+    pub(crate) fn remap(&mut self, to: impl Fn(i64) -> i64) {
+        for keys in &mut self.0 {
+            keys.iter_mut().for_each(|key| key.at = to(key.at));
+            let mut kept: Vec<Key> = Vec::with_capacity(keys.len());
+            for key in keys.drain(..) {
+                if kept.last().is_some_and(|last| last.at == key.at) {
+                    kept.pop();
+                }
+                kept.push(key);
+            }
+            *keys = kept;
+        }
+    }
+
     /// Takes away all of `property`'s keys.
     pub fn clear(&mut self, property: P) {
         self.0[property.place()].clear();

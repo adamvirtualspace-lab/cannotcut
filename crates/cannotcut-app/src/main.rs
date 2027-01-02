@@ -526,6 +526,8 @@ enum Message {
     VolumeKeyStepped(bool),
     /// The film's width and height, chosen; None takes the first clip's.
     CanvasChosen(Option<(u32, u32)>),
+    /// The film's frame rate.
+    RateChosen(panels::RateChoice),
     /// The selected clip made just large enough to fill the frame, in the middle of it.
     FillFrame,
     /// The selected clip's picture placed anew, while a slider or a handle on the picture is
@@ -1174,6 +1176,9 @@ struct App {
     /// Counts steps in and out, so that what was loaded for a project no longer shown is left
     /// alone.
     nest_step: u64,
+    /// The rate frames are counted at, and the `nest_step` of the project that runs at it: see
+    /// `follow_rate`.
+    rate_followed: (u64, Rate),
     /// The pictures at the playhead, the bottom one first.
     layers: Vec<Layer>,
     /// The sources being got ready for the clips after the next cut.
@@ -1574,6 +1579,7 @@ impl App {
             parents: Vec::new(),
             unchanged: Timeline::new("Untitled", EMPTY_PROJECT_RATE),
             nest_step: 0,
+            rate_followed: (0, EMPTY_PROJECT_RATE),
             layers: Vec::new(),
             warming: Vec::new(),
             sound: Player::start(settings.sound_output.clone()),
@@ -1759,6 +1765,7 @@ impl App {
         self.stop_playing();
         self.warming.clear();
         self.playhead = 0;
+        self.rate_followed = (self.nest_step, self.history.timeline().rate());
         // The old project's files are closed; the new one's open as the playhead reaches them.
         self.sources.clear();
         self.adding.clear();
@@ -2285,6 +2292,7 @@ impl App {
         self.nest_step += 1;
         self.notice = None;
         self.playhead = frame;
+        self.rate_followed = (self.nest_step, self.history.timeline().rate());
         // Decoders stay open: they are known by file, so the pictures inside carry on.
         self.timeline_changed()
     }
@@ -3765,6 +3773,16 @@ impl App {
                 if let Some(frame) = self.next_volume_key(forward) {
                     return self.move_playhead(frame);
                 }
+            }
+            Message::RateChosen(choice) => {
+                let timeline = self.history.timeline();
+                let edit = match choice {
+                    panels::RateChoice::Rate(rate) => Edit::SetRate { rate, chosen: true },
+                    panels::RateChoice::FirstClip(rate) => {
+                        Edit::SetRate { rate: rate.unwrap_or(timeline.rate()), chosen: false }
+                    }
+                };
+                return self.edit(&edit);
             }
             Message::CanvasChosen(size) => return self.edit(&Edit::SetCanvas { size }),
             Message::FillFrame => {
@@ -6137,9 +6155,27 @@ impl App {
         Task::none()
     }
 
+    /// When the project came to run at another rate, by an edit or by undoing one, what is counted
+    /// in its frames stays at the time it was.
+    fn follow_rate(&mut self) {
+        let now = (self.nest_step, self.history.timeline().rate());
+        let (step, before) = std::mem::replace(&mut self.rate_followed, now);
+        if (step, before) == now || step != now.0 {
+            return;
+        }
+        let times = now.1.as_f64() / before.as_f64();
+        self.playhead = (self.playhead as f64 * times).round() as i64;
+        if let Some(view) = &mut self.timeline_view {
+            view.scale /= times as f32;
+            view.start *= times as f32;
+        }
+        self.rate_changed(times);
+    }
+
     /// The timeline was edited: what is under the playhead may be something else now.
     fn timeline_changed(&mut self) -> Task<Message> {
         self.stop_playing();
+        self.follow_rate();
         let timeline = self.history.timeline();
         self.preview = None;
         let there: HashSet<ClipId> =

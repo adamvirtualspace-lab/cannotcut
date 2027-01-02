@@ -2782,11 +2782,6 @@ impl App {
     fn project_details(&self) -> Element<'_, Message> {
         let timeline = self.history.timeline();
         let rate = timeline.rate();
-        let fps = if rate.den == 1 {
-            rate.num.to_string()
-        } else {
-            format!("{:.3}", rate.as_f64())
-        };
         let file = self
             .project_path
             .as_deref()
@@ -2794,7 +2789,7 @@ impl App {
         column![
             section(project_name(self.project_path.as_deref(), timeline)),
             detail("File", file),
-            detail("Frame rate", format!("{fps} fps")),
+            self.rate_control(),
             detail("Length", timecode(timeline.duration(), rate)),
             detail("Tracks", timeline.tracks().len().to_string()),
             self.canvas_control(),
@@ -2805,6 +2800,34 @@ impl App {
         ]
         .spacing(8)
         .padding(PANEL_PADDING)
+        .into()
+    }
+
+    /// How many frames a second the film has: a usual rate to pick, or the first clip's.
+    fn rate_control(&self) -> Element<'_, Message> {
+        let timeline = self.history.timeline();
+        let own = RateChoice::FirstClip(timeline.first_clip_rate());
+        let now = if timeline.is_rate_chosen() { RateChoice::Rate(timeline.rate()) } else { own };
+        let mut choices = vec![own];
+        choices.extend(FRAME_RATES.map(|(num, den)| RateChoice::Rate(Rate::new(num, den))));
+        // One from a file, or an agent, is there too.
+        if !choices.contains(&now) {
+            choices.push(now);
+        }
+        let list = iced::widget::pick_list(choices, Some(now), Message::RateChosen)
+            .font(theme::body_font())
+            .text_size(theme::text_size(DETAIL_TEXT_SIZE))
+            .width(Fill);
+        row![
+            ui_text("Frame rate")
+                .size(theme::text_size(DETAIL_TEXT_SIZE))
+                .font(theme::small_font())
+                .color(theme::TEXT_DIM)
+                .width(DETAIL_LABEL_WIDTH),
+            list,
+        ]
+        .spacing(8)
+        .align_y(Center)
         .into()
     }
 
@@ -3463,6 +3486,31 @@ fn volume_row<'a>(volume: f32, keying: Keying, draft: Option<&(NumberKey, String
 /// A shape for the film to pick, in Details while no clip is selected.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct CanvasChoice(Option<(u32, u32)>);
+
+/// Frames a second, as fractions.
+const FRAME_RATES: [(u32, u32); 9] =
+    [(24000, 1001), (24, 1), (25, 1), (30000, 1001), (30, 1), (50, 1), (60000, 1001), (60, 1), (120, 1)];
+
+/// A frame rate for the film, as listed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum RateChoice {
+    /// The first clip's, when there is one.
+    FirstClip(Option<Rate>),
+    Rate(Rate),
+}
+
+impl std::fmt::Display for RateChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let fps = |rate: Rate| {
+            if rate.den == 1 { rate.num.to_string() } else { format!("{:.3}", rate.as_f64()) }
+        };
+        match self {
+            Self::FirstClip(None) => f.write_str("As the first clip"),
+            Self::FirstClip(Some(rate)) => write!(f, "First clip's ({} fps)", fps(*rate)),
+            Self::Rate(rate) => write!(f, "{} fps", fps(*rate)),
+        }
+    }
+}
 
 const CANVASES: &[CanvasChoice] = &[
     CanvasChoice(None),

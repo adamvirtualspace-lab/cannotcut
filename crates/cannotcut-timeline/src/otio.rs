@@ -60,6 +60,9 @@ impl Timeline {
     pub fn to_otio(&self) -> String {
         let mut metadata = self.metadata.clone();
         let mut own = json!({ "format": FORMAT, "rate": rate_json(self.rate), "light": self.light });
+        if self.rate_chosen {
+            own["rate_chosen"] = json!(true);
+        }
         if let Some((width, height)) = self.canvas {
             own["canvas"] = json!([width, height]);
         }
@@ -145,6 +148,7 @@ impl Timeline {
             next_id: 0,
             light: LIGHT,
             canvas: own.as_ref().and_then(read_canvas),
+            rate_chosen: own.as_ref().is_some_and(is_rate_chosen),
             assets: own.as_ref().map(read_assets).unwrap_or_default(),
             folders: Vec::new(),
             newer: own.as_ref().is_some_and(|own| format_in(own) > FORMAT),
@@ -440,6 +444,9 @@ fn read_transition(transition: &Object, rate: Rate) -> Result<Transition, Error>
 /// metadata.
 fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
     let mut own = json!({ "rate": rate_json(inner.rate), "light": inner.light });
+    if inner.rate_chosen {
+        own["rate_chosen"] = json!(true);
+    }
     if let Some((width, height)) = inner.canvas {
         own["canvas"] = json!([width, height]);
     }
@@ -808,6 +815,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
             .filter(|light| light.is_finite())
             .unwrap_or(LIGHT),
         canvas: read_canvas(&own),
+        rate_chosen: is_rate_chosen(&own),
         assets: read_assets(&own),
         folders: Vec::new(),
         tracks: Vec::new(),
@@ -950,6 +958,10 @@ fn read_fade(own: &Value, key: &str) -> i64 {
 /// What is heard of a clip's sound, from its own metadata.
 fn read_vocals(own: &Value) -> Vocals {
     own.get("vocals").and_then(Value::as_str).and_then(Vocals::from_key).unwrap_or_default()
+}
+
+fn is_rate_chosen(own: &Value) -> bool {
+    own.get("rate_chosen") == Some(&Value::Bool(true))
 }
 
 /// The canvas kept in a project's own part; one no film can have is ignored.

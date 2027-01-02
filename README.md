@@ -72,6 +72,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Start from a ready-made look: black & white, warm, cool, vivid, faded, film or dream
 
 **Finish**
+- Set the film's frame rate at any time: everything keeps its place in time
 - Pick the canvas (16:9, 9:16, 4:5, 1:1 or any size) and scale landscape clips to fill a portrait film; they stay sharp
 - Export to MP4, up to 4K, and see how loud the film is first
 - Save a frame as a picture with the camera button, for a thumbnail

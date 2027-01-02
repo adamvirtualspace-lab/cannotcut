@@ -1,0 +1,84 @@
+# Next round for cannotcut
+
+Collected 2 January 2027, while editing Devlog 12. **Nothing here is built.** It waits for "execute".
+
+| # | What | From | Size |
+|---|---|---|---|
+| 1 | Emoji in colour | Adam | medium |
+| 2 | Transition out | Adam | medium |
+| 3 | Voice cleanup: softer P and S | Adam | medium |
+| 4 | Clips that stay with their picture | Claude | large |
+| 5 | Subtitles with the spoken word highlighted | Claude | medium |
+| 6 | Photos that come in at a useful length | Claude | small |
+
+Suggested order: 2, 1, 6, 3, 5, 4.
+
+## 1. Emoji in colour
+
+**Now:** an emoji typed in a text clip comes out as a white line drawing. Seen on "2 years later, the
+game is nowhere to be seen 🤣" (0:04 to 0:07).
+
+**Why:** Caveat has no emoji, so `glyph_for` (`cannotcut-export/src/title.rs`) finds a font that has
+one. `ab_glyph` then gives only the glyph's outline, and `colored` fills the whole title with one colour.
+
+**Wanted:** the emoji's own colours, with the words still in the title's colour.
+- Draw the colour layers of the emoji font (Segoe UI Emoji keeps them in its `COLR` table). `ab_glyph`
+  cannot; this needs another crate or a small reader of our own.
+- `TitlePicture` already has colour for each 2x2 pixels, so its format can stay. Only `colored` assumes one.
+- Shadow, outline and animators should work on emoji as on letters.
+- Emoji made of several characters (skin tones, families, flags) need joining into one glyph.
+- Test: a red heart is red in the viewer and in the export, and the words beside it stay white.
+
+## 2. Transition out
+
+**Now:** a clip has only a transition in. Two touching clips can cross dissolve, but a clip alone on top
+of another can only vanish in one frame.
+
+**Wanted:** fade, wipe and the rest at a clip's end too. The strip behind a caption has to leave with it:
+today the words can fade out, but the strip stays and then pops off.
+
+The full technical note is in [transition-out.md](transition-out.md).
+
+## 3. Voice cleanup: softer P and S
+
+**Now:** the Audio tab has volume, pitch, loudness and a peak limiter. Nothing treats a voice's P and S.
+
+**Measured in Devlog 12** (five of the voice files): the loudest S sounds are about as loud as the whole
+voice around them (-0.1 to +1.5 dB), and there are 22 to 43 strong ones a minute.
+
+**Wanted:** a "Voice" part in the Audio tab, with two sliders, both off at first:
+- **Soften S:** turns down about 5 to 10 kHz, only in the moments an S is too loud (a de-esser).
+- **Soften P:** turns down the thump under about 120 Hz, only when it jumps (a de-popper). A low voice also
+  lives near there, so it must react to sudden thumps and not cut the bass all the time.
+- A "hear only what is taken away" button, to set them by ear.
+- In `Mixer`, so playing and exporting sound the same, and before the limiter.
+- Works on several selected clips at once. MCP: two numbers on `set_clip`.
+- A P that is already distorted in the recording cannot be fully repaired.
+
+## 4. Clips that stay with their picture
+
+**Now:** tracks are independent. When a clip on the main track gets shorter, everything after it on that
+track moves, and the voice, notes and overlays stay.
+
+**Seen in Devlog 12:** a small trim near 5:57 moved all later pictures 71 frames (1.2 s) earlier. All 58
+commit notes and 58 node counts then changed late, with nothing to warn about it.
+
+**Wanted:** attach a clip to the one under it, so it moves along.
+- Right-click: "Attach to the clip below" and "Detach". A small mark shows it.
+- When an edit on a magnetic track would leave other tracks behind, say so, with "Move them too".
+  This alone would have caught it, and is a good first step.
+
+## 5. Subtitles with the spoken word highlighted
+
+**Now:** a text clip has one colour. Devlog 12's look took 683 white lines plus 1,780 orange one-word
+clips laid exactly on top. Changing a word means changing both.
+
+**Wanted:** a "highlight" on a text clip: a colour, and when each word starts.
+- One clip per line. The Subtitles tab edits it as now.
+- Word times come from a captions file that has them, or are spread evenly over the line.
+
+## 6. Photos that come in at a useful length
+
+**Now:** a PNG can be added, but it is 2 frames long. For the cafe photos I turned each one into a video first.
+
+**Wanted:** photos come in at 5 seconds and can be made as long as you like.

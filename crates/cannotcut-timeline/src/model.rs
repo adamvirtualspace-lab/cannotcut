@@ -873,6 +873,8 @@ pub struct Timeline {
     pub name: String,
     pub metadata: Map<String, Value>,
     pub(crate) rate: Rate,
+    /// Whether that was chosen; else it is the first clip's.
+    pub(crate) rate_chosen: bool,
     /// Timecode of the first frame, in frames.
     pub(crate) start: i64,
     /// Shared, so keeping an earlier state of the timeline for undo copies only the tracks an
@@ -906,6 +908,7 @@ impl Timeline {
             name: name.into(),
             metadata: Map::new(),
             rate,
+            rate_chosen: false,
             start: 0,
             tracks: vec![Arc::new(Track {
                 magnetic: true,
@@ -962,6 +965,7 @@ impl Timeline {
         self.name == other.name
             && self.metadata == other.metadata
             && self.rate == other.rate
+            && self.rate_chosen == other.rate_chosen
             && self.start == other.start
             && self.stack == other.stack
             && self.light == other.light

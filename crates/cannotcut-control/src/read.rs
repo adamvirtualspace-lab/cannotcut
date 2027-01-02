@@ -59,6 +59,7 @@ pub fn project(host: &dyn Host) -> Value {
         "state": state(host),
         "name": timeline.name,
         "fps": rate.as_f64(),
+        "fps_chosen": timeline.is_rate_chosen(),
         "rate": [rate.num, rate.den],
         "duration_frames": timeline.duration(),
         "duration_seconds": seconds(timeline, timeline.duration()),

@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use cannotcut_timeline::{
-    CANVAS_SIDES, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME,
+    CANVAS_SIDES, FRAME_RATES, Rate, Clip, ClipId, Edge, Edit, GRADE_PROPERTIES, Grade, GradeProperty, Keyed, Keyframes, MOST_VOLUME,
     NewClip, PITCHES, Part, Placement, Property, Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES,
     TextAnimation, TextProperty, Timeline, Plate, Title, TitleFont, ToneCurve, Track, TrackKind,
     Transform, Transition, Vocals, VolumeProperty, Unit, Order, Curve, Field, Fit, Hide, HideWay, presets, text_presets,
@@ -21,10 +21,10 @@ const SHAPE_ARGUMENTS: [&str; 9] =
 const TRANSITION_SECONDS: f64 = 1.0;
 
 /// The tools that make one edit each, which a batch can take.
-pub const EDITS: [&str; 29] = [
+pub const EDITS: [&str; 30] = [
     "add_media", "add_shape", "add_text", "add_track", "remove_track", "move_track", "set_track", "move_clip",
     "trim_clip", "split_clip", "delete_clips", "set_clip", "set_transform", "set_grade", "set_style",
-    "set_text_animation", "set_transition", "set_keyframe", "remove_keyframe", "set_canvas", "set_light",
+    "set_text_animation", "set_transition", "set_keyframe", "remove_keyframe", "set_canvas", "set_frame_rate", "set_light",
     "replace_media", "replace_words", "import_captions",
     "match_loudness", "dip_music", "set_marker", "paste_look", "ripple_time",
 ];
@@ -75,6 +75,7 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String
         "set_keyframe" => key_edit(timeline, args, true)?,
         "remove_keyframe" => key_edit(timeline, args, false)?,
         "set_canvas" => set_canvas(args)?,
+        "set_frame_rate" => set_frame_rate(timeline, args)?,
         "set_light" => Edit::SetLight { angle: args.need_number("angle")? as f32 },
         _ => return Err(format!("there is no tool \"{tool}\"")),
     };
@@ -161,6 +162,19 @@ fn paste_look(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         return Err("none of that is something both clips have".to_string());
     }
     Ok(Edit::Many { label: "Paste look", edits })
+}
+
+fn set_frame_rate(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
+    if args.flag("from_first_clip")?.unwrap_or(false) {
+        if args.has("fps") {
+            return Err("give \"fps\" or \"from_first_clip\", not both".to_string());
+        }
+        return Ok(Edit::SetRate { rate: timeline.first_clip_rate().unwrap_or(timeline.rate()), chosen: false });
+    }
+    let fps = args.need_number("fps")?;
+    let rate = Rate::from_f64(fps).filter(|rate| FRAME_RATES.contains(&rate.as_f64()));
+    let rate = rate.ok_or_else(|| format!("fps must be from {} to {}", FRAME_RATES.start(), FRAME_RATES.end()))?;
+    Ok(Edit::SetRate { rate, chosen: true })
 }
 
 fn set_canvas(args: &Args) -> Result<Edit, String> {

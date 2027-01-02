@@ -572,6 +572,15 @@ fn build() -> Value {
             &[],
         ),
         tool(
+            "set_frame_rate",
+            "Sets how many frames a second the film has. Everything stays at the time it was, to the nearest frame, but frame numbers change: look at get_project again before using any. A project not told otherwise runs at its first clip's rate.",
+            json!({
+                "fps": number("Such as 24, 25, 29.97, 30 or 60; from 1 to 240"),
+                "from_first_clip": flag("true goes back to the first clip's rate"),
+            }),
+            &[],
+        ),
+        tool(
             "set_light",
             "Turns the project's light: the way shadows aimed at the light fall, in degrees clockwise from right (45 is down and right).",
             json!({ "angle": number("Degrees, -180 to 180") }),

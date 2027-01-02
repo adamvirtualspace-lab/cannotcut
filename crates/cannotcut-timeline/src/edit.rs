@@ -371,9 +371,12 @@ pub enum Edit {
     RemoveFolder {
         path: String,
     },
-    /// Runs the timeline at another frame rate, which only one without clips can change to.
+    /// Runs the timeline at another frame rate; everything on it stays when it was, to the
+    /// nearest frame.
     SetRate {
         rate: Rate,
+        /// Kept whatever clips come; else the first of them brings its own.
+        chosen: bool,
     },
     /// Several edits made as one, to undo as one.
     Many {
@@ -532,7 +535,6 @@ pub enum EditError {
     /// A folder is there already, by that name whatever its capitals, or it would go in itself.
     FolderTaken,
     /// The frame rate cannot change once there are clips.
-    HasClips,
     /// The edge cannot move that far; these are the amounts it can move.
     TrimTooFar { allowed: RangeInclusive<i64> },
     /// An edit of chosen clips was given none.
@@ -555,7 +557,6 @@ impl fmt::Display for EditError {
             Self::NoSuchAsset(_) => f.write_str("that media is no longer in the project"),
             Self::NoSuchFolder => f.write_str("that folder is no longer in the project"),
             Self::FolderTaken => f.write_str("there is a folder with that name already"),
-            Self::HasClips => f.write_str("the frame rate is set by the clips already there"),
             Self::NothingToSplit => f.write_str("there is no clip to split there"),
             Self::TrimTooFar { allowed } => write!(
                 f,
@@ -983,12 +984,8 @@ impl Timeline {
                 self.move_folder(path, parent_folder(path));
                 Ok(None)
             }
-            Edit::SetRate { rate } => {
-                if !self.has_no_clips() {
-                    return Err(EditError::HasClips);
-                }
-                self.start = self.rate.rescale(self.start, *rate);
-                self.rate = *rate;
+            Edit::SetRate { rate, chosen } => {
+                self.set_rate(*rate, *chosen)?;
                 Ok(None)
             }
             Edit::SetLight { angle } => {
@@ -1296,9 +1293,9 @@ impl Timeline {
     }
 
     /// The rate the timeline runs at once `asset` is on it: the first clip with pictures decides
-    /// it, if there are no clips yet.
+    /// it, if there are no clips yet and no rate was chosen.
     pub fn rate_with(&self, asset: &Asset) -> Rate {
-        if self.has_no_clips() && !asset.sound { asset.media.rate } else { self.rate }
+        if self.has_no_clips() && !self.rate_chosen && !asset.sound { asset.media.rate } else { self.rate }
     }
 
     /// The main track, which clips go on by themselves: the lowest magnetic video track, so that
@@ -1361,7 +1358,7 @@ impl Timeline {
         }
         let mut edits = vec![Edit::AddAssets { assets: vec![asset.clone()] }];
         if rate != self.rate {
-            edits.push(Edit::SetRate { rate });
+            edits.push(Edit::SetRate { rate, chosen: false });
         }
         let track = track.unwrap_or_else(|| {
             let (track, add) = self.track_for(asset);
@@ -2644,7 +2641,6 @@ mod tests {
         history.apply(&edit).unwrap();
         assert_eq!(history.timeline().rate(), Rate::new(60, 1));
         assert_eq!(history.timeline().duration(), 600);
-        assert!(history.apply(&Edit::SetRate { rate: Rate::new(24, 1) }).is_err());
         history.undo();
         assert_eq!(history.timeline().rate(), Rate::new(30, 1));
     }

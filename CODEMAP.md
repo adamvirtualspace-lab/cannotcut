@@ -67,6 +67,7 @@ run with `cargo run --release -p cannotcut-app`. `package.ps1` and
 | `style.rs` | 441 | `Style`: `Shadow` and `Line`, outside and inside; `Backdrop`, the box behind words; `StyleProperty`. `has_edges` is without the backdrop, which needs no distance field. |
 | `subtitles.rs` | 446 | Tracks of captions: `subtitle_tracks` (which are), `subtitle_lines`, `find` and `rewrite` over several lines, `read_srt` / `write_srt`, `import`. |
 | `ripple.rs` | 507 | Time out of, or into, every track at once: `Change`, `sped` (pictures played faster in place of a cut), `carried` (words, shapes and music, not cut), `music_tracks`, `Fit`. Behind `Edit::RemoveTime` and `Edit::InsertTime`. |
+| `retime.rs` | 270 | `Edit::SetRate`: the timeline at another frame rate, every count of frames made anew. The editor's own (playhead, view, range) follow in `App::follow_rate`. |
 | `markers.rs` | 145 | `Marker`, `Timeline::markers` (kept as OTIO markers), `chapters` for YouTube. |
 | `steady.rs` | 600 | A clip's shake taken out: `Shake` (how the camera moved and the picture bent, frame to frame, kept in the project), `Steady` with its `Smoothing` (which `Parts`, how smooth, most zoom); `at` a media frame gives a `Read`, reaching drawing as `Drawn::steady`. |
 | `looks.rs` | 118 | `paste_look`: parts (`Part`) of a clip's look for another. |

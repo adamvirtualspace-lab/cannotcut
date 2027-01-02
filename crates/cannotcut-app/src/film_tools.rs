@@ -346,6 +346,13 @@ impl App {
         }
     }
 
+    /// The film runs at another rate, one frame of it now being `times` as many.
+    pub(super) fn rate_changed(&mut self, times: f64) {
+        let now = |frame: i64| (frame as f64 * times).round() as i64;
+        self.film_tools.range = self.film_tools.range.map(|(from, to)| (now(from), now(to))).filter(|(from, to)| to > from);
+        self.film_tools.pauses = None;
+    }
+
     /// Escape: takes away the range marked, or the pauses shown. Whether there was one.
     pub(super) fn film_marks_cleared(&mut self) -> bool {
         self.film_tools.range.take().is_some() | self.film_tools.pauses.take().is_some()
