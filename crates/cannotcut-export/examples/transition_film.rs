@@ -12,7 +12,7 @@ use std::sync::{Arc, mpsc};
 
 use cannotcut_export::{Event, Export, Options};
 use cannotcut_timeline::{
-    Edit, Media, NewClip, Placement, Rate, Timeline, Transition, presets,
+    Edge, Edit, Media, NewClip, Placement, Rate, Timeline, Transition, presets,
 };
 
 const CLIP_SECONDS: i64 = 6;
@@ -64,6 +64,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     timeline.apply(&Edit::SetTransition {
         clip: placed[1],
+        edge: Edge::Start,
         transition: Some(transition),
     })?;
     if let Some(project) = &project {

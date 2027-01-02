@@ -242,9 +242,11 @@ pub enum Edit {
         clip: ClipId,
         speed: f64,
     },
-    /// Gives a clip a way in over the one before it, or takes it away.
+    /// Gives a clip a way in over the one before it, or at its end a way out off what is below
+    /// it, or takes it away.
     SetTransition {
         clip: ClipId,
+        edge: Edge,
         transition: Option<Transition>,
     },
     /// Gives a clip its shadows and lines, and their keyframes, in place of those it had.
@@ -636,6 +638,7 @@ impl Timeline {
                     transform: Transform::IDENTITY,
                     keyframes: Keyframes::default(),
                     transition_in: None,
+                    transition_out: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,
                     grade_keys: Keyframes::default(),
@@ -838,7 +841,7 @@ impl Timeline {
                     .map_or(wanted, |longest| wanted.min(longest));
                 let change = length - clip.duration;
                 clip.speed = *speed;
-                if let Some(way) = &mut clip.transition_in {
+                for way in [&mut clip.transition_in, &mut clip.transition_out].into_iter().flatten() {
                     way.duration = way.duration.min(length);
                 }
                 let allowed = self
@@ -856,7 +859,7 @@ impl Timeline {
                 Arc::make_mut(&mut self.tracks[track]).trim(index, Edge::End, change, magnetic);
                 Ok(None)
             }
-            Edit::SetTransition { clip, transition } => {
+            Edit::SetTransition { clip, edge, transition } => {
                 let (track, index) = self.locate(*clip)?;
                 if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
                     let most = clip.duration;
@@ -865,7 +868,13 @@ impl Timeline {
                     }) {
                         return Err(EditError::OutOfBounds);
                     }
-                    clip.transition_in = *transition;
+                    match edge {
+                        Edge::Start => clip.transition_in = *transition,
+                        // Crossing into a clip is that clip's way in.
+                        Edge::End => {
+                            clip.transition_out = transition.map(|way| Transition { overlap: false, ..way });
+                        }
+                    }
                 }
                 Ok(None)
             }
@@ -1078,6 +1087,7 @@ impl Timeline {
                     transform: Transform::IDENTITY,
                     keyframes: Keyframes::default(),
                     transition_in: None,
+                    transition_out: None,
                     speed: 1.0,
                     grade: Grade::NEUTRAL,
                     grade_keys: Keyframes::default(),
@@ -2680,7 +2690,7 @@ mod tests {
             // Given another look, and pushed further: it keeps the look.
             let recipe = Recipe { blur: 0.5, ..Recipe::DISSOLVE };
             let way = Transition { recipe, duration: 20, overlap: true };
-            timeline.apply(&Edit::SetTransition { clip: b, transition: Some(way) }).unwrap();
+            timeline.apply(&Edit::SetTransition { clip: b, edge: Edge::Start, transition: Some(way) }).unwrap();
             timeline.apply(&cross(30, 0)).unwrap();
             assert_eq!(spans(&timeline)[..2], [(0, 70, 0), (70, 100, 30)]);
             assert_eq!(timeline.clip(b).unwrap().1.transition_in.unwrap().recipe, recipe);

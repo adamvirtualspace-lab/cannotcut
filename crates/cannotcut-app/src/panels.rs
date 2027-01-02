@@ -18,7 +18,7 @@ use crate::number_box::{NumberKey, number_box};
 use crate::motion::{Edge, wipe};
 use crate::icons::{ICON_BUTTON_WIDTH, ICON_GAP, ICON_SIZE, Icon, glyph, icon, ink};
 use cannotcut_timeline::{
-    Hide, HideWay, Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, MOST_BLUR, Motion, Order, Recipe,
+    Edge as ClipEdge, Hide, HideWay, Aim, Animator, Clip, Curve, Dip, Ease, Field, GROUPS, MOST_BLUR, Motion, Order, Recipe,
     Shape, Side as From, Slot, Plate, Style, StyleProperty, TextAnimation, TextProperty, Title, TitleFont,
     Unit, presets, text_presets,
 };
@@ -1375,7 +1375,9 @@ impl App {
         if video {
             details = details
                 .push(rule())
-                .push(self.transition_controls(clip))
+                .push(self.transition_controls(clip, ClipEdge::Start))
+                .push(rule())
+                .push(self.transition_controls(clip, ClipEdge::End))
                 .push(rule())
                 .push(self.transform_controls(clip));
             if let Some(steady) = self.steady_controls(clip) {
@@ -2054,12 +2056,14 @@ impl App {
         .into()
     }
 
-    /// The ways a clip can come in over the one before it, the user's own first, then the
-    /// built-in ones by group: picking one gives it to the selected clip.
+    /// The ways a clip can come in over the one before it, or go out, by the switch on top: the
+    /// user's own first, then the built-in ones by group. Picking one gives it to the selected
+    /// clip.
     fn transition_list(&self) -> Element<'_, Message> {
+        let edge = self.transition_edge;
         let chosen = self
             .clip_at_playhead()
-            .and_then(|(clip, ..)| clip.transition_in)
+            .and_then(|(clip, ..)| crate::way_at(clip, edge))
             .map(|way| way.recipe);
         let can = self.selected_clip().is_some();
         let entry = |name: String, recipe: Recipe| -> Element<'_, Message> {
@@ -2085,14 +2089,30 @@ impl App {
                 .color(theme::TEXT_DIM)
                 .into()
         };
-        let about = if can {
-            "Drag one onto a crossfade or a cut, or pick how the selected clip comes in over the \
-             clip before it. Change it, and keep your own, in Details."
-        } else {
-            "Drag one onto a crossfade or a cut in the timeline. Push two clips into each other \
-             there to crossfade them."
+        let about = match (can, edge) {
+            (true, ClipEdge::Start) => {
+                "Drag one onto a crossfade or a cut, or pick how the selected clip comes in over the \
+                 clip before it. Change it, and keep your own, in Details."
+            }
+            (true, ClipEdge::End) => {
+                "Pick how the selected clip goes out, or drag one onto the end of a clip with \
+                 nothing right after it. Change it, and keep your own, in Details."
+            }
+            (false, ClipEdge::Start) => {
+                "Drag one onto a crossfade or a cut in the timeline. Push two clips into each other \
+                 there to crossfade them."
+            }
+            (false, ClipEdge::End) => {
+                "Drag one onto the end of a clip with nothing right after it, or select a clip and \
+                 pick how it goes out."
+            }
         };
+        let switch = tab_row([
+            ("Coming in", edge == ClipEdge::Start, Message::TransitionEdge(ClipEdge::Start)),
+            ("Going out", edge == ClipEdge::End, Message::TransitionEdge(ClipEdge::End)),
+        ]);
         let mut list = column![
+            switch,
             ui_text(about)
                 .size(theme::text_size(DETAIL_TEXT_SIZE))
                 .font(theme::small_font())
@@ -2115,39 +2135,53 @@ impl App {
         for group in GROUPS {
             list = list.push(heading(group));
             for preset in presets().iter().filter(|preset| preset.group == group) {
-                list = list.push(entry(preset.name.to_string(), preset.recipe));
+                list = list.push(entry(way_name(preset.name, edge), preset.recipe));
             }
         }
         // Too many to fit: they scroll.
         scrollable(list.padding(PANEL_PADDING)).height(Fill).into()
     }
 
-    /// The selected clip's way in: which, how long, each of its settings, the way to keep it
-    /// under a name, or none.
-    fn transition_controls(&self, clip: &Clip) -> Element<'_, Message> {
-        let mut rows = column![section("Transition in".to_string())].spacing(8);
-        let Some(way) = clip.transition_in else {
-            let none = "Cuts straight in. Pick a transition in the Transitions tab.";
-            return rows
-                .push(ui_text(none).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM))
-                .into();
+    /// The selected clip's way in, or out: which, how long, each of its settings, the way to
+    /// keep it under a name, or none.
+    fn transition_controls(&self, clip: &Clip, edge: ClipEdge) -> Element<'_, Message> {
+        let goes = edge == ClipEdge::End;
+        let heading = if goes { "Transition out" } else { "Transition in" };
+        let mut rows = column![section(heading.to_string())].spacing(8);
+        let about = |words: &'static str| {
+            ui_text(words).size(theme::text_size(DETAIL_TEXT_SIZE)).font(theme::small_font()).color(theme::TEXT_DIM)
         };
+        let Some(way) = crate::way_at(clip, edge) else {
+            let none = if goes {
+                "Cuts straight out. Pick one under Going out in the Transitions tab."
+            } else {
+                "Cuts straight in. Pick a transition in the Transitions tab."
+            };
+            return rows.push(about(none)).into();
+        };
+        let timeline = self.history.timeline();
+        let met = goes && timeline.clip(clip.id).and_then(|(track, ..)| timeline.track(track)).is_some_and(|track| {
+            track.ways().any(|(_, seen, _, way_out)| seen.id == clip.id && way_out.is_none())
+        });
+        if met {
+            rows = rows.push(about("Not seen now: the next clip comes in over this one by its own transition."));
+        }
         let rate = self.history.timeline().rate().as_f64() as f32;
-        let frames = self.transition_drag.unwrap_or(way.duration);
+        let frames = self.transition_drag.filter(|(at, _)| *at == edge).map_or(way.duration.min(clip.duration), |(_, frames)| frames);
         let seconds = frames as f32 / rate;
         let most = (clip.duration as f32 / rate).max(1.0 / rate);
         let range = 1.0 / rate..=most.min(MOST_TRANSITION_SECONDS);
-        let slider = iced::widget::slider(range, seconds, Message::TransitionLengthChanged)
+        let slider = iced::widget::slider(range, seconds, move |seconds| Message::TransitionLengthChanged(edge, seconds))
         .step(1.0 / rate)
         .on_release(Message::TransitionLengthReleased);
-        let recipe = self.recipe_drag.unwrap_or(way.recipe);
+        let recipe = self.recipe_drag.filter(|(at, _)| *at == edge).map_or(way.recipe, |(_, recipe)| recipe);
         let own_name = self
             .settings
             .transition_presets
             .iter()
             .find(|(_, kept)| *kept == recipe)
             .map(|(name, _)| name.clone());
-        rows = rows.push(ui_text(own_name.unwrap_or_else(|| recipe.name())));
+        rows = rows.push(ui_text(own_name.unwrap_or_else(|| way_name(&recipe.name(), edge))));
         let label = |words: &'static str| {
             ui_text(words)
                 .size(theme::text_size(DETAIL_TEXT_SIZE))
@@ -2170,7 +2204,7 @@ impl App {
             row![
                 label(words),
                 iced::widget::slider(range, now, move |value| {
-                    Message::TransitionRecipeChanged(make(recipe, value))
+                    Message::TransitionRecipeChanged(edge, make(recipe, value))
                 })
                 .step(0.01f32)
                 .on_release(Message::TransitionRecipeReleased),
@@ -2181,28 +2215,28 @@ impl App {
             .into()
         };
         rows = rows.push(
-            row![label("Length"), slider, value(NumberKey::TransitionLength, format!("{seconds:.2} s"))]
+            row![label("Length"), slider, value(NumberKey::TransitionLength(edge), format!("{seconds:.2} s"))]
                 .spacing(8)
                 .align_y(Center),
         );
         rows = rows.push(line(
             "Motion",
-            recipe_choice(&Motion::ALL, recipe.motion, recipe, |recipe, motion| Recipe { motion, ..recipe }),
+            recipe_choice(&Motion::ALL, recipe.motion, edge, recipe, |recipe, motion| Recipe { motion, ..recipe }),
         ));
         rows = rows.push(line(
             "Shape",
-            recipe_choice(&Shape::ALL, recipe.shape, recipe, |recipe, shape| Recipe { shape, ..recipe }),
+            recipe_choice(&Shape::ALL, recipe.shape, edge, recipe, |recipe, shape| Recipe { shape, ..recipe }),
         ));
         if recipe.motion.has_side() || recipe.shape.has_side() {
             rows = rows.push(line(
-                "Comes in",
-                recipe_choice(&From::ALL, recipe.from, recipe, |recipe, from| Recipe { from, ..recipe }),
+                if goes { "Goes out" } else { "Comes in" },
+                recipe_choice(&From::ALL, recipe.from, edge, recipe, |recipe, from| Recipe { from, ..recipe }),
             ));
         }
         if recipe.shape != Shape::None {
             rows = rows.push(dragged(
                 "Edge",
-                NumberKey::Softness,
+                NumberKey::Softness(edge),
                 0.0..=1.0,
                 recipe.softness,
                 format!("{:.0}%", recipe.softness * 100.0),
@@ -2210,22 +2244,26 @@ impl App {
             ));
         }
         let fades = button(
-            ui_text(if recipe.dissolve { "Fades in" } else { "Doesn't fade" })
+            ui_text(match (recipe.dissolve, goes) {
+                (true, false) => "Fades in",
+                (true, true) => "Fades out",
+                (false, _) => "Doesn't fade",
+            })
                 .size(theme::text_size(DETAIL_TEXT_SIZE)),
         )
         .style(if recipe.dissolve { theme::on } else { theme::normal })
-        .on_press(Message::TransitionRecipeSet(Recipe {
+        .on_press(Message::TransitionRecipeSet(edge, Recipe {
             dissolve: !recipe.dissolve,
             ..recipe
         }));
         rows = rows.push(line("Fade", fades.into()));
         rows = rows.push(line(
             "Dip",
-            recipe_choice(&Dip::ALL, recipe.dip, recipe, |recipe, dip| Recipe { dip, ..recipe }),
+            recipe_choice(&Dip::ALL, recipe.dip, edge, recipe, |recipe, dip| Recipe { dip, ..recipe }),
         ));
         rows = rows.push(dragged(
             "Flash",
-            NumberKey::Flash,
+            NumberKey::Flash(edge),
             0.0..=1.0,
             recipe.flash,
             format!("{:.0}%", recipe.flash * 100.0),
@@ -2233,7 +2271,7 @@ impl App {
         ));
         rows = rows.push(dragged(
             "Blur",
-            NumberKey::TransitionBlur,
+            NumberKey::TransitionBlur(edge),
             0.0..=MOST_BLUR,
             recipe.blur,
             format!("{:.0}%", recipe.blur / MOST_BLUR * 100.0),
@@ -2241,11 +2279,13 @@ impl App {
         ));
         rows = rows.push(line(
             "Speed",
-            recipe_choice(&Ease::ALL, recipe.ease, recipe, |recipe, ease| Recipe { ease, ..recipe }),
+            recipe_choice(&Ease::ALL, recipe.ease, edge, recipe, |recipe, ease| Recipe { ease, ..recipe }),
         ));
-        let named = !self.preset_name.trim().is_empty();
-        let name = iced::widget::text_input("Name it to keep it", &self.preset_name)
-            .on_input(Message::PresetNameChanged)
+        // What is typed for the other end of the clip is not for this one.
+        let typed = if self.preset_name.0 == edge { self.preset_name.1.as_str() } else { "" };
+        let named = !typed.trim().is_empty();
+        let name = iced::widget::text_input("Name it to keep it", typed)
+            .on_input(move |name| Message::PresetNameChanged(edge, name))
             .on_submit_maybe(named.then_some(Message::PresetSaved))
             .font(theme::body_font())
             .size(theme::text_size(DETAIL_TEXT_SIZE))
@@ -2257,7 +2297,7 @@ impl App {
         rows.push(
             button(theme::display("Remove"))
                 .style(theme::normal)
-                .on_press(Message::TransitionRemoved),
+                .on_press(Message::TransitionRemoved(edge)),
         )
         .into()
     }
@@ -3183,19 +3223,58 @@ fn key_diamond<'a>(keying: Keying, diamond: crate::motion::Button<'a, Message>, 
     if keying.offered { hint(diamond, words) } else { space().width(KEY_BUTTON_WIDTH).into() }
 }
 
-/// A list to pick one of a way in's settings from, `now` as it is in `recipe`: picking one
-/// sets the way in to what `make` makes of it.
+/// What the way in called `name` is called as a way out, which is it played backwards: what
+/// comes from a side leaves to it, and what grows shrinks.
+fn way_name(name: &str, edge: ClipEdge) -> String {
+    if edge == ClipEdge::Start {
+        return name.to_string();
+    }
+    match name.strip_prefix("Zoom ") {
+        Some(rest) if rest.starts_with("in") => name.replacen("in", "out", 1),
+        Some(rest) if rest.starts_with("out") => name.replacen("out", "in", 1),
+        _ => name.replace(" from ", " to "),
+    }
+}
+
+/// One of a way in's or out's settings in a list, under what it does at that end of the clip.
+#[derive(Clone, PartialEq)]
+struct Choice<T> {
+    setting: T,
+    words: String,
+}
+
+impl<T> std::fmt::Display for Choice<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.words)
+    }
+}
+
+/// A list to pick one of a way in's or out's settings from, `now` as it is in `recipe`: picking
+/// one sets the way to what `make` makes of it.
 fn recipe_choice<T>(
     list: &'static [T],
     now: T,
+    edge: ClipEdge,
     recipe: Recipe,
     make: fn(Recipe, T) -> Recipe,
 ) -> Element<'static, Message>
 where
     T: ToString + PartialEq + Clone + 'static,
 {
-    pick_list(list, Some(now), move |picked| {
-        Message::TransitionRecipeSet(make(recipe, picked))
+    let choice = move |setting: &T| {
+        let words = setting.to_string();
+        // Backwards, sides, zooms and changes of speed are the other way round.
+        let words = match (edge, words.as_str()) {
+            (ClipEdge::End, "Speed up") => "Slow down".to_string(),
+            (ClipEdge::End, "Slow down") => "Speed up".to_string(),
+            (ClipEdge::End, side) if side.starts_with("From ") => side.replacen("From ", "To ", 1),
+            _ => way_name(&words, edge),
+        };
+        Choice { setting: setting.clone(), words }
+    };
+    let choices: Vec<Choice<T>> = list.iter().map(choice).collect();
+    pick_list(choices, Some(choice(&now)), move |picked: Choice<T>| {
+        Message::TransitionRecipeSet(edge, make(recipe, picked.setting))
     })
     .font(theme::body_font())
     .text_size(theme::text_size(DETAIL_TEXT_SIZE))
@@ -3747,4 +3826,19 @@ fn icon_tab_row<'a, const N: usize>(
         .center_y(ICON_TAB_HEIGHT)
         .clip(true)
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ways_out_are_named_by_what_they_do() {
+        let out = |name| way_name(name, ClipEdge::End);
+        assert_eq!(out("Wipe from right"), "Wipe to right");
+        assert_eq!(out("Zoom in, blurred"), "Zoom out, blurred");
+        assert_eq!(out("Zoom out"), "Zoom in");
+        assert_eq!(out("Cross dissolve"), "Cross dissolve");
+        assert_eq!(way_name("Wipe from right", ClipEdge::Start), "Wipe from right");
+    }
 }

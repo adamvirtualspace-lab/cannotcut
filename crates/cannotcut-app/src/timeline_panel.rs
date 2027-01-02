@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 
 use cannotcut_media::Waveform;
 use cannotcut_timeline::{
-    Marker, Asset, Clip, ClipId, Edge, Edit, Item, Lifted, NewClip, Placement, Plate, Rate, Title, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
+    Marker, Asset, Clip, ClipId, Edge, Edit, Lifted, NewClip, Placement, Plate, Rate, Title, Recipe, Transition, most_crossed, Timeline, Track, TrackKind,
 };
 use iced::advanced::widget::{Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, renderer, text};
@@ -33,7 +33,8 @@ pub const RULER_HEIGHT: f32 = 24.0;
 pub const LANE_HEIGHT: f32 = 40.0;
 /// The mark of a keyframe on a clip.
 const KEYFRAME_MARK: f32 = 7.0;
-/// The band over a clip's start where it comes in by a transition.
+/// The band over a clip's start where it comes in by a transition, and over its end where it goes
+/// out by one.
 const TRANSITION_BAND: f32 = 6.0;
 /// How far a clip has to be pushed against the one it touches before they start to crossfade.
 const CROSS_RESISTANCE: f32 = 26.0;
@@ -1010,6 +1011,28 @@ impl<Message> TimelinePanel<'_, Message> {
     fn dress(&self, view: View, recipe: Recipe, point: Point) -> Option<Edit> {
         let track = self.timeline.track(self.track_at(point.y)?)?;
         let clips: Vec<(i64, &Clip)> = track.clips().collect();
+        // On the later half of a clip with nothing right after it, and not on its way in: there it
+        // is how the clip goes out.
+        let frame = view.frame(point.x);
+        let ends = track.ways().find(|(start, clip, way_in, _)| {
+            let (end, taken) = (start + clip.duration, way_in.map_or(0, |way| way.duration));
+            let middle = *start as f32 + clip.duration as f32 / 2.0;
+            (middle.max((start + taken) as f32)..end as f32).contains(&frame)
+                && !clips.iter().any(|(next, _)| *next == end)
+        });
+        let new = |clip: &Clip| {
+            let length = (DROPPED_TRANSITION * self.timeline.rate().as_f64()).round() as i64;
+            Transition { recipe, duration: length.clamp(1, clip.duration), overlap: false }
+        };
+        if let Some((_, clip, ..)) = ends.filter(|_| track.kind == TrackKind::Video) {
+            let way = clip.transition_out.map_or(new(clip), |way| Transition {
+                recipe,
+                duration: way.duration.min(clip.duration),
+                ..way
+            });
+            return (clip.transition_out != Some(way))
+                .then_some(Edit::SetTransition { clip: clip.id, edge: Edge::End, transition: Some(way) });
+        }
         let on_cut = |(start, clip): &&(i64, &Clip)| {
             let taken = clip.transition_in.map_or(0, |way| way.duration);
             let (from, to) = (view.x(*start as f32), view.x((*start + taken) as f32));
@@ -1033,11 +1056,13 @@ impl<Message> TimelinePanel<'_, Message> {
         if track.kind == TrackKind::Audio && !crossfade {
             return None;
         }
-        let length = (DROPPED_TRANSITION * self.timeline.rate().as_f64()).round() as i64;
-        let new = Transition { recipe, duration: length.clamp(1, clip.duration), overlap: false };
-        let way = clip.transition_in.map_or(new, |way| Transition { recipe, ..way });
+        let way = clip.transition_in.map_or(new(clip), |way| Transition {
+            recipe,
+            duration: way.duration.min(clip.duration),
+            ..way
+        });
         (clip.transition_in != Some(way))
-            .then_some(Edit::SetTransition { clip: clip.id, transition: Some(way) })
+            .then_some(Edit::SetTransition { clip: clip.id, edge: Edge::Start, transition: Some(way) })
     }
 
     /// Works out where a drag of many clips has got to, if the pointer moved since.
@@ -1672,10 +1697,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     palette.background.base.color,
                 );
                 let pair = Pair::new(track_color(track.kind), Color::WHITE);
-                for (start, item) in track.placed() {
-                    let Item::Clip(clip) = item else {
-                        continue;
-                    };
+                for (start, clip, way_in, way_out) in track.ways() {
                     let left = view.x(start as f32);
                     let right = view.x((start + clip.duration) as f32);
                     if right < 0.0 || left > bounds.width {
@@ -1892,12 +1914,19 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                             }
                         }
                     }
-                    // Any other way in, as a light band over the frames it takes.
-                    if let Some(way) = clip.transition_in.filter(|way| !way.overlap) {
-                        let end = view.x((start + way.duration.min(clip.duration)) as f32);
+                    // Any other way in, and its way out, as light bands over the frames they take.
+                    let coming = way_in.filter(|way| !way.overlap).map(|way| {
+                        (left, view.x((start + way.duration) as f32))
+                    });
+                    let going = way_out.map(|way| {
+                        // As far as the clip is drawn, a pixel short of its end.
+                        let end = left + width;
+                        (view.x((start + clip.duration - way.duration) as f32).min(end - 2.0).max(left), end)
+                    });
+                    for (from, to) in coming.into_iter().chain(going) {
                         let band = Rectangle::new(
-                            Point::new(bounds.x + left, y),
-                            Size::new((end - left).max(2.0), TRANSITION_BAND),
+                            Point::new(bounds.x + from, y),
+                            Size::new((to - from).max(2.0), TRANSITION_BAND),
                         );
                         renderer.fill_quad(
                             renderer::Quad {
@@ -2618,7 +2647,9 @@ mod tests {
         let drop = |x: f32| {
             let point = Point::new(x, lane_y(&timeline, MAIN_TRACK));
             match panel(&timeline, 0).dress(PLAIN, recipe, point) {
-                Some(Edit::SetTransition { clip, transition: Some(way) }) => (clip, way.duration, way.overlap),
+                Some(Edit::SetTransition { clip, edge: Edge::Start, transition: Some(way) }) => {
+                    (clip, way.duration, way.overlap)
+                }
                 other => panic!("{other:?}"),
             }
         };
@@ -2629,6 +2660,33 @@ mod tests {
         assert_eq!(drop(255.0), (ids[2], 15, false));
         assert_eq!(drop(220.0), (ids[2], 15, false));
         assert_eq!(drop(300.0), (ids[2], 15, false));
+    }
+
+    #[test]
+    fn a_transition_dropped_on_a_free_end_is_a_way_out() {
+        let (mut timeline, ids) = project();
+        let drop = |timeline: &Timeline, track: usize, x: f32| {
+            match panel(timeline, 0).dress(PLAIN, Recipe::DISSOLVE, Point::new(x, lane_y(timeline, track))) {
+                Some(Edit::SetTransition { clip, edge, transition: Some(way) }) => (clip, edge, way.duration),
+                other => panic!("{other:?}"),
+            }
+        };
+        // A clip on its own (400 to 450), and the last of the main track (300 to 600).
+        assert_eq!(drop(&timeline, 1, 440.0), (ids[3], Edge::End, 15));
+        assert_eq!(drop(&timeline, 1, 405.0), (ids[3], Edge::Start, 15));
+        assert_eq!(drop(&timeline, MAIN_TRACK, 590.0), (ids[2], Edge::End, 15));
+        // One followed straight on takes it into the next, as before.
+        assert_eq!(drop(&timeline, MAIN_TRACK, 290.0), (ids[2], Edge::Start, 15));
+        // Another look keeps its length; on a long way in, that is changed.
+        let set = |edge, duration| Edit::SetTransition {
+            clip: ids[3],
+            edge,
+            transition: Some(Transition { recipe: Recipe { blur: 0.5, ..Recipe::DISSOLVE }, duration, overlap: false }),
+        };
+        timeline.apply(&set(Edge::End, 8)).unwrap();
+        assert_eq!(drop(&timeline, 1, 440.0), (ids[3], Edge::End, 8));
+        timeline.apply(&set(Edge::Start, 38)).unwrap();
+        assert_eq!(drop(&timeline, 1, 430.0), (ids[3], Edge::Start, 38));
     }
 
     #[test]

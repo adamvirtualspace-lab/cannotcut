@@ -129,6 +129,9 @@ fn clip_brief(clip: &Clip, start: i64, track: TrackKind) -> Value {
     if clip.transition_in.is_some() {
         has.push("transition");
     }
+    if clip.transition_out.is_some() {
+        has.push("transition_out");
+    }
     if clip.steady.is_some() {
         has.push("stabilize");
     }
@@ -178,6 +181,16 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
             "duration": transition.duration,
             "crossfade": transition.overlap,
             "recipe": transition.recipe.value(),
+        });
+    }
+    if let Some(transition) = &clip.transition_out {
+        let ways = timeline.track(track).and_then(|track| track.ways().find(|(_, seen, ..)| seen.id == id));
+        value["transition_out"] = json!({
+            "name": transition.recipe.name(),
+            "duration": transition.duration,
+            "recipe": transition.recipe.value(),
+            // Not while the clip right after it comes in over it by its own transition.
+            "seen": ways.is_some_and(|(.., way_out)| way_out.is_some()),
         });
     }
     let mut keys = Map::new();
@@ -361,7 +374,7 @@ pub fn options(topic: &str) -> Result<Value, String> {
                     "flash": "0 to 1",
                     "blur": format!("0 to {MOST_BLUR}"),
                 },
-                "set_with": "set_transition on the clip coming in, with a preset's name or a recipe, and a duration in frames",
+                "set_with": "set_transition on the clip coming in (or with edge out, on the one going out, where it is played backwards), with a preset's name or a recipe, and a duration in frames",
             }),
         );
     }

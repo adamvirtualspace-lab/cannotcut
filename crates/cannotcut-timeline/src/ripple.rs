@@ -213,7 +213,7 @@ fn carried(clip: &Clip, start: i64, change: &Change, rate: crate::Rate) -> Optio
         dips.made.iter_mut().for_each(|key| key.at = to(key.at));
     }
     clip.duration = duration;
-    if let Some(way) = &mut clip.transition_in {
+    for way in [&mut clip.transition_in, &mut clip.transition_out].into_iter().flatten() {
         way.duration = way.duration.min(duration);
     }
     Some((first, clip))
@@ -309,11 +309,10 @@ impl Timeline {
                     if place + 1 < count {
                         piece.fade_out = 0;
                     }
-                    // Its way in goes with its beginning.
-                    piece.transition_in = piece
-                        .transition_in
-                        .filter(|_| part.from.0 == start)
-                        .map(|way| crate::Transition { duration: way.duration.min(after), ..way });
+                    // Its way in goes with its beginning, its way out with its end.
+                    let shortened = |way: crate::Transition| crate::Transition { duration: way.duration.min(after), ..way };
+                    piece.transition_in = piece.transition_in.filter(|_| part.from.0 == start).map(shortened);
+                    piece.transition_out = piece.transition_out.filter(|_| part.from.1 == end).map(shortened);
                     made.push((part.to.0, piece));
                 }
             }
@@ -493,7 +492,7 @@ mod tests {
         put(&mut timeline, 0, 0, file(0, 100));
         let second = put(&mut timeline, 0, 100, file(200, 100));
         let transition = Some(Transition { recipe: crate::presets()[0].recipe, duration: 20, overlap: false });
-        timeline.apply(&Edit::SetTransition { clip: second, transition }).unwrap();
+        timeline.apply(&Edit::SetTransition { clip: second, edge: crate::Edge::Start, transition }).unwrap();
         let way = |ranges: &[(i64, i64)]| {
             let mut timeline = timeline.clone();
             timeline.apply(&remove(ranges)).unwrap();

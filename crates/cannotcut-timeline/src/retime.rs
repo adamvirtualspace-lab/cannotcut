@@ -33,7 +33,7 @@ fn retime_clip(clip: &mut Clip, duration: i64, from: Rate, to: Rate) {
     }
     clip.fade_in = length(clip.fade_in, from, to);
     clip.fade_out = length(clip.fade_out, from, to);
-    if let Some(way) = &mut clip.transition_in {
+    for way in [&mut clip.transition_in, &mut clip.transition_out].into_iter().flatten() {
         way.duration = length(way.duration, from, to).min(duration).max(1);
     }
     // Rounded, it can end a frame past its media: it starts that much sooner then.
@@ -172,7 +172,8 @@ mod tests {
         for edit in [
             Edit::SetKeyframes { clip: id, keyframes },
             Edit::SetFades { clip: id, fade_in: 10, fade_out: 1 },
-            Edit::SetTransition { clip: id, transition: Some(way) },
+            Edit::SetTransition { clip: id, edge: crate::Edge::Start, transition: Some(way) },
+            Edit::SetTransition { clip: id, edge: crate::Edge::End, transition: Some(way) },
         ] {
             timeline.apply(&edit).unwrap();
         }
@@ -181,6 +182,7 @@ mod tests {
         let at: Vec<i64> = clip.keyframes.of(Property::X).iter().map(|key| key.at).collect();
         assert_eq!((clip.source_start, at), (400, vec![400, 460]));
         assert_eq!((clip.fade_in, clip.fade_out, clip.transition_in.unwrap().duration), (20, 2, 30));
+        assert_eq!(clip.transition_out.unwrap().duration, 30);
         // So few frames that some would have none.
         timeline.apply(&Edit::SetRate { rate: Rate::new(1, 1), chosen: true }).unwrap();
         let clip = timeline.clip(id).unwrap().1;

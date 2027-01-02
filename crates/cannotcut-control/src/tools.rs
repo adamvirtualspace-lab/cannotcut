@@ -529,13 +529,14 @@ fn build() -> Value {
         ),
         tool(
             "set_transition",
-            "Gives a clip a transition in from the clip before it on its track (or takes it away). Pick a preset (list_options topic transitions) and/or a recipe; the duration is in frames.",
+            "Gives a clip a transition in from the clip before it on its track, or with edge \"out\" a way out at its end, off what is below it (or takes either away). A way out is the preset played backwards: \"Wipe from right\" goes out to the right. Use it for captions, overlays and clips with nothing right after them: when the clip that touches its end has a transition in, that one is seen instead. Pick a preset (list_options topic transitions) and/or a recipe; the duration is in frames.",
             json!({
                 "clip": clip(),
                 "preset": text("A preset's name, such as \"Cross dissolve\""),
                 "recipe": object("Recipe fields to set: motion, shape, from, softness, dissolve, dip, flash, blur, ease"),
                 "duration": int("Its length in frames; 1 second when left out"),
-                "remove": flag("Take the transition away"),
+                "edge": one_of(&["in", "out"], "Which end of the clip; in when left out"),
+                "remove": flag("Take the transition at that edge away"),
             }),
             &["clip"],
         ),

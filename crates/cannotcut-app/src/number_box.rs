@@ -7,7 +7,7 @@
 
 use crate::film_tools::PauseNumber;
 use crate::sound_tab::DipNumber;
-use cannotcut_timeline::{Field, GradeProperty, MOST_BLUR, Property, StyleProperty, TextProperty};
+use cannotcut_timeline::{Edge, Field, GradeProperty, MOST_BLUR, Property, StyleProperty, TextProperty};
 use iced::advanced::layout;
 use iced::advanced::renderer;
 use iced::advanced::widget::{Operation, Tree, Widget};
@@ -46,10 +46,11 @@ pub enum NumberKey {
     CanvasWidth,
     CanvasHeight,
     Speed,
-    TransitionLength,
-    Softness,
-    Flash,
-    TransitionBlur,
+    /// Those of a clip's way in, or out.
+    TransitionLength(Edge),
+    Softness(Edge),
+    Flash(Edge),
+    TransitionBlur(Edge),
     Light,
 }
 
@@ -69,13 +70,13 @@ impl NumberKey {
                 Field::Duration | Field::Rotation => 1.0,
                 _ => 100.0,
             },
-            Self::TitleSize | Self::TitleWrap | Self::Volume | Self::Softness | Self::Flash => 100.0,
+            Self::TitleSize | Self::TitleWrap | Self::Volume | Self::Softness(_) | Self::Flash(_) => 100.0,
             Self::PlateWidth | Self::PlateHeight | Self::PlateRound(_) | Self::Saturation(_) | Self::Brightness(_) => 100.0,
             Self::Channel(..) => 1.0,
-            Self::TransitionBlur => 100.0 / MOST_BLUR,
+            Self::TransitionBlur(_) => 100.0 / MOST_BLUR,
             Self::Dip(DipNumber::Under | DipNumber::Between) => 100.0,
             Self::Pitch | Self::FadeIn | Self::FadeOut | Self::Loudness | Self::Dip(_) | Self::Pause(_) => 1.0,
-            Self::Speed | Self::TransitionLength | Self::Light | Self::CanvasWidth | Self::CanvasHeight => 1.0,
+            Self::Speed | Self::TransitionLength(_) | Self::Light | Self::CanvasWidth | Self::CanvasHeight => 1.0,
         }
     }
 }

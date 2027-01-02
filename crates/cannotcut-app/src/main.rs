@@ -117,6 +117,14 @@ const EXPORT_BAR_WIDTH: f32 = 160.0;
 const DIALOG_WIDTH: f32 = 380.0;
 /// How long a transition is when first put in.
 const TRANSITION_SECONDS: f64 = 0.5;
+
+/// A clip's way in or out, by the end of it that is at.
+pub(crate) fn way_at(clip: &cannotcut_timeline::Clip, edge: Edge) -> Option<Transition> {
+    match edge {
+        Edge::Start => clip.transition_in,
+        Edge::End => clip.transition_out,
+    }
+}
 /// A press on media becomes a drag once the pointer has moved this far.
 const ASSET_DRAG_THRESHOLD: f32 = 4.0;
 /// Two clicks on the same media within this put it on the timeline.
@@ -546,25 +554,27 @@ enum Message {
     LevelsCleared,
     /// The selected clip's picture put back as it comes: fitted, centred, covering.
     TransformReset,
-    /// The selected clip to come in this way over the one before it.
+    /// Which end of a clip the transitions in the list are for.
+    TransitionEdge(Edge),
+    /// The selected clip to come in this way over the one before it, or to go out by it.
     TransitionChosen(Recipe),
-    /// One of the selected clip's way in's settings, while its slider is dragged: shown, not
-    /// yet an edit.
-    TransitionRecipeChanged(Recipe),
+    /// One of the settings of the selected clip's way in or out, while its slider is dragged:
+    /// shown, not yet an edit.
+    TransitionRecipeChanged(Edge, Recipe),
     TransitionRecipeReleased,
-    /// The selected clip's way in set to this, at once.
-    TransitionRecipeSet(Recipe),
-    /// The name to keep the selected clip's way in under, as typed.
-    PresetNameChanged(String),
-    /// The selected clip's way in kept among the user's own, under the name typed.
+    /// The selected clip's way in or out set to this, at once.
+    TransitionRecipeSet(Edge, Recipe),
+    /// The name to keep the selected clip's way in or out under, as typed.
+    PresetNameChanged(Edge, String),
+    /// The way in or out a name was typed for kept among the user's own, under that name.
     PresetSaved,
     /// One of the user's own ways in, by its place among them, forgotten.
     PresetDeleted(usize),
     /// How long the selected clip's transition is, in seconds, while its slider is dragged.
-    TransitionLengthChanged(f32),
+    TransitionLengthChanged(Edge, f32),
     TransitionLengthReleased,
-    /// The selected clip to cut in again, with no transition.
-    TransitionRemoved,
+    /// The selected clip to cut in or out again, with no transition.
+    TransitionRemoved(Edge),
     /// A text clip put in at the playhead, over the clips there.
     TextAdded,
     ShapeAdded(Plate),
@@ -1245,11 +1255,13 @@ struct App {
     /// The volume the slider stands at while it is dragged.
     volume_drag: Option<f32>,
     /// The length being dragged for the selected clip's transition, in frames.
-    transition_drag: Option<i64>,
+    transition_drag: Option<(Edge, i64)>,
+    /// Which end of a clip the transitions in the list are for.
+    transition_edge: Edge,
     /// The selected clip's way in while one of its sliders is dragged.
-    recipe_drag: Option<Recipe>,
+    recipe_drag: Option<(Edge, Recipe)>,
     /// The name typed to keep a way in under.
-    preset_name: String,
+    preset_name: (Edge, String),
     /// The edit a text clip's size slider makes, shown before it is made.
     title_drag: Option<Edit>,
     /// The speed being dragged for the selected clip.
@@ -1628,8 +1640,9 @@ impl App {
             animator_shown: Slot::In,
             animation_drag: None,
             transition_drag: None,
+            transition_edge: Edge::Start,
             recipe_drag: None,
-            preset_name: String::new(),
+            preset_name: (Edge::Start, String::new()),
             title_drag: None,
             speed_drag: None,
             typing: None,
@@ -3943,7 +3956,9 @@ impl App {
                     return task;
                 }
             }
+            Message::TransitionEdge(edge) => self.transition_edge = edge,
             Message::TransitionChosen(recipe) => {
+                let edge = self.transition_edge;
                 let timeline = self.history.timeline();
                 let usual = (TRANSITION_SECONDS * timeline.rate().as_f64()).round() as i64;
                 // Only pictures and crossfades have a way in.
@@ -3953,9 +3968,11 @@ impl App {
                 };
                 let only = self.selected.len() == 1;
                 let edit = self.each_selected("Transition", |clip, _| {
-                    let way = clip.transition_in;
-                    (only || way.is_some() || pictured(clip.id)).then(|| Edit::SetTransition {
+                    let way = way_at(clip, edge);
+                    let can = way.is_some() || pictured(clip.id) || (only && edge == Edge::Start);
+                    can.then(|| Edit::SetTransition {
                         clip: clip.id,
+                        edge,
                         transition: Some(Transition {
                             recipe,
                             duration: way.map_or(usual, |way| way.duration).clamp(1, clip.duration.max(1)),
@@ -3964,21 +3981,23 @@ impl App {
                     })
                 });
                 let Some(edit) = edit else {
-                    self.notice = Some(
-                        "Select the clip a transition brings in, then pick it again".to_string(),
-                    );
+                    let what = match edge {
+                        Edge::Start => "Select the clip a transition brings in, then pick it again",
+                        Edge::End => "Select the clip a transition takes out, then pick it again",
+                    };
+                    self.notice = Some(what.to_string());
                     return Task::none();
                 };
                 let task = self.edit(&edit);
                 self.place_again();
                 return task;
             }
-            Message::TransitionRecipeChanged(recipe) => {
+            Message::TransitionRecipeChanged(edge, recipe) => {
                 // Shown in the viewer while dragging; made an edit once let go.
-                if let Some(edit) = self.recipe_edit(recipe) {
+                if let Some(edit) = self.recipe_edit(edge, recipe) {
                     let mut timeline = self.history.timeline().clone();
                     if timeline.apply(&edit).is_ok() {
-                        self.recipe_drag = Some(recipe);
+                        self.recipe_drag = Some((edge, recipe));
                         self.preview = Some(Preview {
                             timeline,
                             look_at: None,
@@ -3989,26 +4008,27 @@ impl App {
             }
             Message::TransitionRecipeReleased => {
                 self.preview = None;
-                if let Some(edit) = self.recipe_drag.take().and_then(|recipe| self.recipe_edit(recipe)) {
+                if let Some(edit) = self.recipe_drag.take().and_then(|(edge, recipe)| self.recipe_edit(edge, recipe)) {
                     let task = self.edit(&edit);
                     self.place_again();
                     return task;
                 }
                 self.place_again();
             }
-            Message::TransitionRecipeSet(recipe) => {
-                if let Some(edit) = self.recipe_edit(recipe) {
+            Message::TransitionRecipeSet(edge, recipe) => {
+                if let Some(edit) = self.recipe_edit(edge, recipe) {
                     let task = self.edit(&edit);
                     self.place_again();
                     return task;
                 }
             }
-            Message::PresetNameChanged(name) => self.preset_name = name,
+            Message::PresetNameChanged(edge, name) => self.preset_name = (edge, name),
             Message::PresetSaved => {
-                let name = self.preset_name.trim().to_string();
+                let edge = self.preset_name.0;
+                let name = self.preset_name.1.trim().to_string();
                 let recipe = self
                     .clip_at_playhead()
-                    .and_then(|(clip, ..)| clip.transition_in)
+                    .and_then(|(clip, ..)| way_at(clip, edge))
                     .map(|way| way.recipe);
                 if let (false, Some(recipe)) = (name.is_empty(), recipe) {
                     // A name kept again is the newer one.
@@ -4016,7 +4036,7 @@ impl App {
                     presets.retain(|(kept, _)| *kept != name);
                     presets.push((name, recipe));
                     self.settings.save_transition_presets();
-                    self.preset_name.clear();
+                    self.preset_name.1.clear();
                 }
             }
             Message::PresetDeleted(place) => {
@@ -4025,18 +4045,18 @@ impl App {
                     self.settings.save_transition_presets();
                 }
             }
-            Message::TransitionLengthChanged(seconds) => {
+            Message::TransitionLengthChanged(edge, seconds) => {
                 let rate = self.history.timeline().rate().as_f64();
-                self.transition_drag = Some((f64::from(seconds) * rate).round().max(1.0) as i64);
+                self.transition_drag = Some((edge, (f64::from(seconds) * rate).round().max(1.0) as i64));
             }
             Message::TransitionLengthReleased => {
-                let Some(length) = self.transition_drag.take() else {
+                let Some((edge, length)) = self.transition_drag.take() else {
                     return Task::none();
                 };
                 let edit = self.each_selected("Transition", |clip, _| {
-                    let way = clip.transition_in?;
+                    let way = way_at(clip, edge)?;
                     let transition = Some(Transition { duration: length.clamp(1, clip.duration), ..way });
-                    Some(Edit::SetTransition { clip: clip.id, transition })
+                    Some(Edit::SetTransition { clip: clip.id, edge, transition })
                 });
                 if let Some(edit) = edit {
                     let task = self.edit(&edit);
@@ -4302,10 +4322,10 @@ impl App {
                     return self.edit(&edit);
                 }
             }
-            Message::TransitionRemoved => {
+            Message::TransitionRemoved(edge) => {
                 let edit = self.each_selected("Transition", |clip, _| {
-                    clip.transition_in?;
-                    Some(Edit::SetTransition { clip: clip.id, transition: None })
+                    way_at(clip, edge)?;
+                    Some(Edit::SetTransition { clip: clip.id, edge, transition: None })
                 });
                 if let Some(edit) = edit {
                     let task = self.edit(&edit);
@@ -5227,14 +5247,16 @@ impl App {
         }
     }
 
-    /// The edit that gives the selected clip's way in `recipe`, keeping its length; None when
-    /// it has none.
-    fn recipe_edit(&self, recipe: Recipe) -> Option<Edit> {
+    /// The edit that gives the selected clip's way in or out `recipe`, keeping its length; None
+    /// when it has none.
+    fn recipe_edit(&self, edge: Edge, recipe: Recipe) -> Option<Edit> {
         self.each_selected("Transition", |clip, _| {
-            let way = clip.transition_in?;
+            let way = way_at(clip, edge)?;
             Some(Edit::SetTransition {
                 clip: clip.id,
-                transition: Some(Transition { recipe, ..way }),
+                edge,
+                // One set before the clip was trimmed can be longer than the clip is now.
+                transition: Some(Transition { recipe, duration: way.duration.min(clip.duration), ..way }),
             })
         })
     }
@@ -5388,19 +5410,19 @@ impl App {
                 let speed = f64::from(value).clamp(*cannotcut_timeline::SPEEDS.start(), *cannotcut_timeline::SPEEDS.end());
                 self.update(Message::SpeedChosen(speed))
             }
-            NumberKey::TransitionLength => {
-                then(self, Message::TransitionLengthChanged(value.max(0.0)), Message::TransitionLengthReleased)
+            NumberKey::TransitionLength(edge) => {
+                then(self, Message::TransitionLengthChanged(edge, value.max(0.0)), Message::TransitionLengthReleased)
             }
-            NumberKey::Softness | NumberKey::Flash | NumberKey::TransitionBlur => {
-                let Some(way) = clip.transition_in else {
+            NumberKey::Softness(edge) | NumberKey::Flash(edge) | NumberKey::TransitionBlur(edge) => {
+                let Some(way) = way_at(&clip, edge) else {
                     return Task::none();
                 };
                 let recipe = match key {
-                    NumberKey::Softness => Recipe { softness: value.clamp(0.0, 1.0), ..way.recipe },
-                    NumberKey::Flash => Recipe { flash: value.clamp(0.0, 1.0), ..way.recipe },
+                    NumberKey::Softness(_) => Recipe { softness: value.clamp(0.0, 1.0), ..way.recipe },
+                    NumberKey::Flash(_) => Recipe { flash: value.clamp(0.0, 1.0), ..way.recipe },
                     _ => Recipe { blur: value.clamp(0.0, cannotcut_timeline::MOST_BLUR), ..way.recipe },
                 };
-                self.update(Message::TransitionRecipeSet(recipe))
+                self.update(Message::TransitionRecipeSet(edge, recipe))
             }
             NumberKey::Light => then(self, Message::LightChanged(wrap_degrees(value)), Message::LightReleased),
         }

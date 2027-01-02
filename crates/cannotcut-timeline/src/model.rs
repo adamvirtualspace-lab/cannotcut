@@ -367,6 +367,10 @@ pub struct Clip {
     pub keyframes: Keyframes,
     /// How it comes in over the clip before it on its track, instead of cutting to it.
     pub transition_in: Option<Transition>,
+    /// How it goes out over its last frames, off whatever is below it: its recipe's way in,
+    /// played backwards. Kept but not seen while a clip that comes in by a transition of its
+    /// own follows straight on (see [`Track::ways`]); it is never a crossfade.
+    pub transition_out: Option<Transition>,
     /// How fast its media plays: 1 as recorded, 2 twice as fast, 0.5 half as fast. Its sound
     /// plays as fast, and goes up or down in pitch with it.
     pub speed: f64,
@@ -557,6 +561,28 @@ impl Clip {
         (first, self.duration - first)
     }
 
+    /// Its ways in and out as they fit in it: as set, or less where both do not fit. A crossfade
+    /// keeps its length, which is how far two clips were pushed together. With `met`, the clip
+    /// after it comes in over it, in place of its own way out.
+    pub(crate) fn ways(&self, met: bool) -> (Option<Transition>, Option<Transition>) {
+        let most = self.duration;
+        let (way_in, way_out) = (self.transition_in, self.transition_out.filter(|_| !met));
+        let taken = |way: Option<Transition>| way.map_or(0, |way| way.duration.clamp(0, most));
+        let (coming, going) = (taken(way_in), taken(way_out));
+        let (coming, going) = if coming + going <= most {
+            (coming, going)
+        } else if way_in.is_some_and(|way| way.overlap) {
+            (coming, most - coming)
+        } else {
+            let first = coming * most / (coming + going);
+            (first, most - first)
+        };
+        let fitted = |way: Option<Transition>, duration: i64| {
+            way.filter(|_| duration > 0).map(|way| Transition { duration, ..way })
+        };
+        (fitted(way_in, coming), fitted(way_out, going))
+    }
+
     /// Where in the media the clip is `offset` timeline frames in, as `source_start` counts:
     /// timeline frames of the media as recorded. Its keyframes are placed in the same count.
     pub fn source_at(&self, offset: i64) -> i64 {
@@ -642,7 +668,7 @@ impl Item {
             }
             Self::Clip(clip) => {
                 // The second part follows straight on: the first keeps the way in, the second
-                // the fade at the end.
+                // the way out and the fade at the end.
                 let rest = Clip {
                     id: new_id(next_id),
                     source_start: clip.source_at(at),
@@ -652,6 +678,7 @@ impl Item {
                     ..clip.clone()
                 };
                 clip.duration = at;
+                clip.transition_out = None;
                 clip.fade_out = 0;
                 Self::Clip(rest)
             }
@@ -769,12 +796,31 @@ impl Track {
     }
 
     /// The clip playing at `frame`, with how far into it that is.
+    /// Whether the clip at `index` of its items is followed straight on by one that comes in by
+    /// a transition.
+    fn is_met(&self, index: usize) -> bool {
+        matches!(self.items.get(index + 1), Some(Item::Clip(next)) if next.enabled && next.transition_in.is_some())
+    }
+
+    /// Every clip with the frame it starts on, and its ways in and out as they are seen: where
+    /// both do not fit they share its length, and a way out gives way to the way in of a clip
+    /// right after it.
+    pub fn ways(&self) -> impl Iterator<Item = (i64, &Clip, Option<Transition>, Option<Transition>)> {
+        self.placed().enumerate().filter_map(|(index, (start, item))| match item {
+            Item::Clip(clip) => {
+                let (way_in, way_out) = clip.ways(self.is_met(index));
+                Some((start, clip, way_in, way_out))
+            }
+            Item::Gap(_) => None,
+        })
+    }
+
     /// The pictures of this track at `frame`, bottom first: the clip there, and while it comes
     /// in by a transition, the clip before it carrying on beneath it; each with how far into
     /// it the frame is and how much of it is seen.
     pub(crate) fn pictures_at(&self, frame: i64) -> Vec<(&Clip, i64, Phase)> {
         let mut before: Option<(i64, &Clip)> = None;
-        for (start, item) in self.placed() {
+        for (index, (start, item)) in self.placed().enumerate() {
             if start > frame {
                 break;
             }
@@ -793,7 +839,14 @@ impl Track {
                 return Vec::new();
             }
             let offset = frame - start;
-            let Some(transition) = clip.transition_in.filter(|way| offset < way.duration) else {
+            let (way_in, way_out) = clip.ways(self.is_met(index));
+            // How many frames are left after this one.
+            let left = clip.duration - 1 - offset;
+            if let Some(way) = way_out.filter(|way| left < way.duration) {
+                // As it would come in, backwards: this far from the end as from the start.
+                return vec![(clip, offset, way.recipe.phases(progress(&way, left)).1)];
+            }
+            let Some(transition) = way_in.filter(|way| offset < way.duration) else {
                 return vec![(clip, offset, Phase::FULL)];
             };
             let (going, coming) = transition.recipe.phases(progress(&transition, offset));

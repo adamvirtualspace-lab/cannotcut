@@ -517,11 +517,15 @@ impl Timeline {
     pub(crate) fn picture_edges(&self) -> Vec<i64> {
         let mut edges = Vec::new();
         let video = self.tracks().filter(|track| track.kind == TrackKind::Video);
-        for (start, clip) in video.flat_map(|track| track.clips()) {
+        for (start, clip, way_in, way_out) in video.flat_map(|track| track.ways()) {
             edges.extend([start, start + clip.duration]);
             // Where the clip before stops showing beneath it.
-            if let Some(transition) = clip.transition_in {
-                edges.push(start + transition.duration.min(clip.duration));
+            if let Some(transition) = way_in {
+                edges.push(start + transition.duration);
+            }
+            // Where it starts to go.
+            if let Some(transition) = way_out {
+                edges.push(start + clip.duration - transition.duration);
             }
             if let Some(nested) = &clip.media.project {
                 let inner_rate = nested.timeline.rate();
@@ -1236,7 +1240,7 @@ mod tests {
             duration: 9,
             overlap: false,
         };
-        timeline.apply(&Edit::SetTransition { clip: b, transition: Some(push) }).unwrap();
+        timeline.apply(&Edit::SetTransition { clip: b, edge: crate::Edge::Start, transition: Some(push) }).unwrap();
         // Halfway, more or less: the clip going out is moving left, still half its size, and
         // blurred.
         let shots = timeline.shots_at(34);
@@ -1266,7 +1270,7 @@ mod tests {
             duration: 9,
             overlap: false,
         };
-        timeline.apply(&Edit::SetTransition { clip: b, transition: Some(way) }).unwrap();
+        timeline.apply(&Edit::SetTransition { clip: b, edge: crate::Edge::Start, transition: Some(way) }).unwrap();
         // Older files named the way in where its recipe is kept now.
         fn name_it(value: &mut serde_json::Value) {
             match value {
@@ -1301,6 +1305,7 @@ mod tests {
         };
         let set = Edit::SetTransition {
             clip: b,
+            edge: crate::Edge::Start,
             transition: Some(wipe),
         };
         timeline.apply(&set).unwrap();
@@ -1328,6 +1333,7 @@ mod tests {
         // Longer than the clip is refused.
         let too_long = Edit::SetTransition {
             clip: b,
+            edge: crate::Edge::Start,
             transition: Some(crate::Transition { duration: 99, ..wipe }),
         };
         assert!(timeline.apply(&too_long).is_err());
@@ -1339,10 +1345,125 @@ mod tests {
             duration: 3,
             overlap: false,
         };
-        alone.apply(&Edit::SetTransition { clip: c, transition: Some(fade) }).unwrap();
+        alone.apply(&Edit::SetTransition { clip: c, edge: crate::Edge::Start, transition: Some(fade) }).unwrap();
         let shots = alone.shots_at(10);
         assert_eq!(shots.len(), 1);
         assert_eq!(shots[0].reveal.fade, 0.25);
+    }
+
+    /// A track with a clip from 10 to 40 by itself, and its way out set.
+    fn leaving(recipe: crate::Recipe, duration: i64) -> (Timeline, ClipId) {
+        let mut timeline = Timeline::new("ways out", OUTER_RATE);
+        let clip = place(&mut timeline, 0, 10, part("a", file("a.mp4", OUTER_RATE, 900), 100, 30));
+        set_way(&mut timeline, clip, crate::Edge::End, recipe, duration);
+        (timeline, clip)
+    }
+
+    fn set_way(timeline: &mut Timeline, clip: ClipId, edge: crate::Edge, recipe: crate::Recipe, duration: i64) {
+        let way = crate::Transition { recipe, duration, overlap: false };
+        timeline.apply(&Edit::SetTransition { clip, edge, transition: Some(way) }).unwrap();
+    }
+
+    /// How long the way out of the clip starting on `start` is, as it is seen.
+    fn seen_out(timeline: &Timeline, start: i64) -> Option<i64> {
+        let ways = timeline.tracks().next().unwrap().ways().find(|(at, ..)| *at == start);
+        ways.unwrap().3.map(|way| way.duration)
+    }
+
+    #[test]
+    fn every_way_out_is_the_way_in_backwards() {
+        for preset in crate::presets() {
+            let (out, _) = leaving(preset.recipe, 8);
+            let (mut into, clip) = leaving(preset.recipe, 8);
+            into.apply(&Edit::SetTransition { clip, edge: crate::Edge::End, transition: None }).unwrap();
+            set_way(&mut into, clip, crate::Edge::Start, preset.recipe, 8);
+            for step in 0..30 {
+                let (going, coming) = (&out.shots_at(39 - step)[0], &into.shots_at(10 + step)[0]);
+                assert_eq!((&going.reveal, &going.framing), (&coming.reveal, &coming.framing), "{} {step}", preset.name);
+            }
+            assert!(out.shots_at(31)[0].reveal.is_full() && out.shots_at(40).is_empty());
+        }
+        let (fade, _) = leaving(crate::Recipe::DISSOLVE, 9);
+        assert!((fade.shots_at(39)[0].reveal.fade - 0.1).abs() < 1e-5);
+        assert!(fade.picture_edges().contains(&31));
+    }
+
+    #[test]
+    fn a_way_out_gives_way_to_the_next_clips_way_in_and_shares_the_room() {
+        let (mut timeline, clip) = leaving(crate::Recipe::DISSOLVE, 9);
+        let next = place(&mut timeline, 0, 40, part("b", file("b.mp4", OUTER_RATE, 900), 0, 30));
+        // Cut to, it goes all the same.
+        assert_eq!(seen_out(&timeline, 10), Some(9));
+        set_way(&mut timeline, next, crate::Edge::Start, crate::Recipe::DISSOLVE, 6);
+        assert_eq!(seen_out(&timeline, 10), None);
+        assert!(timeline.shots_at(39)[0].reveal.is_full());
+        // One that is off does not come in.
+        let mut off = timeline.clone();
+        if let Some(Item::Clip(next)) = Arc::make_mut(&mut off.tracks[0]).items.last_mut() {
+            next.enabled = false;
+        }
+        assert_eq!(seen_out(&off, 10), Some(9));
+        // Pulled apart, it is back.
+        timeline.apply(&Edit::Move { clip: next, track: 0, at: 60, mode: Placement::Overwrite, ripple: false }).unwrap();
+        assert_eq!(seen_out(&timeline, 10), Some(9));
+
+        // Longer together than the clip: shared, and every frame has one of the two.
+        set_way(&mut timeline, clip, crate::Edge::Start, crate::Recipe::DISSOLVE, 30);
+        set_way(&mut timeline, clip, crate::Edge::End, crate::Recipe::DISSOLVE, 30);
+        let ways = timeline.tracks().next().unwrap().ways().next().unwrap();
+        assert_eq!((ways.2.unwrap().duration, ways.3.unwrap().duration), (15, 15));
+        let fades: Vec<f32> = (10..40).map(|frame| timeline.shots_at(frame)[0].reveal.fade).collect();
+        assert!(fades[..15].is_sorted() && fades[15..].iter().rev().is_sorted());
+        assert!(fades.iter().all(|fade| *fade > 0.0 && *fade < 1.0));
+    }
+
+    #[test]
+    fn a_way_out_stays_with_the_end_and_is_kept_in_the_file() {
+        let (timeline, clip) = leaving(crate::Recipe::DISSOLVE, 20);
+        let outs = |timeline: &Timeline| -> Vec<Option<i64>> {
+            timeline.tracks().next().unwrap().clips().map(|(_, clip)| clip.transition_out.map(|way| way.duration)).collect()
+        };
+        let after = |edit: Edit| {
+            let mut timeline = timeline.clone();
+            timeline.apply(&edit).unwrap();
+            timeline
+        };
+        assert_eq!(outs(&after(Edit::Split { track: 0, at: 25 })), [None, Some(20)]);
+        assert_eq!(seen_out(&after(Edit::Split { track: 0, at: 25 }), 25), Some(15));
+        assert_eq!(outs(&after(Edit::SetSpeed { clip, speed: 2.0 })), [Some(15)]);
+        let cut = |from, to| after(Edit::RemoveTime { ranges: vec![(from, to)], keep: Vec::new(), fit: crate::Fit::Cut });
+        assert_eq!(outs(&cut(15, 30)), [None, Some(10)]);
+        // Its end was taken out.
+        assert_eq!(outs(&cut(30, 50)), [None]);
+
+        // In the clip's own data, not as a transition on the track.
+        let text = timeline.to_otio();
+        assert!(!text.contains("Transition.1"));
+        let back = Timeline::from_otio(&text).unwrap();
+        assert_eq!(back.clip(back.tracks().next().unwrap().clips().next().unwrap().1.id).unwrap().1.transition_out,
+            timeline.clip(clip).unwrap().1.transition_out);
+        // Taken off, it does not come back by what was kept of the file.
+        let mut back = back;
+        let id = back.tracks().next().unwrap().clips().next().unwrap().1.id;
+        back.apply(&Edit::SetTransition { clip: id, edge: crate::Edge::End, transition: None }).unwrap();
+        assert!(!back.to_otio().contains("transition_out"));
+    }
+
+    #[test]
+    fn ways_out_are_seen_through_a_compound_clip_and_it_has_its_own() {
+        let (mut timeline, clip) = leaving(crate::Recipe::DISSOLVE, 9);
+        let alone: Vec<f32> = (10..40).map(|frame| timeline.shots_at(frame)[0].reveal.fade).collect();
+        let inside = Arc::new(Media::inside(timeline.compound(&[clip], "inside").unwrap()));
+        timeline.apply(&Edit::Compound { clips: vec![clip], media: inside }).unwrap();
+        let faded = |timeline: &Timeline| -> Vec<f32> {
+            (10..40).map(|frame| timeline.shots_at(frame)[0].reveal.fade).collect()
+        };
+        assert_eq!(faded(&timeline), alone);
+        let compound = timeline.tracks().next().unwrap().clips().next().unwrap().1.id;
+        set_way(&mut timeline, compound, crate::Edge::End, crate::Recipe::DISSOLVE, 20);
+        let back = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        let kept = back.tracks().next().unwrap().clips().next().unwrap().1.transition_out;
+        assert_eq!(kept.map(|way| way.duration), Some(20));
     }
 
     #[test]

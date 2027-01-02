@@ -1,7 +1,8 @@
 # Transition out
 
-Written 2 January 2027, while editing Hamster Chef Devlog 12. Nothing here is built. Line numbers
-are from the working tree of that day (after `0ed4bbe`, with uncommitted changes) and will move.
+Written 2 January 2027, while editing Hamster Chef Devlog 12. Steps 1 to 4 were built
+that day; "Built differently" at the end says what turned out otherwise. "Today" and "now" below
+mean before. Line numbers are from the working tree of that day (after `0ed4bbe`, with uncommitted changes) and will move.
 
 **In short:** a clip can come in over what is below it, but it cannot go out. Between two touching
 clips nobody notices, because the next clip's way in is also the old one's way out. A caption,
@@ -198,3 +199,13 @@ works the mask out the same way and has to change with it.
 
 Steps 1 and 2 belong in one commit. A build that shows a way out but loses it on save or on split would be worse
 than not having it.
+
+## Built differently
+
+- **Rule 1:** a next clip that is switched off does not come in, so then the way out is seen.
+- **Rule 2:** a crossfade keeps its whole length, as the sound goes by it; the way out gets what is left.
+- **Names:** played backwards, "Wipe from right" goes to the right and "Zoom in" shrinks. So under
+  "Going out" the lists say "Wipe to right" and "Zoom out", and "Speed up" and "Slow down" change places.
+  The MCP keeps the presets' own names, and `get_clip` says with `seen` whether the way out shows.
+- **Dropping:** on the later half of a clip with nothing right after it, and not on its way in.
+- **Still open:** step 5, shapes measured on the clip's own box.

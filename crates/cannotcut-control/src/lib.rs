@@ -633,6 +633,18 @@ mod tests {
         let shown = call(&mut host, "get_clip", json!({ "clip": second })).unwrap();
         assert_eq!(shown["transition"]["duration"], 10);
         assert!(call(&mut host, "set_transition", json!({ "clip": second, "preset": "Nope" })).is_err());
+        for clip in [&first, &second] {
+            call(&mut host, "set_transition", json!({ "clip": clip, "edge": "out", "preset": "Wipe from right", "duration": 8 })).unwrap();
+        }
+        let shown = call(&mut host, "get_clip", json!({ "clip": second })).unwrap();
+        assert_eq!((&shown["transition"]["duration"], &shown["transition_out"]["duration"]), (&json!(10), &json!(8)));
+        assert_eq!(shown["transition_out"]["seen"], true);
+        // The second comes in over the first.
+        assert_eq!(call(&mut host, "get_clip", json!({ "clip": first })).unwrap()["transition_out"]["seen"], false);
+        call(&mut host, "set_transition", json!({ "clip": second, "edge": "out", "remove": true })).unwrap();
+        let shown = call(&mut host, "get_clip", json!({ "clip": second })).unwrap();
+        assert!(shown["transition_out"].is_null() && shown["transition"].is_object());
+        assert!(call(&mut host, "set_transition", json!({ "clip": second, "edge": "end", "remove": true })).is_err());
         assert!(call(&mut host, "split_clip", json!({ "clip": first, "at": 0 })).is_err());
         assert!(call(&mut host, "move_clip", json!({ "clip": first })).unwrap_err().contains("needs \"at\""));
         assert!(call(&mut host, "fly", json!({})).is_err());

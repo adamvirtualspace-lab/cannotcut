@@ -323,6 +323,7 @@ pub fn import(timeline: &Timeline, cues: &[Cue], like: Option<&Clip>) -> Option<
             source_start: 0,
             duration: end - start,
             transition_in: None,
+            transition_out: None,
             speed: 1.0,
             ..like.clone()
         };

@@ -1,6 +1,6 @@
 # Next round for cannotcut
 
-Collected 2 January 2027, while editing Devlog 12. **Nothing here is built.** It waits for "execute".
+Collected 2 January 2027, while editing Devlog 12. **2 is built** (2 January); the rest waits for "execute".
 
 | # | What | From | Size |
 |---|---|---|---|
@@ -11,7 +11,7 @@ Collected 2 January 2027, while editing Devlog 12. **Nothing here is built.** It
 | 5 | Subtitles with the spoken word highlighted | Claude | medium |
 | 6 | Photos that come in at a useful length | Claude | small |
 
-Suggested order: 2, 1, 6, 3, 5, 4.
+Suggested order: ~~2~~, 1, 6, 3, 5, 4.
 
 ## 1. Emoji in colour
 
@@ -29,7 +29,7 @@ one. `ab_glyph` then gives only the glyph's outline, and `colored` fills the who
 - Emoji made of several characters (skin tones, families, flags) need joining into one glyph.
 - Test: a red heart is red in the viewer and in the export, and the words beside it stay white.
 
-## 2. Transition out
+## 2. Transition out (built)
 
 **Now:** a clip has only a transition in. Two touching clips can cross dissolve, but a clip alone on top
 of another can only vanish in one frame.

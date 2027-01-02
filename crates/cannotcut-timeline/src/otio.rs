@@ -354,6 +354,9 @@ fn write_clip(clip: &Clip, rate: Rate) -> Value {
         own.insert("volume_keys".to_string(), clip.volume_keys.value());
     }
     write_sound(clip, |key, value| drop(own.insert(key.to_string(), value)));
+    if let Some(way) = &clip.transition_out {
+        own.insert("transition_out".to_string(), write_way_out(way));
+    }
     if !clip.transparency {
         own.insert("transparency".to_string(), json!(false));
     }
@@ -463,6 +466,9 @@ fn write_inside(clip: &Clip, inner: &Timeline, rate: Rate) -> Value {
         own["volume"] = json!(clip.volume);
     }
     write_sound(clip, |key, value| own[key] = value);
+    if let Some(way) = &clip.transition_out {
+        own["transition_out"] = write_way_out(way);
+    }
     if !clip.volume_keys.is_empty() {
         own["volume_keys"] = clip.volume_keys.value();
     }
@@ -654,6 +660,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         transform,
         keyframes,
         transition_in: None,
+        transition_out: own.as_ref().and_then(read_way_out),
         speed,
         grade,
         grade_keys,
@@ -871,6 +878,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         transform,
         keyframes,
         transition_in: None,
+        transition_out: read_way_out(&own),
         speed,
         grade,
         grade_keys,
@@ -902,6 +910,18 @@ fn read_own_rate(own: &Value) -> Option<Rate> {
             .filter(|part| *part > 0)
     };
     Some(Rate::new(part("num")?, part("den")?))
+}
+
+/// A clip's way out. It stays in the clip's own data, as a transition on the track is the way in
+/// of the clip after it, for other programs and for a cannotcut from before there were ways out.
+fn write_way_out(way: &Transition) -> Value {
+    json!({ "recipe": way.recipe.value(), "duration": way.duration })
+}
+
+fn read_way_out(own: &Value) -> Option<Transition> {
+    let way = own.get("transition_out")?;
+    let duration = way.get("duration")?.as_i64().filter(|frames| (1..=MAX_FRAMES).contains(frames))?;
+    Some(Transition { recipe: Recipe::from_value(way.get("recipe")?), duration, overlap: false })
 }
 
 /// What is done to a clip's sound besides its volume, a key at a time to `put`.
