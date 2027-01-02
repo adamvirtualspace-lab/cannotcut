@@ -30,8 +30,9 @@ pub const EDITS: [&str; 30] = [
 ];
 
 pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String> {
+    let along = args.flag("move_others")?.unwrap_or(false);
     if tool == "add_media" {
-        return add_media(host, args);
+        return add_media(host, args, along);
     }
     let counted = match tool {
         "replace_words" => Some(("replaced", captions::replace(host.timeline(), args)?)),
@@ -44,7 +45,7 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String
         return ripple_time(host, args);
     }
     if let Some((what, (edit, count))) = counted {
-        let mut answer = finish(host, &edit)?;
+        let mut answer = finish(host, &edit, along)?;
         answer[what] = json!(count);
         return Ok(answer);
     }
@@ -79,7 +80,7 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Args) -> Result<Value, String
         "set_light" => Edit::SetLight { angle: args.need_number("angle")? as f32 },
         _ => return Err(format!("there is no tool \"{tool}\"")),
     };
-    finish(host, &edit)
+    finish(host, &edit, along)
 }
 
 fn ripple_time(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
@@ -117,7 +118,7 @@ fn ripple_time(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
         _ => return Err("give \"remove\", or \"insert_at\" and \"frames\"".to_string()),
     }
     let label = edits.last().map_or("Time", Edit::label);
-    let mut answer = finish(host, &Edit::Many { label, edits })?;
+    let mut answer = finish(host, &Edit::Many { label, edits }, false)?;
     let after = host.timeline();
     answer["duration_frames"] = json!(after.duration());
     let sped: Vec<u64> = after.sped_since(&before).into_iter().map(ClipId::number).collect();
@@ -189,10 +190,45 @@ fn set_canvas(args: &Args) -> Result<Edit, String> {
     Ok(Edit::SetCanvas { size: Some((side("width")?, side("height")?)) })
 }
 
-/// Makes `edit` and says what came of it.
-pub(crate) fn finish(host: &mut dyn Host, edit: &Edit) -> Result<Value, String> {
-    let created = host.apply(edit)?;
+/// `edit`, and with it, as one, what moves along the clips and markers it leaves behind on other
+/// tracks; how many of those had no room to go all the way.
+pub(crate) fn with_others(timeline: &Timeline, edit: &Edit) -> Result<(Edit, usize), String> {
+    let mut made = timeline.clone();
+    made.apply(edit).map_err(|error| error.to_string())?;
+    Ok(match made.left_behind(timeline) {
+        Some(left) => (Edit::Many { label: edit.label(), edits: vec![edit.clone(), left.edit] }, left.short),
+        None => (edit.clone(), 0),
+    })
+}
+
+/// What an edit that made `after` out of `before` left behind, to be told.
+pub(crate) fn told_left(after: &Timeline, before: &Timeline) -> Option<Value> {
+    let left = after.left_behind(before)?;
+    Some(json!({
+        "moved_frames": left.frames,
+        "clips": left.clips,
+        "tracks": left.tracks,
+        "markers": left.markers,
+        "about": "what follows on the magnetic track moved by moved_frames, and these on other tracks did not, so they may be over the wrong picture now. To take them along, undo and do it again with \"move_others\": true",
+    }))
+}
+
+/// Makes `edit` and says what came of it; with `along`, what it leaves behind on other tracks is
+/// moved too.
+pub(crate) fn finish(host: &mut dyn Host, edit: &Edit, along: bool) -> Result<Value, String> {
+    let before = host.timeline().clone();
+    let (whole, short) = if along { with_others(&before, edit)? } else { (edit.clone(), 0) };
+    let created = host.apply(&whole)?;
     let mut answer = json!({ "done": edit.label() });
+    if short > 0 {
+        answer["no_room"] = json!(format!("{short} clips on other tracks could not go all the way: others are in the way"));
+    }
+    if !along
+        && !edit.is_of_all_tracks()
+        && let Some(left) = told_left(host.timeline(), &before)
+    {
+        answer["left_behind"] = left;
+    }
     if let Some(created) = created {
         answer["clip"] = json!(created.number());
         if let Ok(clip) = read::clip(host.timeline(), created) {
@@ -227,7 +263,7 @@ fn placement(args: &Args, track: &Track) -> Result<Placement, String> {
     }
 }
 
-fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
+fn add_media(host: &mut dyn Host, args: &Args, along: bool) -> Result<Value, String> {
     let path = resolve(host, args.need_text("path")?)?;
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("otio")) {
         return Err("a project goes in as a compound clip from the editor's own media panel; add_media takes videos, photos and sound files".to_string());
@@ -261,7 +297,7 @@ fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     }
     let short = if part.is_some() { "the file is over before that part begins, or it is shorter than one frame" } else { short };
     let edit = timeline.place_part(&asset, part, track, at, mode).ok_or(short)?;
-    finish(host, &edit)
+    finish(host, &edit, along)
 }
 
 /// The edit that puts another file in a clip, or in every clip that plays the same one; and how

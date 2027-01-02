@@ -73,6 +73,10 @@ fn object(about: &str) -> Value {
     json!({ "type": "object", "description": about })
 }
 
+fn others() -> Value {
+    flag("When this moves what follows on a magnetic track, move the clips and markers other tracks have over it along, as part of the same step. Without it the answer says what was left behind")
+}
+
 fn clip() -> Value {
     int("The clip's number, from get_project")
 }
@@ -116,6 +120,7 @@ fn build() -> Value {
             "add_media",
             "Adds a video, photo or sound file as a clip: all of it, or the part given in seconds of the file (the rest stays behind its edges, so it can be trimmed out again). A video goes on the main track (0) at its end unless told otherwise, and the first one in an empty project sets the project's frame rate. A photo lasts 5 seconds unless \"duration\" says otherwise, and can be trimmed as long as wanted. A file with sound alone (wav, mp3, m4a, or an mp4 without pictures) goes on an audio track: the lowest, or a new one. Gives the new clip's number.",
             json!({
+                "move_others": others(),
                 "path": text("The file's full path (or one relative to the project's file)"),
                 "from": number("Where in the file to start, in seconds; its beginning when left out"),
                 "to": number("Where in the file to end, in seconds; its end when left out"),
@@ -410,6 +415,7 @@ fn build() -> Value {
             "move_clip",
             "Moves a clip to another frame or track. \"at\" counts as if the clip had already been taken out.",
             json!({
+                "move_others": others(),
                 "clip": clip(),
                 "at": int("The frame it should start at"),
                 "track": int("The track to move it to; its own when left out"),
@@ -422,6 +428,7 @@ fn build() -> Value {
             "trim_clip",
             "Moves a clip's start or end edge by some frames: positive later, negative earlier. Moving the start later or the end earlier makes it shorter.",
             json!({
+                "move_others": others(),
                 "clip": clip(),
                 "edge": one_of(&["start", "end"], "Which edge"),
                 "frames": int("How far, positive later"),
@@ -439,6 +446,7 @@ fn build() -> Value {
             "delete_clips",
             "Takes clips off the timeline.",
             json!({
+                "move_others": others(),
                 "clips": { "type": "array", "items": { "type": "integer" }, "description": "The clips' numbers" },
                 "ripple": flag("Close the gaps; true on magnetic tracks when left out"),
             }),
@@ -448,6 +456,7 @@ fn build() -> Value {
             "set_clip",
             "Changes a clip's volume, speed, pitch or fades, whether a video with an alpha channel (a MOV with alpha, say) is see-through there, or a text clip's words, font, size, colour and wrapping.",
             json!({
+                "move_others": others(),
                 "clip": clip(),
                 "volume": number("0 silent, 1 as recorded, 2 twice as loud, up to 40. To change it over the clip (fades, music under talk) use set_keyframe with property \"volume\""),
                 "vocals": one_of(&["keep", "remove", "only"], "Takes the singing out of a song, or leaves it alone. Works on stereo music with the voice in the middle; a mono recording is all taken for voice"),

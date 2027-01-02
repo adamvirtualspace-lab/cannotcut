@@ -7,7 +7,7 @@ Collected 2 January 2027, while editing Devlog 12. **1, 2, 3, 5 and 6 are built*
 | ~~1~~ | Emoji in colour (built) | Adam | medium |
 | ~~2~~ | Transition out (built) | Adam | medium |
 | ~~3~~ | Voice cleanup: softer P and S (built) | Adam | medium |
-| 4 | Clips that stay with their picture | Claude | large |
+| 4 | Clips that stay with their picture (the warning is built) | Claude | large |
 | ~~5~~ | Subtitles with the spoken word highlighted (built) | Claude | medium |
 | ~~6~~ | Photos that come in at a useful length (built) | Claude | small |
 
@@ -87,6 +87,16 @@ commit notes and 58 node counts then changed late, with nothing to warn about it
 - Right-click: "Attach to the clip below" and "Detach". A small mark shows it.
 - When an edit on a magnetic track would leave other tracks behind, say so, with "Move them too".
   This alone would have caught it, and is a good first step.
+
+**Built, the first step:** the warning, with "Move them too" (`Timeline::left_behind` and `Edit::MoveAlong`, in
+`cannotcut-timeline/src/along.rs`).
+- After an edit that moves what follows on a magnetic track, a card says how far, and how many clips and
+  markers on other tracks stayed. "Move them too" takes each along with the picture it starts over.
+- Clips that began before the cut stay, such as music under it all. One with no room goes as far as it can, and
+  that is said.
+- Reordering clips says nothing, as the film is as long as before.
+- MCP: answers have `left_behind`; `move_others` moves them in the same step.
+- Still open: attaching a clip for good, with its mark.
 
 ## 5. Subtitles with the spoken word highlighted (built)
 

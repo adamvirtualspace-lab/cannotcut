@@ -210,7 +210,7 @@ pub fn run(host: &mut dyn Host, tool: &str, args: &Value) -> Result<Reply, Strin
         "find_silences" => return Ok(Reply::Work(sound::silences(host, &args)?)),
         "stabilize" => match steady::stabilize(host, &args)? {
             steady::Asked::Now(edit, told) => {
-                let mut answer = change::finish(host, &edit)?;
+                let mut answer = change::finish(host, &edit, false)?;
                 answer["stabilized"] = told["stabilized"].clone();
                 answer
             }
@@ -458,6 +458,35 @@ mod tests {
         assert_eq!(call(&mut host, "undo", json!({})).unwrap()["undone"], "Text animation");
         let shown = call(&mut host, "get_clip", json!({ "clip": clip })).unwrap();
         assert!(shown["text_animation"].get("in").is_none());
+    }
+
+    #[test]
+    fn what_an_edit_leaves_behind_is_told_or_moved() {
+        let mut host = memory();
+        let note = call(&mut host, "add_text", json!({ "text": "note", "at": 40, "duration": 20, "track": 1 }));
+        let note = note.unwrap_or_else(|_| call(&mut host, "add_text", json!({ "text": "note", "at": 40, "duration": 20 })).unwrap());
+        let main = host.timeline().main_track().unwrap();
+        for words in ["one", "two"] {
+            let at = host.timeline().track(main).unwrap().duration();
+            call(&mut host, "add_text", json!({ "text": words, "at": at, "duration": 30, "track": main })).unwrap();
+        }
+        let first = host.timeline().track(main).unwrap().clips().next().unwrap().1.id.number();
+        let start = |host: &Memory| host.timeline().clip(ClipId::from_number(note["clip"].as_u64().unwrap())).unwrap().2;
+        let trim = |others: bool| json!({ "clip": first, "edge": "end", "frames": -10, "move_others": others });
+        let answer = call(&mut host, "trim_clip", trim(false)).unwrap();
+        assert_eq!((&answer["left_behind"]["moved_frames"], &answer["left_behind"]["clips"]), (&json!(-10), &json!(1)));
+        assert_eq!(start(&host), 40);
+        call(&mut host, "undo", json!({})).unwrap();
+        let answer = call(&mut host, "trim_clip", trim(true)).unwrap();
+        assert!(answer.get("left_behind").is_none());
+        assert_eq!(start(&host), 30);
+        // One step to undo, both of them; and a batch tells of it once.
+        call(&mut host, "undo", json!({})).unwrap();
+        assert_eq!(start(&host), 40);
+        let steps = json!([{ "tool": "trim_clip", "args": trim(false) }, { "tool": "trim_clip", "args": trim(false) }]);
+        let answer = call(&mut host, "batch", json!({ "steps": steps })).unwrap();
+        assert_eq!(answer["left_behind"]["moved_frames"], -20);
+        assert!(answer["steps"][0].get("left_behind").is_none());
     }
 
     #[test]

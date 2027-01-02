@@ -220,7 +220,7 @@ fn carried(clip: &Clip, start: i64, change: &Change, rate: crate::Rate) -> Optio
 }
 
 /// Puts `clips`, in order and none over another, on `track` in place of what it has.
-fn lay(track: &mut Track, clips: Vec<(i64, Clip)>) {
+pub(crate) fn lay(track: &mut Track, clips: Vec<(i64, Clip)>) {
     track.items.clear();
     let mut at = 0;
     for (start, clip) in clips {

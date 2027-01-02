@@ -133,7 +133,7 @@ pub fn run(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
         made.push(answer.get("clip").and_then(Value::as_u64).map(ClipId::from_number));
         let mut short = json!({ "step": number, "done": answer["done"] });
         for (key, value) in answer.as_object().into_iter().flatten() {
-            if !["state", "done", "clip", "start", "end"].contains(&key.as_str()) {
+            if !["state", "done", "clip", "start", "end", "left_behind"].contains(&key.as_str()) {
                 short[key] = value.clone();
             }
         }
@@ -153,6 +153,11 @@ pub fn run(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     }
     let Draft { timeline, edits, .. } = draft;
     let mut answer = json!({ "steps": done, "duration_frames": timeline.duration() });
+    // By all of them together: a later step may have moved what an earlier one left.
+    let all_tracks = edits.iter().any(Edit::is_of_all_tracks);
+    if let Some(left) = change::told_left(&timeline, host.timeline()).filter(|_| !all_tracks) {
+        answer["left_behind"] = left;
+    }
     if dry {
         answer["dry_run"] = json!(true);
         answer["about"] = json!("nothing was changed: this is what would happen");

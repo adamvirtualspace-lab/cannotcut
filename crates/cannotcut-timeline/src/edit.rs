@@ -9,6 +9,7 @@ use crate::model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MAX_FRAMES, MOST_VOLUME, Media, PHOTO_SECONDS, PITCHES, Rate, SPEEDS, Soften, Timeline, Track, TrackKind,
     Vocals, VolumeProperty, is_in_folder, new_id, parent_folder, tidy_folder,
 };
+use crate::along::LeftBehind;
 use crate::nest::Projects;
 use crate::ripple::Fit;
 use crate::animate::{TextAnimation, TextProperty};
@@ -208,6 +209,12 @@ pub enum Edit {
         clip: ClipId,
         on: bool,
     },
+    /// Moves clips to other places on their own tracks, and markers (from, to), to go along with
+    /// what was under them: see [`Timeline::left_behind`].
+    MoveAlong {
+        clips: Vec<(ClipId, i64)>,
+        markers: Vec<(i64, i64)>,
+    },
     /// Notes how a clip's volume keyframes were made to turn it down under a voice.
     SetDips {
         clip: ClipId,
@@ -398,6 +405,16 @@ pub enum Edit {
 }
 
 impl Edit {
+    /// Whether it puts time in or takes it out on every track it is told to: what stays then is
+    /// meant to.
+    pub fn is_of_all_tracks(&self) -> bool {
+        match self {
+            Self::RemoveTime { .. } | Self::InsertTime { .. } | Self::MoveAlong { .. } => true,
+            Self::Many { edits, .. } => edits.iter().any(Self::is_of_all_tracks),
+            _ => false,
+        }
+    }
+
     /// What the edit is called in the undo menu.
     pub fn label(&self) -> &'static str {
         match self {
@@ -423,6 +440,7 @@ impl Edit {
             Self::SetTransparency { on: true, .. } => "Use transparency",
             Self::SetTransparency { on: false, .. } => "Ignore transparency",
             Self::SetTrackVolume { .. } => "Track volume",
+            Self::MoveAlong { .. } => "Move along",
             Self::SetMuted { muted: true, .. } => "Mute",
             Self::SetMuted { muted: false, .. } => "Unmute",
             Self::SetHidden { hidden: true, .. } => "Hide track",
@@ -817,6 +835,7 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::MoveAlong { clips, markers } => self.move_along(clips, markers).map(|()| None),
             Edit::SetTrackVolume { track, volume } => {
                 let track = self.tracks.get_mut(*track).ok_or(EditError::NoSuchTrack(*track))?;
                 if !(0.0..=MOST_VOLUME).contains(volume) {
@@ -1900,6 +1919,11 @@ impl History {
         for timeline in std::iter::once(&mut self.timeline).chain(states) {
             timeline.anchor(folder, &mut done);
         }
+    }
+
+    /// What the last edit left behind: see [`Timeline::left_behind`].
+    pub fn left_behind(&self) -> Option<LeftBehind> {
+        self.timeline.left_behind(&self.undo.last()?.1)
     }
 
     /// Name of the edit [`undo`](Self::undo) would take back.

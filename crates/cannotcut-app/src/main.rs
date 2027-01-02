@@ -542,6 +542,9 @@ enum Message {
     /// A track's volume slider is being dragged, and then let go of.
     TrackVolumeChanged(usize, f32),
     TrackVolumeReleased,
+    /// Move along what the last edit left behind on other tracks, or leave it.
+    BehindMoved,
+    BehindLeft,
     /// Take a track's pictures out of the film, or show them again.
     ToggleHidden(usize),
     /// A track goes, with everything on it.
@@ -1284,6 +1287,8 @@ struct App {
     volume_drag: Option<f32>,
     /// A track's volume while its slider is dragged.
     track_volume_drag: Option<(usize, f32)>,
+    /// What the last edit left behind on other tracks, until it is moved along or left.
+    behind: Option<cannotcut_timeline::LeftBehind>,
     /// The length being dragged for the selected clip's transition, in frames.
     transition_drag: Option<(Edge, i64)>,
     /// Which end of a clip the transitions in the list are for.
@@ -1654,6 +1659,7 @@ impl App {
             reading_waveform: false,
             volume_drag: None,
             track_volume_drag: None,
+            behind: None,
             grade_drag: None,
             grade_open: vec![cannotcut_timeline::Section::Basic],
             curve_channel: 0,
@@ -3745,9 +3751,14 @@ impl App {
                             self.notice = None;
                             self.selected = made;
                         }
-                        Err(error) => self.notice = Some(error.to_string()),
+                        Err(error) => {
+                            self.notice = Some(error.to_string());
+                            return self.timeline_changed();
+                        }
                     }
-                    return self.timeline_changed();
+                    let task = self.timeline_changed();
+                    self.behind = self.history.left_behind();
+                    return task;
                 }
             }
             Message::AddTrack(under) => {
@@ -3794,6 +3805,17 @@ impl App {
                     return self.sound_edit(&Edit::SetTrackVolume { track, volume });
                 }
             }
+            Message::BehindMoved => {
+                if let Some(behind) = self.behind.take() {
+                    let task = self.edit(&behind.edit);
+                    if behind.short > 0 && self.notice.is_none() {
+                        let what = if behind.short == 1 { "clip" } else { "clips" };
+                        self.notice = Some(format!("{} {what} had no room to go all the way", behind.short));
+                    }
+                    return task;
+                }
+            }
+            Message::BehindLeft => self.behind = None,
             Message::RemoveTrack(index) => return self.edit(&Edit::RemoveTrack { index }),
             Message::ToggleHidden(track) => {
                 let hidden = self.history.timeline().track(track).map(|track| track.is_seen());
@@ -5979,11 +6001,18 @@ impl App {
     /// Makes an edit the user asked for; it can be undone.
     fn edit(&mut self, edit: &Edit) -> Task<Message> {
         self.typing = None;
-        match self.history.apply(edit) {
-            Ok(_) => self.notice = None,
+        let made = self.history.apply(edit);
+        let task = self.timeline_changed();
+        match made {
+            Ok(_) => {
+                self.notice = None;
+                if !edit.is_of_all_tracks() {
+                    self.behind = self.history.left_behind();
+                }
+            }
             Err(error) => self.notice = Some(error.to_string()),
         }
-        self.timeline_changed()
+        task
     }
 
     /// The cut at the playhead: through the selected clip when the playhead is on it, otherwise
@@ -6268,6 +6297,7 @@ impl App {
     fn timeline_changed(&mut self) -> Task<Message> {
         self.stop_playing();
         self.follow_rate();
+        self.behind = None;
         let timeline = self.history.timeline();
         self.preview = None;
         let there: HashSet<ClipId> =

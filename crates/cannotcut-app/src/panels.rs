@@ -411,6 +411,15 @@ impl App {
             layers.push(placed.width(Fill).height(Fill).into());
         }
 
+        if let Some(behind) = &self.behind {
+            // Low in the middle, clear of the readouts; the rest of the window is as usable.
+            let card = container(opaque(self.behind_card(behind)))
+                .padding(Padding { bottom: STATUS_HEIGHT + 2.0 * GUTTER + 6.0, ..Padding::ZERO })
+                .center_x(Fill)
+                .align_bottom(Fill);
+            layers.push(card.into());
+        }
+
         // Over everything, so that it fits even a short window, and nothing behind it can be
         // pressed meanwhile; pressing beside it is Cancel.
         let dialog = if let Some(leave) = self.leaving {
@@ -3004,6 +3013,24 @@ impl App {
         )
     }
 
+    /// What the last edit left behind on other tracks, with the button to move it along.
+    fn behind_card(&self, behind: &cannotcut_timeline::LeftBehind) -> Element<'_, Message> {
+        let card = row![
+            ui_text(behind_words(behind, self.history.timeline().rate().as_f64())).size(theme::text_size(DETAIL_TEXT_SIZE)),
+            button(ui_text("Move them too").size(theme::text_size(DETAIL_TEXT_SIZE)).color(theme::on_accent()))
+                .padding([4, 10])
+                .style(theme::on)
+                .on_press(Message::BehindMoved),
+            button(ui_text("Leave them").size(theme::text_size(DETAIL_TEXT_SIZE)))
+                .padding([4, 8])
+                .style(theme::quiet)
+                .on_press(Message::BehindLeft),
+        ]
+        .spacing(10)
+        .align_y(Center);
+        container(card).padding([8, 12]).style(theme::card).into()
+    }
+
     /// Along the bottom: what went wrong, if anything, and the readouts.
     fn status_line(&self) -> Element<'_, Message> {
         // What went wrong, or else what an AI agent did last, in the accent colour.
@@ -3033,6 +3060,23 @@ impl App {
             .align_y(Center)
             .into()
     }
+}
+
+/// What was left behind, in words, at `rate` frames a second.
+fn behind_words(behind: &cannotcut_timeline::LeftBehind, rate: f64) -> String {
+    let count = |count: usize, what: &str| format!("{count} {what}{}", if count == 1 { "" } else { "s" });
+    let way = if behind.frames < 0 { "earlier" } else { "later" };
+    let seconds = behind.frames.unsigned_abs() as f64 / rate;
+    let far = if seconds < 0.095 { count(behind.frames.unsigned_abs() as usize, "frame") } else { format!("{seconds:.1} s") };
+    let left = match (behind.clips, behind.markers) {
+        (0, markers) => count(markers, "marker"),
+        (clips, 0) => format!("{} on {}", count(clips, "clip"), count(behind.tracks, "other track")),
+        (clips, markers) => {
+            format!("{} on {} and {}", count(clips, "clip"), count(behind.tracks, "other track"), count(markers, "marker"))
+        }
+    };
+    let they = if behind.clips + behind.markers == 1 { "it was" } else { "they were" };
+    format!("What follows moved {far} {way}. {left} stayed where {they}.")
 }
 
 /// A tab naming a panel in a panel window: lit while it is the one shown.
@@ -3867,6 +3911,18 @@ fn icon_tab_row<'a, const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_was_left_behind_is_told_in_words() {
+        let told = |frames, clips, tracks, markers| {
+            let edit = Edit::MoveAlong { clips: Vec::new(), markers: Vec::new() };
+            behind_words(&cannotcut_timeline::LeftBehind { frames, clips, tracks, markers, short: 0, edit }, 60.0)
+        };
+        assert_eq!(told(-71, 116, 2, 0), "What follows moved 1.2 s earlier. 116 clips on 2 other tracks stayed where they were.");
+        assert_eq!(told(2, 1, 1, 0), "What follows moved 2 frames later. 1 clip on 1 other track stayed where it was.");
+        assert_eq!(told(-60, 2, 1, 1), "What follows moved 1.0 s earlier. 2 clips on 1 other track and 1 marker stayed where they were.");
+        assert_eq!(told(1, 0, 0, 1), "What follows moved 1 frame later. 1 marker stayed where it was.");
+    }
 
     #[test]
     fn ways_out_are_named_by_what_they_do() {
