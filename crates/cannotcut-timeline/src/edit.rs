@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::Grade;
 use crate::model::{
-    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MAX_FRAMES, MOST_VOLUME, Media, PHOTO_SECONDS, PITCHES, Rate, SPEEDS, Timeline, Track, TrackKind,
+    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MAX_FRAMES, MOST_VOLUME, Media, PHOTO_SECONDS, PITCHES, Rate, SPEEDS, Soften, Timeline, Track, TrackKind,
     Vocals, VolumeProperty, is_in_folder, new_id, parent_folder, tidy_folder,
 };
 use crate::nest::Projects;
@@ -198,6 +198,11 @@ pub enum Edit {
     SetSteady {
         clip: ClipId,
         steady: Option<Steady>,
+    },
+    /// Softens the S and P sounds of a voice in a clip.
+    SetSoften {
+        clip: ClipId,
+        soften: Soften,
     },
     SetLimit {
         clip: ClipId,
@@ -412,6 +417,7 @@ impl Edit {
             Self::SetPitch { .. } => "Pitch",
             Self::SetFades { .. } => "Fades",
             Self::SetSteady { .. } => "Stabilize",
+            Self::SetSoften { .. } => "Soften voice",
             Self::SetLimit { .. } => "Limit peaks",
             Self::SetDips { .. } => "Dip under voice",
             Self::SetTransparency { on: true, .. } => "Use transparency",
@@ -662,6 +668,7 @@ impl Timeline {
                     fade_in: 0,
                     fade_out: 0,
                     limit: false,
+                    soften: Soften::default(),
                     dips: None,
                     steady: None,
                     extras: Extras::default(),
@@ -796,6 +803,12 @@ impl Timeline {
             }
             Edit::SetDips { clip, dips } => self.alter(*clip, |clip| clip.dips = dips.clone()),
             Edit::SetSteady { clip, steady } => self.alter(*clip, |clip| clip.steady = steady.clone()),
+            Edit::SetSoften { clip, soften } => {
+                if !soften.is_valid() {
+                    return Err(EditError::OutOfBounds);
+                }
+                self.alter(*clip, |clip| clip.soften = *soften)
+            }
             Edit::SetLimit { clip, on } => self.alter(*clip, |clip| clip.limit = *on),
             Edit::SetTransparency { clip, on } => {
                 let (track, index) = self.locate(*clip)?;
@@ -1119,6 +1132,7 @@ impl Timeline {
                     fade_in: 0,
                     fade_out: 0,
                     limit: false,
+                    soften: Soften::default(),
                     dips: None,
                     steady: None,
                     extras: Extras::default(),
@@ -1155,6 +1169,21 @@ impl Timeline {
             change(clip);
         }
         Ok(None)
+    }
+
+    /// What is softened away in the sound of `clips`, and nothing else: to listen to.
+    pub fn softened_away(&self, clips: &[ClipId]) -> Self {
+        let mut timeline = self.clone();
+        for track in &mut timeline.tracks {
+            for item in &mut Arc::make_mut(track).items {
+                if let Item::Clip(clip) = item {
+                    let heard = clips.contains(&clip.id);
+                    clip.enabled &= heard;
+                    clip.soften.taken = heard;
+                }
+            }
+        }
+        timeline
     }
 
     /// The clips that play `media`, whatever part of it.
@@ -2659,6 +2688,33 @@ mod tests {
         for volume in [-0.1, f32::NAN, 41.0] {
             assert!(timeline.apply(&Edit::SetTrackVolume { track: 0, volume }).is_err());
         }
+    }
+
+    #[test]
+    fn a_clip_keeps_how_its_voice_is_softened() {
+        let mut timeline = Timeline::new("Film", RATE);
+        for name in ["a.wav", "b.wav"] {
+            timeline.apply(&timeline.append_asset(&asset(name, RATE, 90, true)).unwrap()).unwrap();
+        }
+        let ids: Vec<ClipId> = timeline.tracks().flat_map(Track::clips).map(|(_, clip)| clip.id).collect();
+        let soften = Soften { s: 0.5, p: 0.25, taken: false };
+        timeline.apply(&Edit::SetSoften { clip: ids[0], soften }).unwrap();
+        let heard = |timeline: &Timeline| timeline.sounds(48_000).iter().map(|sound| sound.soften).collect::<Vec<_>>();
+        assert_eq!(heard(&timeline), [soften, Soften::default()]);
+        let away = timeline.softened_away(&ids[..1]);
+        assert_eq!(heard(&away), [Soften { taken: true, ..soften }]);
+        // Listening to that is never saved.
+        let again = Timeline::from_otio(&away.to_otio()).unwrap();
+        assert_eq!(heard(&again), [soften]);
+        // Through a compound clip the stronger of the two counts.
+        let media = Arc::new(Media::inside(timeline.compound(&ids, "both").unwrap()));
+        let outer = timeline.apply(&Edit::Compound { clips: ids, media }).unwrap().unwrap();
+        timeline.apply(&Edit::SetSoften { clip: outer, soften: Soften { s: 0.25, p: 0.5, taken: false } }).unwrap();
+        let (one, other) = (Soften { s: 0.5, p: 0.5, taken: false }, Soften { s: 0.25, p: 0.5, taken: false });
+        assert_eq!(heard(&timeline), [one, other]);
+        assert_eq!(heard(&Timeline::from_otio(&timeline.to_otio()).unwrap()), [one, other]);
+        let wrong = Soften { s: 1.5, ..soften };
+        assert!(timeline.apply(&Edit::SetSoften { clip: outer, soften: wrong }).is_err());
     }
 
     fn photo(path: &str) -> Asset {

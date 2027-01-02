@@ -246,6 +246,27 @@ impl Vocals {
     }
 }
 
+/// How much a voice's S and P sounds are softened in the moments they stick out: 0 not at all, 1
+/// as far as it goes.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Soften {
+    pub s: f32,
+    pub p: f32,
+    /// Only what is taken away is heard, to set them by ear. Never saved with a project.
+    pub taken: bool,
+}
+
+impl Soften {
+    pub fn is_valid(self) -> bool {
+        (0.0..=1.0).contains(&self.s) && (0.0..=1.0).contains(&self.p)
+    }
+
+    /// Of a clip's own and that of the compound clip it is heard through, the stronger of each.
+    pub(crate) fn with(self, outer: Self) -> Self {
+        Self { s: self.s.max(outer.s), p: self.p.max(outer.p), taken: self.taken || outer.taken }
+    }
+}
+
 /// Media a project has at hand, whether or not a clip plays it: what the media panel lists.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Asset {
@@ -422,6 +443,8 @@ pub struct Clip {
     pub fade_out: i64,
     /// Whether moments that would be too loud once raised are turned down.
     pub limit: bool,
+    /// How far a voice's harsh S sounds and the thump of its P sounds are turned down.
+    pub soften: Soften,
     /// How its volume was last made to go down under a voice, if it was.
     pub dips: Option<Dips>,
     /// How its shake is taken out, for a clip of a media file with pictures.

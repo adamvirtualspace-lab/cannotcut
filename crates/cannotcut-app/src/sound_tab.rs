@@ -3,7 +3,7 @@
 //! moment, so it is done off the UI thread, one thing at a time.
 
 use cannotcut_audio::{Heard, Measured};
-use cannotcut_timeline::{Clip, Dips, PITCHES};
+use cannotcut_timeline::{Clip, Dips, PITCHES, Soften};
 use iced::widget::{column, pick_list, slider};
 
 use super::*;
@@ -27,13 +27,15 @@ pub struct State {
     /// The loudness clips are set to, in LUFS.
     target: f32,
     dips: Dips,
+    /// The clips of which only what is softened away is heard, until playing stops.
+    pub(super) away: Vec<ClipId>,
     /// The change a slider being dragged stands at.
     pub(super) drag: Option<Edit>,
 }
 
 impl Default for State {
     fn default() -> Self {
-        Self { clip: None, film: None, busy: None, target: YOUTUBE as f32, dips: Dips::USUAL, drag: None }
+        Self { clip: None, film: None, busy: None, target: YOUTUBE as f32, dips: Dips::USUAL, away: Vec::new(), drag: None }
     }
 }
 
@@ -51,6 +53,11 @@ pub enum SoundAction {
     Pitch(f32),
     /// The fade at an edge, in seconds.
     Fade(Edge, f32),
+    /// How far the S and the P sounds of a voice are softened, 0 to 1.
+    SoftenS(f32),
+    SoftenP(f32),
+    /// Hear only what that takes away, or everything again.
+    AwayToggled,
     Released,
     /// Give each clip selected the pitch that undoes its speed.
     CounterPitch,
@@ -100,6 +107,49 @@ fn told(measured: &Measured) -> String {
 }
 
 impl App {
+    /// The timeline as it is to sound.
+    pub(super) fn heard_timeline(&self) -> Timeline {
+        let timeline = self.history.timeline();
+        if self.sound_tab.away.is_empty() { timeline.clone() } else { timeline.softened_away(&self.sound_tab.away) }
+    }
+
+    /// Changes how the selected clips' voices are softened, as their slider is dragged.
+    fn drag_softening(&mut self, change: impl Fn(&mut Soften)) {
+        let edit = self.each_selected("Soften voice", |clip, _| {
+            let mut soften = clip.soften;
+            change(&mut soften);
+            has_sound(clip).then_some(Edit::SetSoften { clip: clip.id, soften })
+        });
+        self.drag_sound(edit);
+    }
+
+    /// Plays only what is softened away in the selected clips, from where the playhead is if
+    /// that is in one of them; or plays everything again.
+    fn toggle_away(&mut self) -> Task<Message> {
+        let mut task = Task::none();
+        if self.sound_tab.away.is_empty() {
+            let clips = self.sound_clips();
+            if clips.is_empty() {
+                return task;
+            }
+            if self.playback.is_none() {
+                let timeline = self.history.timeline();
+                let places: Vec<(i64, i64)> =
+                    clips.iter().filter_map(|id| timeline.clip(*id)).map(|(_, clip, start)| (start, start + clip.duration)).collect();
+                if !places.iter().any(|(start, end)| (*start..*end).contains(&self.playhead)) {
+                    let first = places.iter().map(|(start, _)| *start).min().unwrap_or(0);
+                    task = self.move_playhead(first);
+                }
+                task = Task::batch([task, self.update(Message::PlayToggled)]);
+            }
+            self.sound_tab.away = clips;
+        } else {
+            self.sound_tab.away.clear();
+        }
+        self.sound_changed();
+        task
+    }
+
     fn sound_clips(&self) -> Vec<ClipId> {
         let timeline = self.history.timeline();
         let clips = self.selected.iter().filter(|id| timeline.clip(**id).is_some_and(|(_, clip, _)| has_sound(clip)));
@@ -203,6 +253,9 @@ impl App {
                 });
                 self.drag_sound(edit);
             }
+            SoundAction::SoftenS(much) => self.drag_softening(|soften| soften.s = much.clamp(0.0, 1.0)),
+            SoundAction::SoftenP(much) => self.drag_softening(|soften| soften.p = much.clamp(0.0, 1.0)),
+            SoundAction::AwayToggled => return self.toggle_away(),
             SoundAction::Released => {
                 self.preview = None;
                 if let Some(edit) = self.sound_tab.drag.take() {
@@ -405,6 +458,33 @@ impl App {
             .push(line("In", fade(Edge::Start, fade_in), NumberKey::FadeIn, format!("{:.2} s", seconds(fade_in))))
             .push(line("Out", fade(Edge::End, fade_out), NumberKey::FadeOut, format!("{:.2} s", seconds(fade_out))))
             .push(dim("Or drag the dots at the top corners of the clip, when it is selected.".to_string()));
+
+        let soften = |to: fn(f32) -> SoundAction, much: f32| -> Element<'a, Message> {
+            slider(0.0..=1.0, much, move |much| Message::Sound(to(much)))
+                .step(0.01_f32)
+                .default(0.0_f32)
+                .on_release(tell(SoundAction::Released))
+                .into()
+        };
+        let percent = |much: f32| format!("{:.0}%", much * 100.0);
+        let away = !self.sound_tab.away.is_empty();
+        let softens = clip.soften.s > 0.0 || clip.soften.p > 0.0;
+        rows = rows
+            .push(rule())
+            .push(section("Voice".to_string()))
+            .push(line("Soften S", soften(SoundAction::SoftenS, shown.soften.s), NumberKey::SoftenS, percent(shown.soften.s)))
+            .push(line("Soften P", soften(SoundAction::SoftenP, shown.soften.p), NumberKey::SoftenP, percent(shown.soften.p)))
+            .push(
+                row![
+                    button(ui_text("Hear what is taken away").size(theme::text_size(DETAIL_TEXT_SIZE)))
+                        .padding([4, 8])
+                        .style(if away { theme::on } else { theme::quiet })
+                        .on_press_maybe((softens || away).then(|| tell(SoundAction::AwayToggled))),
+                    dim("Too far when you hear words in it.".to_string()).width(Fill),
+                ]
+                .spacing(8)
+                .align_y(Center),
+            );
 
         let known = self.sound_tab.clip.as_ref().filter(|(known, _)| known == clip).and_then(|(_, found)| found.as_ref());
         let told = match (known, self.sound_tab.busy) {

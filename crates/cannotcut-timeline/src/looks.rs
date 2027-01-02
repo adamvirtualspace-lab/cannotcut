@@ -75,6 +75,7 @@ pub fn paste_look(from: &Clip, onto: &Clip, parts: &[Part]) -> Vec<Edit> {
                 edits.push(Edit::SetVolume { clip, volume: from.volume });
                 edits.push(Edit::SetVolumeKeys { clip, keyframes: carried(&from.volume_keys, from, onto) });
                 edits.push(Edit::SetLimit { clip, on: from.limit });
+                edits.push(Edit::SetSoften { clip, soften: from.soften });
             }
             Part::Animation => {
                 let keyframes = carried(&from.animation_keys, from, onto);

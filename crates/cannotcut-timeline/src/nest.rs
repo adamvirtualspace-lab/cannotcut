@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use crate::Error;
 use crate::model::{
-    Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind, Vocals, VolumeProperty,
+    Clip, ClipId, FrameRange, Item, Media, Rate, Timeline, Track, TrackKind, Soften, Vocals, VolumeProperty,
 };
 use crate::transform::{Framing, Transform};
 use crate::animate::Pose;
@@ -602,6 +602,7 @@ impl Timeline {
                     speed,
                     pitch: clip.pitch,
                     limit: clip.limit,
+                    soften: clip.soften,
                     vocals: clip.vocals,
                 }),
                 Some(nested) => {
@@ -637,6 +638,7 @@ impl Timeline {
                             speed: inner.speed * speed,
                             pitch: inner.pitch + clip.pitch,
                             limit: inner.limit || clip.limit,
+                            soften: inner.soften.with(clip.soften),
                             // Set outside, it holds for all inside that is heard whole.
                             vocals: if inner.vocals == Vocals::Keep { clip.vocals } else { inner.vocals },
                         });
@@ -829,6 +831,8 @@ pub struct Sound {
     pub pitch: f32,
     /// Whether what gets too loud is turned down.
     pub limit: bool,
+    /// How its S and P sounds are softened.
+    pub soften: Soften,
     /// What of it is heard, besides.
     pub vocals: Vocals,
 }

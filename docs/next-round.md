@@ -1,17 +1,17 @@
 # Next round for cannotcut
 
-Collected 2 January 2027, while editing Devlog 12. **1, 2 and 6 are built** (2 January); the rest waits for "execute".
+Collected 2 January 2027, while editing Devlog 12. **1, 2, 3 and 6 are built** (2 January); the rest waits for "execute".
 
 | # | What | From | Size |
 |---|---|---|---|
 | ~~1~~ | Emoji in colour (built) | Adam | medium |
 | ~~2~~ | Transition out (built) | Adam | medium |
-| 3 | Voice cleanup: softer P and S | Adam | medium |
+| ~~3~~ | Voice cleanup: softer P and S (built) | Adam | medium |
 | 4 | Clips that stay with their picture | Claude | large |
 | 5 | Subtitles with the spoken word highlighted | Claude | medium |
 | ~~6~~ | Photos that come in at a useful length (built) | Claude | small |
 
-Suggested order: ~~2~~, ~~1~~, ~~6~~, 3, 5, 4.
+Suggested order: ~~2~~, ~~1~~, ~~6~~, ~~3~~, 5, 4.
 
 ## Also built: a volume for each track
 
@@ -53,7 +53,7 @@ today the words can fade out, but the strip stays and then pops off.
 
 The full technical note is in [transition-out.md](transition-out.md).
 
-## 3. Voice cleanup: softer P and S
+## 3. Voice cleanup: softer P and S (built)
 
 **Now:** the Audio tab has volume, pitch, loudness and a peak limiter. Nothing treats a voice's P and S.
 
@@ -68,6 +68,12 @@ voice around them (-0.1 to +1.5 dB), and there are 22 to 43 strong ones a minute
 - In `Mixer`, so playing and exporting sound the same, and before the limiter.
 - Works on several selected clips at once. MCP: two numbers on `set_clip`.
 - A P that is already distorted in the recording cannot be fully repaired.
+
+**Built:** `cannotcut-audio/src/soften.rs`, used by `Mixer` on a clip's sound as recorded, before pitch and speed.
+- Soften S turns down everything above 5 kHz in that moment, not only up to 10 kHz: a voice's S goes higher.
+- Both go by how loud the voice is in the second before, so a quiet recording needs no other setting.
+- Tuned on Windows' two speaking voices, with thumps added. Not tried on the Devlog 12 files yet. At 50% the
+  highs of an S come down about 3 to 6 dB, and an added thump 3 to 8 dB.
 
 ## 4. Clips that stay with their picture
 

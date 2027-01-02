@@ -165,6 +165,8 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     value["recommended_pitch"] = json!(clip.counter_pitch());
     value["fade_in"] = json!(clip.fade_in);
     value["fade_out"] = json!(clip.fade_out);
+    value["soften_s"] = json!((f64::from(clip.soften.s) * 1000.0).round() / 1000.0);
+    value["soften_p"] = json!((f64::from(clip.soften.p) * 1000.0).round() / 1000.0);
     value["limit_peaks"] = json!(clip.limit);
     value["transparency"] = json!(clip.transparency);
     value["enabled"] = json!(clip.enabled);

@@ -5,6 +5,7 @@ pub use cannotcut_timeline::frame_to_sample;
 use cannotcut_timeline::{ClipId, Sound, Timeline};
 
 use crate::limiter::Limiter;
+use crate::soften::Softener;
 use crate::stretch::{Stretcher, factor};
 use crate::vocals::{LEAD, Splitter};
 
@@ -35,6 +36,8 @@ struct Voice {
     /// The timeline sample after the clip's last.
     end: i64,
     reader: AudioReader,
+    /// Turns down a voice's S and P sounds, as recorded: before anything else is done to it.
+    softener: Option<Softener>,
     /// Takes the voice out, or everything else.
     splitter: Option<Splitter>,
     /// Makes it longer or shorter, for it to be read faster or slower: that changes its pitch.
@@ -53,10 +56,14 @@ struct Voice {
 impl Voice {
     /// The next samples of the media, as they are to be heard, but for the speed.
     fn read(&mut self, out: &mut [f32]) -> Result<(), cannotcut_media::Error> {
-        let Self { splitter, stretcher, reader, .. } = self;
-        let mut split = |out: &mut [f32]| match splitter {
-            Some(splitter) => splitter.read(out, |fresh| reader.read(fresh)),
+        let Self { softener, splitter, stretcher, reader, .. } = self;
+        let mut soft = |out: &mut [f32]| match softener {
+            Some(softener) => softener.read(out, |fresh| reader.read(fresh)),
             None => reader.read(out),
+        };
+        let mut split = |out: &mut [f32]| match splitter {
+            Some(splitter) => splitter.read(out, &mut soft),
+            None => soft(out),
         };
         match stretcher {
             Some(stretcher) => stretcher.read(out, split),
@@ -149,7 +156,8 @@ impl Mixer {
                     let skipped = ((first - sound.begins) as f64 * sound.speed).round() as i64;
                     let splitter = Splitter::new(sound.vocals, self.rate);
                     let stretcher = Stretcher::new(sound.pitch, self.rate);
-                    let lead = if splitter.is_some() { LEAD } else { 0 }
+                    let softener = Softener::new(sound.soften, self.rate);
+                    let lead = softener.as_ref().map_or(0, Softener::lead) + if splitter.is_some() { LEAD } else { 0 }
                         + stretcher.as_ref().map_or(0, Stretcher::lead);
                     let media_sample = sound.media_sample + skipped - lead as i64;
                     match self.open(sound, media_sample) {
@@ -158,6 +166,7 @@ impl Mixer {
                                 sound: sound.key.clone(),
                                 end: sound.ends,
                                 reader,
+                                softener,
                                 splitter,
                                 stretcher,
                                 limiter: sound.limit.then(|| Limiter::new(self.rate)),

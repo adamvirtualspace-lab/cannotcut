@@ -41,7 +41,7 @@ pub use grade::{
     Setting, Wheel, hue_color,
 };
 pub use model::{
-    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MOST_VOLUME, Media, PITCHES, Rate, SPEEDS, Timeline, Track,
+    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MOST_VOLUME, Media, Soften, PITCHES, Rate, SPEEDS, Timeline, Track,
     PHOTO_EXTENSIONS, PHOTO_SECONDS, TrackKind, VolumeProperty, FOLDER_SEPARATOR, Vocals, is_in_folder, parent_folder,
 };
 pub use otio::FORMAT;

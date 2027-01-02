@@ -611,6 +611,18 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         }
         edits.push(Edit::SetFades { clip: clip.id, fade_in, fade_out });
     }
+    if args.has("soften_s") || args.has("soften_p") {
+        let mut soften = clip.soften;
+        for (name, much) in [("soften_s", &mut soften.s), ("soften_p", &mut soften.p)] {
+            if let Some(wanted) = args.number(name)? {
+                *much = wanted as f32;
+            }
+        }
+        if !soften.is_valid() {
+            return Err("soften_s and soften_p must be from 0 (off) to 1".to_string());
+        }
+        edits.push(Edit::SetSoften { clip: clip.id, soften });
+    }
     if let Some(on) = args.flag("limit_peaks")? {
         edits.push(Edit::SetLimit { clip: clip.id, on });
     }
@@ -632,7 +644,7 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         let (title, _) = titled(title, args)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }
-    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, pitch, fade_in, fade_out, limit_peaks, transparency, text, font, size, color, wrap")
+    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, pitch, fade_in, fade_out, soften_s, soften_p, limit_peaks, transparency, text, font, size, color, wrap")
 }
 
 /// Refuses changing numbers that go by their keyframes: their own value would not be seen.

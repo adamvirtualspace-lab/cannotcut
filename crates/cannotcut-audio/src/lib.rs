@@ -12,6 +12,7 @@ mod limiter;
 mod loudness;
 mod mixer;
 mod pauses;
+mod soften;
 mod stretch;
 mod sync;
 mod vocals;

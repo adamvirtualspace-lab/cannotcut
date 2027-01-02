@@ -67,6 +67,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - See how loud it plays on a level meter beside the timeline; a red light says when it gets too loud
 - Set how loud each clip is, up to 400%, and key it to fade or to dip music under talk
 - Change a clip's pitch, or undo what its speed did to it
+- Soften a voice's harsh S sounds and the thump of its P sounds, and hear only what that takes away
 - Match how loud clips are, fade them by their corners, and dip music under a voice by itself
 - Take the vocals out of a stereo song, or keep only them (works best when the singer is in the middle of the mix)
 - Grade colour: exposure, shadows to highlights, hue and vibrance, HSL per colour, lift/gamma/gain wheels and curves, plus blur, sharpen and vignette; every slider keyable

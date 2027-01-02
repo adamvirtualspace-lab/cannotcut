@@ -17,7 +17,7 @@ use crate::Grade;
 use crate::Error;
 use crate::model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, LIGHT, MAX_FRAMES, Media, PITCHES, Rate, SPEEDS, Timeline, Track,
-    TrackKind, Vocals, new_id, tidy_folder,
+    Soften, TrackKind, Vocals, new_id, tidy_folder,
 };
 use crate::animate::{TextAnimation, TextProperty};
 use crate::steady::Steady;
@@ -683,6 +683,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         fade_in: own.as_ref().map_or(0, |own| read_fade(own, "fade_in")),
         fade_out: own.as_ref().map_or(0, |own| read_fade(own, "fade_out")),
         limit: own.as_ref().is_some_and(|own| own.get("limit") == Some(&Value::Bool(true))),
+        soften: own.as_ref().map(read_soften).unwrap_or_default(),
         dips: own.as_ref().and_then(read_dips),
         steady: own.as_ref().and_then(|own| Steady::from_value(own.get("steady")?)),
         extras,
@@ -906,6 +907,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         fade_in: read_fade(&own, "fade_in"),
         fade_out: read_fade(&own, "fade_out"),
         limit: own.get("limit") == Some(&Value::Bool(true)),
+        soften: read_soften(&own),
         dips: read_dips(&own),
         steady: None,
         extras,
@@ -955,6 +957,9 @@ fn write_sound(clip: &Clip, mut put: impl FnMut(&str, Value)) {
     if clip.limit {
         put("limit", json!(true));
     }
+    if (clip.soften.s, clip.soften.p) != (0.0, 0.0) {
+        put("soften", json!({ "s": clip.soften.s, "p": clip.soften.p }));
+    }
     if let Some(dips) = &clip.dips {
         let made: Vec<Value> = dips.made.iter().map(|key| json!([key.at, key.value])).collect();
         put("dips", json!({
@@ -990,6 +995,12 @@ fn read_fade(own: &Value, key: &str) -> i64 {
 }
 
 /// What is heard of a clip's sound, from its own metadata.
+fn read_soften(own: &Value) -> Soften {
+    let much = |key: &str| own.get("soften").and_then(|soften| soften.get(key)?.as_f64()).map_or(0.0, |much| much as f32);
+    let soften = Soften { s: much("s"), p: much("p"), taken: false };
+    if soften.is_valid() { soften } else { Soften::default() }
+}
+
 fn read_vocals(own: &Value) -> Vocals {
     own.get("vocals").and_then(Value::as_str).and_then(Vocals::from_key).unwrap_or_default()
 }

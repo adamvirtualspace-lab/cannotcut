@@ -3643,7 +3643,7 @@ impl App {
                             let delay = self.output_delay().unwrap_or(0);
                             self.sound.set_delay(Duration::from_millis(delay));
                             // Tracks are shared, so the copy for the sound thread is cheap.
-                            let timeline = self.history.timeline().clone();
+                            let timeline = self.heard_timeline();
                             let folder = self.project_folder.clone();
                             self.sound.play(timeline, self.playhead, folder);
                             Clock::Sound {
@@ -5436,6 +5436,8 @@ impl App {
                 Message::TrackVolumeChanged(track, value.clamp(0.0, MOST_VOLUME)),
                 Message::TrackVolumeReleased,
             ),
+            NumberKey::SoftenS => then(self, SoundAction::SoftenS(value).into(), SoundAction::Released.into()),
+            NumberKey::SoftenP => then(self, SoundAction::SoftenP(value).into(), SoundAction::Released.into()),
             NumberKey::Pitch => then(self, SoundAction::Pitch(value).into(), SoundAction::Released.into()),
             NumberKey::FadeIn => then(self, SoundAction::Fade(Edge::Start, value).into(), SoundAction::Released.into()),
             NumberKey::FadeOut => then(self, SoundAction::Fade(Edge::End, value).into(), SoundAction::Released.into()),
@@ -6036,7 +6038,7 @@ impl App {
             SoundStatus::Ready { .. } if !self.silent => {
                 let delay = self.output_delay().unwrap_or(0);
                 self.sound.set_delay(Duration::from_millis(delay));
-                let timeline = self.history.timeline().clone();
+                let timeline = self.heard_timeline();
                 let folder = self.project_folder.clone();
                 self.sound.play(timeline, self.playhead, folder);
                 Clock::Sound { asked_at: now }
@@ -6068,6 +6070,7 @@ impl App {
     /// Ends playback, sound and all.
     fn stop_playing(&mut self) {
         self.playback = None;
+        self.sound_tab.away.clear();
         self.sound.stop();
         self.levels.stop();
     }
@@ -6199,10 +6202,16 @@ impl App {
                 return Task::none();
             }
         }
+        self.sound_changed();
+        Task::none()
+    }
+
+    /// Goes on playing with the sound as it is to be now.
+    fn sound_changed(&mut self) {
+        let timeline = self.heard_timeline();
         if let Some(playback) = &mut self.playback
             && let Clock::Sound { .. } = playback.clock
         {
-            let timeline = self.history.timeline().clone();
             let folder = self.project_folder.clone();
             if !self.sound.replace(timeline.clone(), folder.clone()) {
                 // No sound heard yet to carry on from.
@@ -6212,7 +6221,6 @@ impl App {
                 };
             }
         }
-        Task::none()
     }
 
     /// When the project came to run at another rate, by an edit or by undoing one, what is counted

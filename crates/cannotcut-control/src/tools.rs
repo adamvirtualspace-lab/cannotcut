@@ -453,6 +453,8 @@ fn build() -> Value {
                 "pitch": number("Semitones its sound is raised, or lowered below 0, -24 to 24, on top of what its speed does to it. get_clip gives recommended_pitch, which undoes the speed's"),
                 "fade_in": int("Frames its sound comes up over, from its start; stays at the edge when trimmed"),
                 "fade_out": int("Frames its sound goes down over, to its end"),
+                "soften_s": number("Softens a voice's harsh S sounds, only in the moments they stick out: 0 off, 0.5 a good start, 1 the most"),
+                "soften_p": number("Softens the thump of a voice's P sounds the same way: 0 off, 0.5 a good start, 1 the most"),
                 "limit_peaks": flag("Turn down only the moments that would be too loud, for a quiet recording raised a lot"),
                 "transparency": flag("For a video with an alpha channel: true lets what it leaves see-through show what is under it (as it starts), false shows all of its picture"),
                 "text": text("A text clip's words"),
