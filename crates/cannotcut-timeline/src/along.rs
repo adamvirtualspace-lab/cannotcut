@@ -24,7 +24,7 @@ pub struct LeftBehind {
     pub edit: Edit,
 }
 
-/// Where frames over a magnetic track's clips go as those do.
+/// Where frames over a track's clips go as those do.
 struct Moves<'a> {
     before: Vec<(i64, &'a Clip)>,
     after: HashMap<ClipId, (i64, &'a Clip)>,
@@ -35,12 +35,17 @@ struct Moves<'a> {
 
 impl<'a> Moves<'a> {
     fn new(before: &'a Track, after: &'a Track) -> Self {
+        Self::among(before, after.clips().collect(), after.duration())
+    }
+
+    /// The same where the clips are `after`, on whatever track, and their own ends at `end`.
+    fn among(before: &'a Track, after: Vec<(i64, &'a Clip)>, end: i64) -> Self {
         let was: HashSet<ClipId> = before.clips().map(|(_, clip)| clip.id).collect();
         Self {
             before: before.clips().collect(),
-            after: after.clips().map(|(start, clip)| (clip.id, (start, clip))).collect(),
-            new: after.clips().filter(|(_, clip)| !was.contains(&clip.id)).collect(),
-            ends: (before.duration(), after.duration()),
+            after: after.iter().map(|(start, clip)| (clip.id, (*start, *clip))).collect(),
+            new: after.into_iter().filter(|(_, clip)| !was.contains(&clip.id)).collect(),
+            ends: (before.duration(), end),
         }
     }
 
@@ -62,6 +67,8 @@ impl<'a> Moves<'a> {
         let source = clip.source_at(offset);
         let held = |part: &Clip| (part.source_start..part.source_at(part.duration)).contains(&source);
         match self.after.get(&clip.id) {
+            // Another file in its place: as far into it.
+            Some((now, same)) if same.media != clip.media => now + offset.min(same.duration),
             Some((now, same)) if (same.source_start, same.speed) == (clip.source_start, clip.speed) && offset < same.duration => {
                 now + offset
             }
@@ -81,6 +88,93 @@ impl<'a> Moves<'a> {
 }
 
 impl Timeline {
+    /// The clip another goes along with when it is attached: the one on the main track it starts
+    /// over, or where there is none, the nearest below it. None when it starts over nothing, and on a
+    /// magnetic track, whose clips keep together instead.
+    pub fn host_of(&self, id: ClipId) -> Option<ClipId> {
+        let (_, host) = self.host(id)?;
+        Some(host)
+    }
+
+    /// That clip, and the track it is on.
+    fn host(&self, id: ClipId) -> Option<(usize, ClipId)> {
+        let (own, _, start) = self.clip(id)?;
+        if self.track(own)?.magnetic {
+            return None;
+        }
+        let main = self.main_track().filter(|main| *main != own && self.track(*main).is_some_and(|track| track.magnetic));
+        main.into_iter().chain((0..own).rev()).find_map(|index| {
+            let (at, clip) = self.track(index)?.clips().find(|(at, clip)| (*at..at + clip.duration).contains(&start))?;
+            (at <= start).then_some((index, clip.id))
+        })
+    }
+
+    /// Moves the attached clips that an edit left where they were along with the clips they were
+    /// over in `before`, from the lowest track up, as one can be over another. Where there is no
+    /// room they go to the nearest place there is.
+    pub(crate) fn follow(&mut self, before: &Timeline) {
+        if self.rate() != before.rate() {
+            return;
+        }
+        let count = self.tracks().len();
+        for index in 0..count {
+            let attached = |track: &&Track| !track.magnetic && track.clips().any(|(_, clip)| clip.attached);
+            let Some(track) = self.track(index).filter(attached) else {
+                continue;
+            };
+            let all: Vec<(i64, &Clip)> = self.tracks().flat_map(Track::clips).collect();
+            // By the track below, for each that clips of this one are over.
+            let mut ways: HashMap<usize, Moves> = HashMap::new();
+            let mut going: Vec<(i64, ClipId)> = Vec::new();
+            for (start, clip) in track.clips().filter(|(_, clip)| clip.attached) {
+                // One the edit itself moved is where it is to be.
+                let was = before.clip(clip.id).filter(|(_, _, was)| *was == start);
+                let Some((below, host)) = was.and_then(|_| before.host(clip.id)) else {
+                    continue;
+                };
+                let Some(under) = before.track(below) else {
+                    continue;
+                };
+                let ways = ways.entry(below).or_insert_with(|| {
+                    // The track as it is now: others may have been put in under it.
+                    let ids: HashSet<ClipId> = under.clips().map(|(_, clip)| clip.id).collect();
+                    let same = |track: &&Track| track.clips().any(|(_, clip)| ids.contains(&clip.id));
+                    Moves::among(under, all.clone(), self.tracks().find(same).map_or(0, Track::duration))
+                });
+                // Covered by another or made into one: what it was over is still there, in a way.
+                if !ways.after.contains_key(&host) && (!under.magnetic || ways.ends.0 == ways.ends.1) {
+                    continue;
+                }
+                let to = ways.to(start).max(0);
+                if to != start {
+                    going.push((to, clip.id));
+                }
+            }
+            if going.is_empty() {
+                continue;
+            }
+            going.sort_unstable_by_key(|(to, _)| *to);
+            let goes: HashSet<ClipId> = going.iter().map(|(_, id)| *id).collect();
+            // What stays first; then each of the others where it is to be, or nearest to that.
+            let mut made = track.clone();
+            let mut placed: Vec<(i64, Clip)> =
+                track.clips().filter(|(_, clip)| !goes.contains(&clip.id)).map(|(start, clip)| (start, clip.clone())).collect();
+            let mut clips = Vec::new();
+            for (to, id) in going {
+                lay(&mut made, placed.clone());
+                let Some((_, clip, _)) = self.clip(id) else {
+                    continue;
+                };
+                let at = made.free_start(to, clip.duration);
+                clips.push((id, at));
+                placed.push((at, clip.clone()));
+                placed.sort_by_key(|(start, _)| *start);
+            }
+            // None is over another, so it is not refused.
+            let _ = self.move_along(&clips, &[]);
+        }
+    }
+
     /// What is left behind on this timeline by the edit that made it out of `before`: clips and
     /// markers that stayed, though the clips of a magnetic track they were over moved. None when
     /// nothing is.
@@ -113,9 +207,9 @@ impl Timeline {
             Some(now + same.duration - start - clip.duration)
         })?;
         let places: HashMap<ClipId, i64> = before.tracks().flat_map(Track::clips).map(|(start, clip)| (clip.id, start)).collect();
-        let (mut clips, mut tracks, mut short) = (Vec::new(), 0, 0);
+        let (mut clips, mut left, mut tracks, mut short) = (Vec::new(), 0, 0, 0);
         for track in self.tracks().filter(|track| !track.magnetic) {
-            let known = clips.len();
+            let known = left;
             let mut placed: Vec<(i64, i64, &Clip)> = track
                 .clips()
                 .map(|(start, clip)| {
@@ -132,14 +226,16 @@ impl Timeline {
             for (to, start, clip) in placed {
                 let at = to.max(free);
                 free = at + clip.duration;
+                // Others only make way for those that go.
                 if to != start {
+                    left += 1;
                     short += usize::from(at != to);
                 }
                 if to != start || at != start {
                     clips.push((clip.id, at));
                 }
             }
-            tracks += usize::from(clips.len() > known);
+            tracks += usize::from(left > known);
         }
         let old: HashSet<i64> = before.markers().iter().map(|marker| marker.frame).collect();
         let markers: Vec<(i64, i64)> = (self.markers().iter().map(|marker| marker.frame))
@@ -150,8 +246,8 @@ impl Timeline {
         if clips.is_empty() && markers.is_empty() {
             return None;
         }
-        let (count, marked) = (clips.len(), markers.len());
-        Some(LeftBehind { frames, clips: count, tracks, markers: marked, short, edit: Edit::MoveAlong { clips, markers } })
+        let marked = markers.len();
+        Some(LeftBehind { frames, clips: left, tracks, markers: marked, short, edit: Edit::MoveAlong { clips, markers } })
     }
 
     /// See [`Edit::MoveAlong`].
@@ -267,6 +363,93 @@ mod tests {
             mode: Placement::Insert,
         };
         assert_eq!(followed(new), (Some((60, 2, 1, 0)), vec![50, 210, 310], 270));
+    }
+
+    /// The film with its notes attached, after `edit`: where the notes are, and whether anything is
+    /// said to be left.
+    fn attached(edit: impl Fn(&[ClipId]) -> Edit) -> (Vec<i64>, bool) {
+        let (mut before, ids) = film();
+        let notes: Vec<ClipId> = before.track(1).unwrap().clips().map(|(_, clip)| clip.id).collect();
+        for clip in &notes {
+            before.apply(&Edit::SetAttached { clip: *clip, on: true }).unwrap();
+        }
+        assert_eq!(notes.iter().map(|id| before.host_of(*id).unwrap()).collect::<Vec<_>>(), ids);
+        before.apply(&Edit::SetMarker { frame: 210, name: None }).unwrap();
+        let mut timeline = Timeline::from_otio(&before.to_otio()).unwrap();
+        assert!(timeline.track(1).unwrap().clips().all(|(_, clip)| clip.attached));
+        timeline = before.clone();
+        timeline.apply(&edit(&ids)).unwrap();
+        (notes.iter().map(|id| timeline.clip(*id).unwrap().2).collect(), timeline.left_behind(&before).is_some())
+    }
+
+    #[test]
+    fn attached_clips_go_along_by_themselves() {
+        let gone = |notes: [i64; 3]| (notes.to_vec(), false);
+        assert_eq!(attached(|ids| trim(ids[0], Edge::End, -30)), gone([50, 120, 220]));
+        assert_eq!(attached(|ids| trim(ids[0], Edge::Start, 30)), gone([20, 120, 220]));
+        assert_eq!(attached(|ids| Edit::SetSpeed { clip: ids[1], speed: 2.0 }), gone([50, 125, 200]));
+        // Also where clips change places, which is told of by nothing else.
+        let first_last = |ids: &[ClipId]| Edit::Move { clip: ids[0], track: 0, at: 200, mode: Placement::Insert, ripple: true };
+        assert_eq!(attached(first_last), gone([250, 50, 150]));
+        // Cut in two, each is over the half it was over; taken out, its note is at the cut.
+        assert_eq!(attached(|_| Edit::Split { track: 0, at: 140 }), gone([50, 150, 250]));
+        assert_eq!(attached(|ids| Edit::Remove { clip: ids[1], ripple: true }), gone([50, 100, 150]));
+        // With a gap left, everything stays.
+        assert_eq!(attached(|ids| Edit::Remove { clip: ids[1], ripple: false }), gone([50, 150, 250]));
+        // Onto the notes' own track, to another time: the note has to go beside it.
+        let away = |ids: &[ClipId]| Edit::Move { clip: ids[2], track: 1, at: 400, mode: Placement::Overwrite, ripple: false };
+        assert_eq!(attached(away), gone([50, 150, 500]));
+        // Time taken out of every track took them along already.
+        let all = |_: &[ClipId]| Edit::RemoveTime { ranges: vec![(70, 100)], keep: vec![], fit: crate::Fit::Cut };
+        assert_eq!(attached(all), gone([50, 120, 220]));
+    }
+
+    #[test]
+    fn only_those_left_are_counted_as_left() {
+        let (mut before, ids) = film();
+        let last = before.track(1).unwrap().clips().nth(2).unwrap().1.id;
+        before.apply(&Edit::SetAttached { clip: last, on: true }).unwrap();
+        let mut timeline = before.clone();
+        timeline.apply(&Edit::Remove { clip: ids[1], ripple: true }).unwrap();
+        // The attached one is to be at 150, where the one before it still is: it goes beside it.
+        assert_eq!(starts(&timeline, 1), [50, 130, 150]);
+        let left = timeline.left_behind(&before).unwrap();
+        assert_eq!((left.clips, left.tracks), (1, 1));
+        timeline.apply(&left.edit).unwrap();
+        assert_eq!(starts(&timeline, 1), [50, 100, 130]);
+    }
+
+    #[test]
+    fn attached_clips_go_with_what_is_under_them_on_any_track() {
+        // A title over a shape, over nothing else; the shape is moved, and the title goes along.
+        let mut timeline = Timeline::new("Film", RATE);
+        for index in 1..4 {
+            timeline.apply(&Edit::AddTrack { index, kind: TrackKind::Video, name: index.to_string() }).unwrap();
+        }
+        let mut place = |track, at, duration| {
+            let clip = NewClip::title(Title::new("x"), duration, RATE);
+            timeline.apply(&Edit::Place { track, at, clip, mode: Placement::Overwrite }).unwrap().unwrap()
+        };
+        let (shape, title, over, still) = (place(1, 100, 100), place(2, 120, 30), place(3, 130, 10), place(2, 320, 40));
+        for clip in [title, over] {
+            timeline.apply(&Edit::SetAttached { clip, on: true }).unwrap();
+        }
+        assert_eq!((timeline.host_of(title), timeline.host_of(over), timeline.host_of(shape)), (Some(shape), Some(title), None));
+        let to = |at| Edit::Move { clip: shape, track: 1, at, mode: Placement::Overwrite, ripple: false };
+        let start = |timeline: &Timeline, id| timeline.clip(id).unwrap().2;
+        let mut moved = timeline.clone();
+        moved.apply(&to(200)).unwrap();
+        assert_eq!([title, over, still].map(|id| start(&moved, id)), [220, 230, 320]);
+        // No clip is covered: with one in the way it goes beside that.
+        moved.apply(&to(310)).unwrap();
+        assert_eq!([title, still].map(|id| start(&moved, id)), [360, 320]);
+        // Moved itself, it stays where it is put; detached, it is left.
+        let own = Edit::Move { clip: title, track: 2, at: 190, mode: Placement::Overwrite, ripple: false };
+        timeline.apply(&own).unwrap();
+        assert_eq!((start(&timeline, title), start(&timeline, over)), (190, 200));
+        timeline.apply(&Edit::SetAttached { clip: title, on: false }).unwrap();
+        timeline.apply(&to(400)).unwrap();
+        assert_eq!(start(&timeline, title), 190);
     }
 
     #[test]

@@ -117,6 +117,9 @@ fn clip_brief(clip: &Clip, start: i64, track: TrackKind) -> Value {
         brief["media"] = json!(path);
     }
     let mut has = Vec::new();
+    if clip.attached {
+        has.push("attached");
+    }
     if !clip.transform.is_identity() || !clip.keyframes.is_empty() {
         has.push("transform");
     }
@@ -167,6 +170,10 @@ pub fn clip(timeline: &Timeline, id: cannotcut_timeline::ClipId) -> Result<Value
     value["fade_out"] = json!(clip.fade_out);
     value["soften_s"] = json!((f64::from(clip.soften.s) * 1000.0).round() / 1000.0);
     value["soften_p"] = json!((f64::from(clip.soften.p) * 1000.0).round() / 1000.0);
+    value["attached"] = json!(clip.attached);
+    if clip.attached {
+        value["attached_to"] = json!(timeline.host_of(clip.id).map(|host| host.number()));
+    }
     value["limit_peaks"] = json!(clip.limit);
     value["transparency"] = json!(clip.transparency);
     value["enabled"] = json!(clip.enabled);

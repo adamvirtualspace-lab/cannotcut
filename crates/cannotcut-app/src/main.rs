@@ -545,6 +545,8 @@ enum Message {
     /// Move along what the last edit left behind on other tracks, or leave it.
     BehindMoved,
     BehindLeft,
+    /// Have clips go along with those they are over, or no longer.
+    ClipsAttached(Vec<ClipId>, bool),
     /// Take a track's pictures out of the film, or show them again.
     ToggleHidden(usize),
     /// A track goes, with everything on it.
@@ -2200,7 +2202,25 @@ impl App {
             Message::ReplaceAsked(Replacing { clip: Some(clip.id), media: clip.media.clone(), sound })
         });
         let look = (!self.copied.is_empty()).then(|| FilmAction::PasteLookAsked.into());
-        Some(more_menu(vec![("Replace file...".to_string(), replace), ("Paste look...".to_string(), look)]))
+        // On all that are selected, when it is one of them.
+        let clips: Vec<ClipId> = if self.selected.contains(&clip.id) { self.selected.clone() } else { vec![clip.id] };
+        let of = |on: bool| -> Vec<ClipId> {
+            let fits = |id: &ClipId| {
+                timeline.clip(*id).is_some_and(|(_, clip, _)| clip.attached != on) && (!on || timeline.host_of(*id).is_some())
+            };
+            clips.iter().copied().filter(fits).collect()
+        };
+        let (attach, detach) = (of(true), of(false));
+        let count = |clips: &[ClipId]| if clips.len() > 1 { format!(" ({})", clips.len()) } else { String::new() };
+        let mut entries = vec![("Replace file...".to_string(), replace), ("Paste look...".to_string(), look)];
+        if !detach.is_empty() {
+            entries.push((format!("Detach{}", count(&detach)), Some(Message::ClipsAttached(detach.clone(), false))));
+        }
+        if !attach.is_empty() || detach.is_empty() {
+            let words = format!("Attach to the clip below{}", count(&attach));
+            entries.push((words, (!attach.is_empty()).then(|| Message::ClipsAttached(attach, true))));
+        }
+        Some(more_menu(entries))
     }
 
     /// Finds out, on a thread of its own, what the file at `path` holds that is to play instead.
@@ -3816,6 +3836,10 @@ impl App {
                 }
             }
             Message::BehindLeft => self.behind = None,
+            Message::ClipsAttached(clips, on) => {
+                let edits: Vec<Edit> = clips.into_iter().map(|clip| Edit::SetAttached { clip, on }).collect();
+                return self.edit(&Edit::Many { label: if on { "Attach" } else { "Detach" }, edits });
+            }
             Message::RemoveTrack(index) => return self.edit(&Edit::RemoveTrack { index }),
             Message::ToggleHidden(track) => {
                 let hidden = self.history.timeline().track(track).map(|track| track.is_seen());

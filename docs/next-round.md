@@ -1,17 +1,17 @@
 # Next round for cannotcut
 
-Collected 2 January 2027, while editing Devlog 12. **1, 2, 3, 5 and 6 are built** (2 January); the rest waits for "execute".
+Collected 2 January 2027, while editing Devlog 12. **All six are built** (2 January).
 
 | # | What | From | Size |
 |---|---|---|---|
 | ~~1~~ | Emoji in colour (built) | Adam | medium |
 | ~~2~~ | Transition out (built) | Adam | medium |
 | ~~3~~ | Voice cleanup: softer P and S (built) | Adam | medium |
-| 4 | Clips that stay with their picture (the warning is built) | Claude | large |
+| ~~4~~ | Clips that stay with their picture (built) | Claude | large |
 | ~~5~~ | Subtitles with the spoken word highlighted (built) | Claude | medium |
 | ~~6~~ | Photos that come in at a useful length (built) | Claude | small |
 
-Suggested order: ~~2~~, ~~1~~, ~~6~~, ~~3~~, ~~5~~, 4.
+Suggested order: ~~2~~, ~~1~~, ~~6~~, ~~3~~, ~~5~~, ~~4~~.
 
 ## Also built: a volume for each track
 
@@ -75,7 +75,7 @@ voice around them (-0.1 to +1.5 dB), and there are 22 to 43 strong ones a minute
 - Tuned on Windows' two speaking voices, with thumps added. Not tried on the Devlog 12 files yet. At 50% the
   highs of an S come down about 3 to 6 dB, and an added thump 3 to 8 dB.
 
-## 4. Clips that stay with their picture
+## 4. Clips that stay with their picture (built)
 
 **Now:** tracks are independent. When a clip on the main track gets shorter, everything after it on that
 track moves, and the voice, notes and overlays stay.
@@ -96,7 +96,14 @@ commit notes and 58 node counts then changed late, with nothing to warn about it
   that is said.
 - Reordering clips says nothing, as the film is as long as before.
 - MCP: answers have `left_behind`; `move_others` moves them in the same step.
-- Still open: attaching a clip for good, with its mark.
+
+**Built, attaching:** right-click a clip, "Attach to the clip below" or "Detach" (`Clip::attached`,
+`Timeline::host_of` and `follow`). Two links of a chain before its name show it.
+- It goes along with the clip it starts over at the time of each edit: on the main track, or where that has none
+  there, the nearest below. So it can be moved by hand, and then belongs to what it is over there.
+- It follows a clip that changes places too. With another clip in the way it goes to the nearest free place.
+- On a magnetic track it does nothing: clips keep together there anyway.
+- MCP: `attached` on `set_clip`; `get_clip` says what to.
 
 ## 5. Subtitles with the spoken word highlighted (built)
 

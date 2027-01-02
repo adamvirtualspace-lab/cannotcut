@@ -47,7 +47,7 @@ pub(crate) fn known() -> &'static Known {
         let project = json!({ "format": 0, "rate": null, "rate_chosen": 0, "light": 0, "canvas": 0, "assets": 0, "folders": 0 });
         let clip = json!({
             "volume": 0, "volume_keys": keys::<VolumeProperty>(), "vocals": 0, "transparency": 0,
-            "pitch": 0, "fade_in": 0, "fade_out": 0, "limit": 0, "soften": { "s": 0, "p": 0 }, "dips": 0, "steady": 0, "transition_out": 0,
+            "pitch": 0, "fade_in": 0, "fade_out": 0, "limit": 0, "attached": 0, "soften": { "s": 0, "p": 0 }, "dips": 0, "steady": 0, "transition_out": 0,
             "transform": transform, "keys": keys::<Property>(), "keyframes": 0,
             "style": Style::NONE.value(), "style_keys": keys::<StyleProperty>(),
             "grade_keys": keys::<GradeProperty>(),

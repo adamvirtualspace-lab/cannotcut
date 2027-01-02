@@ -209,6 +209,11 @@ pub enum Edit {
         clip: ClipId,
         on: bool,
     },
+    /// Has a clip go along with the one it starts over from now on, or no longer.
+    SetAttached {
+        clip: ClipId,
+        on: bool,
+    },
     /// Moves clips to other places on their own tracks, and markers (from, to), to go along with
     /// what was under them: see [`Timeline::left_behind`].
     MoveAlong {
@@ -441,6 +446,8 @@ impl Edit {
             Self::SetTransparency { on: false, .. } => "Ignore transparency",
             Self::SetTrackVolume { .. } => "Track volume",
             Self::MoveAlong { .. } => "Move along",
+            Self::SetAttached { on: true, .. } => "Attach",
+            Self::SetAttached { on: false, .. } => "Detach",
             Self::SetMuted { muted: true, .. } => "Mute",
             Self::SetMuted { muted: false, .. } => "Unmute",
             Self::SetHidden { hidden: true, .. } => "Hide track",
@@ -618,12 +625,16 @@ impl std::error::Error for EditError {}
 
 impl Timeline {
     /// Makes the change, or refuses and leaves the timeline as it was. Returns the clip the
-    /// edit created, if it created one: the placed clip, or the second half of a split.
+    /// edit created, if it created one: the placed clip, or the second half of a split. Clips that are
+    /// attached go along with those they are over.
     pub fn apply(&mut self, edit: &Edit) -> Result<Option<ClipId>, EditError> {
         // Tracks are shared between copies, so working on a copy costs little and a refused
         // edit cannot leave half its work behind.
         let mut edited = self.clone();
         let created = edited.perform(edit)?;
+        if !edit.is_of_all_tracks() {
+            edited.follow(self);
+        }
         *self = edited;
         Ok(created)
     }
@@ -687,6 +698,7 @@ impl Timeline {
                     fade_out: 0,
                     limit: false,
                     soften: Soften::default(),
+                    attached: false,
                     dips: None,
                     steady: None,
                     extras: Extras::default(),
@@ -835,6 +847,7 @@ impl Timeline {
                 }
                 Ok(None)
             }
+            Edit::SetAttached { clip, on } => self.alter(*clip, |clip| clip.attached = *on),
             Edit::MoveAlong { clips, markers } => self.move_along(clips, markers).map(|()| None),
             Edit::SetTrackVolume { track, volume } => {
                 let track = self.tracks.get_mut(*track).ok_or(EditError::NoSuchTrack(*track))?;
@@ -1152,6 +1165,7 @@ impl Timeline {
                     fade_out: 0,
                     limit: false,
                     soften: Soften::default(),
+                    attached: false,
                     dips: None,
                     steady: None,
                     extras: Extras::default(),

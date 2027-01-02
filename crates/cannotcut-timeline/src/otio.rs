@@ -684,6 +684,7 @@ fn read_clip(clip: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Error
         fade_out: own.as_ref().map_or(0, |own| read_fade(own, "fade_out")),
         limit: own.as_ref().is_some_and(|own| own.get("limit") == Some(&Value::Bool(true))),
         soften: own.as_ref().map(read_soften).unwrap_or_default(),
+        attached: own.as_ref().is_some_and(|own| own.get("attached") == Some(&Value::Bool(true))),
         dips: own.as_ref().and_then(read_dips),
         steady: own.as_ref().and_then(|own| Steady::from_value(own.get("steady")?)),
         extras,
@@ -908,6 +909,7 @@ fn read_inside(stack: &Object, rate: Rate, next_id: &mut u64) -> Result<Clip, Er
         fade_out: read_fade(&own, "fade_out"),
         limit: own.get("limit") == Some(&Value::Bool(true)),
         soften: read_soften(&own),
+        attached: own.get("attached") == Some(&Value::Bool(true)),
         dips: read_dips(&own),
         steady: None,
         extras,
@@ -956,6 +958,9 @@ fn write_sound(clip: &Clip, mut put: impl FnMut(&str, Value)) {
     }
     if clip.limit {
         put("limit", json!(true));
+    }
+    if clip.attached {
+        put("attached", json!(true));
     }
     if (clip.soften.s, clip.soften.p) != (0.0, 0.0) {
         put("soften", json!({ "s": clip.soften.s, "p": clip.soften.p }));

@@ -1329,6 +1329,12 @@ impl App {
                 .push(detail("File", source))
                 .push(detail("Starts at", timecode(start, rate)))
                 .push(detail("Length", timecode(clip.duration, rate)));
+            if clip.attached {
+                let timeline = self.history.timeline();
+                let host = timeline.host_of(clip.id).and_then(|id| timeline.clip(id));
+                let host = host.map(|(_, host, _)| host.media.title.as_ref().map_or_else(|| host.name.clone(), |title| title.label()));
+                rows = rows.push(detail("Attached to", host.unwrap_or_else(|| "Nothing: no clip is below".to_string())));
+            }
         }
         if let Some(size) = size.filter(|_| !several) {
             rows = rows.push(detail("Picture", size));

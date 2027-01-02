@@ -480,6 +480,18 @@ mod tests {
         let answer = call(&mut host, "trim_clip", trim(true)).unwrap();
         assert!(answer.get("left_behind").is_none());
         assert_eq!(start(&host), 30);
+        // Attached, it goes along without being told.
+        call(&mut host, "undo", json!({})).unwrap();
+        let attached = call(&mut host, "set_clip", json!({ "clip": note["clip"], "attached": true }));
+        attached.unwrap();
+        let second = call(&mut host, "get_clip", json!({ "clip": note["clip"] })).unwrap()["attached_to"].clone();
+        assert!(second.as_u64().is_some() && second != json!(first));
+        assert!(call(&mut host, "trim_clip", trim(false)).unwrap().get("left_behind").is_none());
+        assert_eq!(start(&host), 30);
+        assert!(call(&mut host, "set_clip", json!({ "clip": first, "attached": true })).is_err());
+        call(&mut host, "undo", json!({})).unwrap();
+        call(&mut host, "set_clip", json!({ "clip": note["clip"], "attached": false })).unwrap();
+        call(&mut host, "trim_clip", trim(true)).unwrap();
         // One step to undo, both of them; and a batch tells of it once.
         call(&mut host, "undo", json!({})).unwrap();
         assert_eq!(start(&host), 40);

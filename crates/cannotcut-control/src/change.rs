@@ -690,6 +690,12 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         }
         edits.push(Edit::SetSoften { clip: clip.id, soften });
     }
+    if let Some(on) = args.flag("attached")? {
+        if on && timeline.host_of(clip.id).is_none() {
+            return Err("it starts over no clip on a lower track, or is on a magnetic track, where clips keep together anyway: there is nothing to attach it to".to_string());
+        }
+        edits.push(Edit::SetAttached { clip: clip.id, on });
+    }
     if let Some(on) = args.flag("limit_peaks")? {
         edits.push(Edit::SetLimit { clip: clip.id, on });
     }
@@ -713,7 +719,7 @@ fn set_clip(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
         let (title, _) = titled(title, args, time)?;
         edits.push(Edit::SetMedia { clip: clip.id, media: Arc::new(clip.media.with_title(title)) });
     }
-    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, pitch, fade_in, fade_out, soften_s, soften_p, limit_peaks, transparency, text, font, size, color, wrap, highlight, word_starts")
+    one_or_many("Clip", edits, "give at least one of volume, vocals, speed, pitch, fade_in, fade_out, soften_s, soften_p, attached, limit_peaks, transparency, text, font, size, color, wrap, highlight, word_starts")
 }
 
 /// Refuses changing numbers that go by their keyframes: their own value would not be seen.

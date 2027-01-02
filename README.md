@@ -40,6 +40,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Click a picture in the viewer to select its clip
 - Type exact values into any number in *Details*, sums too: `120*2` gives 240
 - Push one clip into another to crossfade them, picture and sound; drag a transition onto it to change how
+- Attach notes, captions and overlays to the clip below, so that they move along with it; or be told what an edit left behind
 - Hide a whole track with its eye button, mute it with the speaker (hold the speaker for the whole track's volume), or delete it with the bin
 - Add tracks above or below the others with the + buttons beside them; drag a track by the dots at its left to move it up or down
 - Select several clips and change them all at once in *Details*: text font and size, colour, position, shadows, speed, volume and more

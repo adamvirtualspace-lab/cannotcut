@@ -445,6 +445,9 @@ pub struct Clip {
     pub limit: bool,
     /// How far a voice's harsh S sounds and the thump of its P sounds are turned down.
     pub soften: Soften,
+    /// It goes along with the clip it starts over, wherever an edit takes that: see
+    /// [`Timeline::host_of`].
+    pub attached: bool,
     /// How its volume was last made to go down under a voice, if it was.
     pub dips: Option<Dips>,
     /// How its shake is taken out, for a clip of a media file with pictures.

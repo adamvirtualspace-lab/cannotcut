@@ -74,6 +74,7 @@ const INSIDE_CLIP: Color = Color::from_rgb8(0x7a, 0x52, 0xb3);
 /// Two presses on the same clip this close together are a double-click.
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 /// Each of the two frames of the badge on a clip that plays another project.
+const LINK_BADGE: Size = Size::new(9.0, 6.0);
 const NEST_BADGE: Size = Size::new(9.0, 7.0);
 /// How far the badge's second frame sits from the first, right and down.
 const NEST_BADGE_SHIFT: f32 = 3.0;
@@ -1828,6 +1829,21 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                                 );
                             }
                             position.x += NEST_BADGE.width + NEST_BADGE_SHIFT + 5.0;
+                        }
+                        if clip.attached {
+                            // Two links of a chain: it goes along with the clip it is over.
+                            for shift in [0.0, LINK_BADGE.width - LINK_BADGE.height / 2.0] {
+                                let corner = Point::new(position.x + shift, position.y - LINK_BADGE.height / 2.0);
+                                renderer.fill_quad(
+                                    renderer::Quad {
+                                        bounds: Rectangle::new(corner, LINK_BADGE),
+                                        border: Border { color, width: 1.5, radius: (LINK_BADGE.height / 2.0).into() },
+                                        ..renderer::Quad::default()
+                                    },
+                                    Color::TRANSPARENT,
+                                );
+                            }
+                            position.x += 2.0 * LINK_BADGE.width - LINK_BADGE.height / 2.0 + 5.0;
                         }
                         // A text clip goes by its words, as they are now.
                         let mut name = clip
