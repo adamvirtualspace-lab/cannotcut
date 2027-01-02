@@ -30,6 +30,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 
 **Edit**
 - Import files into the *Media* panel, with the button or by dropping them on the window; they are saved with the project, used or not
+- Photos come in at 5 seconds and can be made as long as you like; sideways phone photos are turned upright
 - See media as a list, a table (created, format, size, length) or a grid of pictures, sorted by any of those, ascending or descending, and as large as you like
 - Zoom the timeline with the slider over it, or <kbd>Ctrl</kbd>+mouse wheel; it pans by itself when you drag against its edge
 - Sort media into folders: drag it in (<kbd>Ctrl</kbd>- or <kbd>Shift</kbd>-click picks several), or drop a whole folder from Explorer
@@ -39,7 +40,7 @@ Windows may warn that the installer is from an unknown publisher, because it isn
 - Click a picture in the viewer to select its clip
 - Type exact values into any number in *Details*, sums too: `120*2` gives 240
 - Push one clip into another to crossfade them, picture and sound; drag a transition onto it to change how
-- Hide a whole track with its eye button, mute it with the speaker, or delete it with the bin
+- Hide a whole track with its eye button, mute it with the speaker (hold the speaker for the whole track's volume), or delete it with the bin
 - Add tracks above or below the others with the + buttons beside them; drag a track by the dots at its left to move it up or down
 - Select several clips and change them all at once in *Details*: text font and size, colour, position, shadows, speed, volume and more
 - Right-click a clip or media to put another file in its place; its length, look and keyframes stay

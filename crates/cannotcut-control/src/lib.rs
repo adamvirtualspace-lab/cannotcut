@@ -286,6 +286,10 @@ pub fn import(path: &Path, rate: Rate) -> Result<Asset, String> {
         return Ok(Asset::new(Arc::new(Media::from_project(&path, nested)), false));
     }
     let facts = cannotcut_media::probe(&path).map_err(|error| format!("{name}: {error}"))?;
+    let photo = Media::from_photo(&path, rate);
+    if facts.has_pictures && photo.is_photo() {
+        return Ok(Asset::new(Arc::new(photo), false));
+    }
     // Sound has no frames of its own: it is kept at the project's rate.
     let (rate, frames) = if facts.has_pictures {
         let own = facts.frame_rate;

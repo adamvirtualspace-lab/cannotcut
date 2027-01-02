@@ -10,7 +10,7 @@ const SPARE: f64 = 1.0;
 
 /// Whether a clip has a camera's pictures, which can be held steady.
 pub fn can_steady(clip: &Clip) -> bool {
-    clip.media.title.is_none() && clip.media.project.is_none() && clip.media.path().is_some()
+    clip.media.title.is_none() && clip.media.project.is_none() && clip.media.path().is_some() && !clip.media.is_photo()
 }
 
 /// The first and last frame of its media that `clip` shows, on a timeline at `rate`.

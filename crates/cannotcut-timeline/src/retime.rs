@@ -76,7 +76,7 @@ impl Timeline {
     /// The rate of the first clip with pictures of a camera: what the film runs at unless
     /// another rate is chosen.
     pub fn first_clip_rate(&self) -> Option<Rate> {
-        self.first_shot().map(|shot| shot.clip.media.rate)
+        self.first_shot_of(false).map(|shot| shot.clip.media.rate)
     }
 
     /// See [`crate::Edit::SetRate`].

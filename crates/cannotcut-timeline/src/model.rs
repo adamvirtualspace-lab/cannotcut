@@ -64,7 +64,7 @@ impl Rate {
     }
 
     /// Like [`rescale`](Self::rescale), but to the nearest frame instead of the one showing.
-    pub(crate) fn rescale_nearest(self, frame: i64, to: Rate) -> i64 {
+    pub fn rescale_nearest(self, frame: i64, to: Rate) -> i64 {
         let (floor, remainder, divisor) = self.scaled(frame, to);
         floor + i64::from(remainder * 2 >= divisor)
     }
@@ -100,6 +100,12 @@ pub struct Extras {
     pub effects: Vec<Value>,
     pub markers: Vec<Value>,
 }
+
+/// The endings of files that are photos. A GIF is not among them: it may move.
+pub const PHOTO_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "jpe", "jfif", "webp", "bmp", "tif", "tiff"];
+
+/// How long a photo put on the timeline lasts at first, in seconds.
+pub const PHOTO_SECONDS: f64 = 5.0;
 
 /// A media file that clips play from.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,6 +145,23 @@ impl Media {
             project: None,
             title: None,
         }
+    }
+
+    /// A photo on disk, as media on a timeline at `rate`. It has no end: its clips can be as long
+    /// as they like.
+    pub fn from_photo(path: &Path, rate: Rate) -> Self {
+        Self { available: None, ..Self::from_path(path, rate, 0) }
+    }
+
+    /// Whether it is a photo: a file of one picture, by its name, which shows for as long as a
+    /// clip of it lasts.
+    pub fn is_photo(&self) -> bool {
+        self.project.is_none()
+            && self.title.is_none()
+            && self.path().is_some_and(|path| {
+                let ending = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
+                PHOTO_EXTENSIONS.contains(&ending.as_str())
+            })
     }
 
     /// Words the editor draws, as media for a text clip on a timeline at `rate`.
@@ -620,8 +643,11 @@ impl Clip {
     }
 
     /// The frame of the media file, counted from its first, that shows `offset` timeline
-    /// frames into the clip.
+    /// frames into the clip. A photo has only the one.
     pub fn media_frame(&self, offset: i64, timeline_rate: Rate) -> i64 {
+        if self.media.is_photo() {
+            return 0;
+        }
         timeline_rate.rescale(self.source_at(offset), self.media.rate)
     }
 
@@ -706,6 +732,8 @@ pub struct Track {
     pub enabled: bool,
     /// Its sound is not heard; its pictures still are.
     pub muted: bool,
+    /// How loud all its sound plays, on top of each clip's own volume: 1 as it is, 0 silent.
+    pub volume: f32,
     /// Its pictures are not seen; its sound still is heard.
     pub hidden: bool,
     /// Its clips keep together: one put in goes in between two, pushing the rest along, and
@@ -729,6 +757,7 @@ impl Track {
             kind,
             enabled: true,
             muted: false,
+            volume: 1.0,
             hidden: false,
             magnetic: false,
             subtitles: None,

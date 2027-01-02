@@ -3,8 +3,8 @@
 use std::path::Path;
 
 use cannotcut_timeline::{
-    Clip, Curve, Dip, Ease, Field, GROUPS, Grade, Keyed, Keyframes, MOST_BLUR, MOST_DISTANCE,
-    MOST_RADIUS, MOST_WIDTH, Motion, Order, Property, Section, Shape, Side, Slot, StyleProperty,
+    Clip, Curve, Dip, Ease, Field, GROUPS, Grade, Keyed, Keyframes, Media, MOST_BLUR, MOST_DISTANCE,
+    MOST_RADIUS, MOST_WIDTH, Motion, Order, PHOTO_SECONDS, Property, Rate, Section, Shape, Side, Slot, StyleProperty,
     TEXT_PROPERTIES, Timeline, Title, TitleFont, TrackKind, Unit, presets, text_presets,
 };
 use serde_json::{Map, Value, json};
@@ -47,6 +47,7 @@ pub fn project(host: &dyn Host) -> Value {
                 "name": track.name,
                 "magnetic": track.magnetic,
                 "muted": track.muted,
+                "volume": (f64::from(track.volume) * 1000.0).round() / 1000.0,
                 "hidden": !track.is_seen(),
                 "subtitles": subtitles.contains(&index),
                 "music": music.contains(&index),
@@ -70,7 +71,7 @@ pub fn project(host: &dyn Host) -> Value {
         "media": timeline.assets().iter().map(|asset| json!({
             "folder": asset.folder,
             "path": asset.media.path().map(|path| path.to_string_lossy().into_owned()),
-            "kind": if asset.media.is_project() { "project" } else if asset.sound { "sound" } else { "video" },
+            "kind": if asset.media.is_project() { "project" } else if asset.sound { "sound" } else if asset.media.is_photo() { "photo" } else { "video" },
         })).collect::<Vec<_>>(),
         "notes": "media is what has been imported, on the timeline or not; add_media puts it there. Times are in frames of the project. Track 0 is the bottom (main) track; higher tracks cover lower ones. Clips are named by their number.",
     })
@@ -90,6 +91,8 @@ fn clip_kind(clip: &Clip, track: TrackKind) -> &'static str {
         "text"
     } else if clip.media.is_project() {
         "compound"
+    } else if clip.media.is_photo() {
+        "photo"
     } else {
         kind_name(track)
     }
@@ -421,6 +424,18 @@ pub fn media_info(path: &Path) -> Result<Value, String> {
             "codec": facts.codec,
             "has_sound": true,
             "notes": "add_media puts it on an audio track",
+        }));
+    }
+    if Media::from_photo(path, Rate::new(1, 1)).is_photo() {
+        return Ok(json!({
+            "path": path,
+            "kind": "photo",
+            "width": facts.width,
+            "height": facts.height,
+            "codec": facts.codec,
+            "has_sound": false,
+            "has_alpha": facts.has_alpha,
+            "notes": format!("add_media puts it on the timeline for {PHOTO_SECONDS} seconds, or for \"duration\"; it can be trimmed as long as wanted"),
         }));
     }
     let fps = f64::from(facts.frame_rate.num) / f64::from(facts.frame_rate.den.max(1));

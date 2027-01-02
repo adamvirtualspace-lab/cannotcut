@@ -760,7 +760,7 @@ impl<Message> TimelinePanel<'_, Message> {
         let wanted = (view.frame(point.x).round() as i64).max(0);
         let found = track.and_then(|index| self.timeline.track(index));
         let (at, mode, snapped) = self.landing(view, found, wanted, clip.duration);
-        let at = self.timeline.rate().rescale(at, rate);
+        let at = self.timeline.rate().rescale_nearest(at, rate);
         (self.timeline.place_asset(asset, track, at, mode), snapped)
     }
 
@@ -1755,7 +1755,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                     if let (Some(waveform), Some(visible)) = (waveform, area.intersection(&bounds))
                     {
                         // Each bar is the loudest the clip gets over its stretch, at the
-                        // clip's volume. A muted track's sound is drawn faint.
+                        // clip's volume and its track's. A muted track's sound is drawn faint.
                         let faintness = if track.muted { 0.2 } else { 0.55 };
                         let color = Color {
                             a: dimmed * faintness,
@@ -1771,7 +1771,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for TimelinePanel<'_, Messa
                         while x < visible.x + visible.width - 1.0 {
                             let peak = waveform.peak(seconds(x), seconds(x + WAVEFORM_STEP));
                             let volume = clip.volume_at((view.frame(x - bounds.x) - start as f32) as i64);
-                            let height = loudness(peak * volume * faded(x)) * WAVEFORM_HEIGHT;
+                            let height = loudness(peak * volume * track.volume * faded(x)) * WAVEFORM_HEIGHT;
                             if height >= 0.5 {
                                 renderer.fill_quad(
                                     renderer::Quad {

@@ -3,13 +3,14 @@
 
 use crate::resize::{Change, Resizer};
 use crate::spread::spread;
-use std::path::Path;
+use crate::turned::Turn;
+use std::path::{Path, PathBuf};
 
 use ffmpeg::format::Pixel;
 use ffmpeg::{Dictionary, Packet, codec, decoder, encoder, ffi, format, frame, media};
 use ffmpeg_next as ffmpeg;
 
-use crate::session::{DecoderSource, Device, HARDWARE, has_alpha, init, parameters_format, raw_rational, timing, video_stream};
+use crate::session::{DecoderSource, Device, HARDWARE, has_alpha, init, is_one_picture, parameters_format, raw_rational, timing, video_stream};
 use crate::timing::{Work, timed};
 use crate::{CHANNELS, Colors, Error};
 
@@ -41,7 +42,7 @@ pub fn picture_size(path: &Path) -> Result<(u32, u32), Error> {
         let parameters = parameters.as_ptr();
         ((*parameters).width, (*parameters).height)
     };
-    Ok((width.max(0) as u32, height.max(0) as u32))
+    Ok(Turn::of(path, parameters.id()).size((width.max(0) as u32, height.max(0) as u32)))
 }
 
 /// What a media file holds, as far as it says without being decoded.
@@ -100,12 +101,13 @@ pub fn probe(path: &Path) -> Result<MediaFacts, Error> {
         let parameters = parameters.as_ptr();
         ((*parameters).width, (*parameters).height)
     };
+    let (width, height) = Turn::of(path, parameters.id()).size((width.max(0) as u32, height.max(0) as u32));
     let codec = decoder::find(parameters.id()).map_or_else(|| format!("{:?}", parameters.id()), |codec| codec.name().to_string());
     Ok(MediaFacts {
         has_pictures: true,
         has_alpha: has_alpha(parameters_format(&parameters)),
-        width: width.max(0) as u32,
-        height: height.max(0) as u32,
+        width,
+        height,
         frame_rate: crate::Ratio {
             num: frame_rate.num,
             den: frame_rate.den,
@@ -1322,6 +1324,9 @@ pub struct ClipReader {
     /// Makes the see-through parts' plane, from as much as each pixel is seen in the clip.
     alpha_resizer: Resizer,
     alpha_source: frame::Video,
+    /// For a photo kept sideways.
+    turn: Turn,
+    path: PathBuf,
 }
 
 impl ClipReader {
@@ -1344,6 +1349,7 @@ impl ClipReader {
         };
         let parameters = stream.parameters().clone();
         let alpha = has_alpha(parameters_format(&parameters));
+        let turn = Turn::of(path, parameters.id());
         let codec = decoder::find(parameters.id())
             .ok_or_else(|| Error(format!("no decoder for {:?}", parameters.id())))?;
         let source = DecoderSource {
@@ -1384,12 +1390,14 @@ impl ClipReader {
             alpha,
             alpha_resizer: Resizer::new(),
             alpha_source: frame::Video::empty(),
+            turn,
+            path: path.to_path_buf(),
         })
     }
 
     /// The size its pictures are recorded at.
     pub fn size(&self) -> (u32, u32) {
-        (self.decoder.width(), self.decoder.height())
+        self.turn.size((self.decoder.width(), self.decoder.height()))
     }
 
     /// Whether its pictures have see-through parts.
@@ -1467,13 +1475,18 @@ impl ClipReader {
 
     fn seek(&mut self, target: i64) -> Result<(), Error> {
         let run_up = unsafe { ffi::av_rescale_q(1, SEEK_RUN_UP, self.time_base) };
-        let result = unsafe {
-            ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.stream as i32,
-                target - run_up,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
+        let result = if is_one_picture(&self.input) {
+            self.input = crate::open_input(&self.path)?;
+            0
+        } else {
+            unsafe {
+                ffi::av_seek_frame(
+                    self.input.as_mut_ptr(),
+                    self.stream as i32,
+                    target - run_up,
+                    ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            }
         };
         if result < 0 && target - run_up > self.start_pts {
             return Err(Error::new("seek", ffmpeg::Error::from(result)));
@@ -1490,6 +1503,7 @@ impl ClipReader {
         loop {
             match timed(Work::Decode, || self.decoder.receive_frame(&mut self.decoded)) {
                 Ok(()) => {
+                    self.turn.apply(&mut self.decoded)?;
                     let start = self
                         .decoded
                         .timestamp()

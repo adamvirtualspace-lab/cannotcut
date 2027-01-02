@@ -66,7 +66,7 @@ pub(crate) fn known() -> &'static Known {
         grade.insert("curves".to_string(), Value::Null);
         Known {
             project,
-            track: json!({ "muted": 0, "hidden": 0, "magnetic": 0, "subtitles": 0, "music": 0 }),
+            track: json!({ "muted": 0, "volume": 0, "hidden": 0, "magnetic": 0, "subtitles": 0, "music": 0 }),
             clip,
             inside,
             media: json!({ "rate": 0 }),

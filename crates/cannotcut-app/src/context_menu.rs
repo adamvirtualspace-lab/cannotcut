@@ -1,13 +1,17 @@
-//! A menu opened where something is right-clicked. It is an overlay of what it belongs to, so it
+//! A menu opened where something is right-clicked, or under a button held down. It is an overlay of what it belongs to, so it
 //! works in any window and in lists that scroll, and is kept wholly inside the window.
+
+use std::time::{Duration, Instant};
 
 use iced::advanced::widget::{Operation, Tree, tree};
 use iced::advanced::{Clipboard, Layout, Shell, Widget, layout, overlay, renderer};
 use iced::keyboard::{self, key};
-use iced::{Element, Event, Length, Point, Rectangle, Size, Theme, Vector, mouse, touch};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Theme, Vector, mouse, touch, window};
 
 /// The least left between the menu and the window's edges.
 const MARGIN: f32 = 4.0;
+/// How long something is held down before its menu opens.
+const HOLD: Duration = Duration::from_millis(350);
 
 /// `content`, which opens `menu` at the pointer when right-clicked; without one, it is `content`
 /// alone. A press in the menu that does something closes it, as a press elsewhere and Escape do.
@@ -17,12 +21,24 @@ pub fn context_menu<'a, Message: 'a>(
 ) -> Element<'a, Message> {
     Element::new(ContextMenu {
         shows: menu.is_some(),
+        held: false,
         parts: [content.into(), menu.unwrap_or_else(|| iced::widget::space().into())],
     })
 }
 
+/// `content`, a button which opens `menu` under it when held down; that is then no click of it.
+/// The menu stays open while it is used, until a press elsewhere or Escape.
+pub fn hold_menu<'a, Message: 'a>(
+    content: impl Into<Element<'a, Message>>,
+    menu: impl Into<Element<'a, Message>>,
+) -> Element<'a, Message> {
+    Element::new(ContextMenu { shows: true, held: true, parts: [content.into(), menu.into()] })
+}
+
 struct ContextMenu<'a, Message> {
     shows: bool,
+    /// Opened by holding the content down, and not closed by what is done in it.
+    held: bool,
     /// The content, then the menu.
     parts: [Element<'a, Message>; 2],
 }
@@ -31,6 +47,8 @@ struct ContextMenu<'a, Message> {
 #[derive(Default)]
 struct State {
     open: Option<Vector>,
+    /// When the press began that may turn out to be held.
+    since: Option<Instant>,
 }
 
 impl<Message> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, Message> {
@@ -80,7 +98,9 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, Message
         viewport: &Rectangle,
     ) {
         // Before the content: which menu it is can depend on what the content makes of the press.
-        if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event {
+        if self.held {
+            self.watch_hold(tree, event, layout, cursor, renderer, clipboard, shell, viewport);
+        } else if let Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) = event {
             let corner = layout.position();
             let open = cursor.position_over(layout.bounds()).map(|at| at - corner);
             let state = tree.state.downcast_mut::<State>();
@@ -136,6 +156,7 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, Message
             Some(from) if self.shows => Some(overlay::Element::new(Box::new(Opened {
                 at: layout.position() + from + translation,
                 open: &mut state.open,
+                stays: self.held,
                 menu,
                 tree: menu_tree,
             }))),
@@ -144,10 +165,66 @@ impl<Message> Widget<Message, Theme, iced::Renderer> for ContextMenu<'_, Message
     }
 }
 
+impl<Message> ContextMenu<'_, Message> {
+    /// Opens the menu once a press on the content has lasted long enough.
+    #[allow(clippy::too_many_arguments)]
+    fn watch_hold(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        let state = tree.state.downcast_mut::<State>();
+        match event {
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerPressed { .. })
+                if cursor.is_over(bounds) =>
+            {
+                let now = Instant::now();
+                state.since = Some(now);
+                shell.request_redraw_at(window::RedrawRequest::At(now + HOLD));
+            }
+            Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left))
+            | Event::Touch(touch::Event::FingerLifted { .. } | touch::Event::FingerLost { .. }) => state.since = None,
+            Event::Window(window::Event::RedrawRequested(_)) => match state.since {
+                Some(since) if since.elapsed() < HOLD => {
+                    shell.request_redraw_at(window::RedrawRequest::At(since + HOLD));
+                }
+                Some(_) => {
+                    state.since = None;
+                    if !cursor.is_over(bounds) {
+                        return;
+                    }
+                    state.open = Some(Vector::new(0.0, bounds.height + MARGIN));
+                    // Let go of away from it, the button takes it for no click.
+                    let let_go = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+                    let mut messages = Vec::new();
+                    self.parts[0].as_widget_mut().update(
+                        &mut tree.children[0], &let_go, layout, mouse::Cursor::Unavailable, renderer, clipboard,
+                        &mut Shell::new(&mut messages), viewport,
+                    );
+                    shell.invalidate_layout();
+                    shell.request_redraw();
+                }
+                None => {}
+            },
+            _ => {}
+        }
+    }
+}
+
 /// The menu while it is open.
 struct Opened<'a, 'b, Message> {
     at: Point,
     open: &'b mut Option<Vector>,
+    /// Whether it stays when something is done in it.
+    stays: bool,
     menu: &'b mut Element<'a, Message>,
     tree: &'b mut Tree,
 }
@@ -207,7 +284,7 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for Opened<'_, '_
             self.menu.as_widget_mut().update(
                 self.tree, event, layout, cursor, renderer, clipboard, &mut inner, &bounds,
             );
-            close = !inner.is_empty();
+            close = !self.stays && !inner.is_empty();
             shell.merge(inner, |message| message);
             if over && matches!(event, Event::Mouse(mouse::Event::ButtonPressed(_) | mouse::Event::WheelScrolled { .. })) {
                 shell.capture_event();
@@ -253,6 +330,60 @@ impl<Message> overlay::Overlay<Message, Theme, iced::Renderer> for Opened<'_, '_
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{Message, button, track_volume};
+    use iced::advanced::renderer::Headless;
+    use iced_runtime::user_interface::{Cache, UserInterface};
+
+    #[test]
+    fn holding_the_mute_button_opens_its_volume_and_a_tap_mutes() {
+        const WINDOW: Size = Size::new(320.0, 120.0);
+        let _alone = crate::alone_on_the_gpu();
+        let made = <iced::Renderer as Headless>::new(iced::Font::DEFAULT, iced::Pixels(16.0), Some("tiny-skia"));
+        let mut renderer = iced::futures::executor::block_on(made).expect("a software renderer");
+        let mute = button(iced::widget::text("M")).width(30.0).height(30.0).on_press(Message::ToggleMute(3));
+        let held: Element<'_, Message> = hold_menu(mute, track_volume(3, 1.0, None));
+        let mut interface = UserInterface::build(held, WINDOW, Cache::new(), &mut renderer);
+        let mut send = |x: f32, y: f32, event: Event| {
+            let mut messages = Vec::new();
+            let mut clipboard = iced::advanced::clipboard::Null;
+            let cursor = mouse::Cursor::Available(Point::new(x, y));
+            interface.update(&[event], cursor, &mut renderer, &mut clipboard, &mut messages);
+            messages
+        };
+        let down = || Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let up = || Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let redraw = || Event::Window(window::Event::RedrawRequested(Instant::now()));
+        let moved = |x, y| Event::Mouse(mouse::Event::CursorMoved { position: Point::new(x, y) });
+        let muted = |messages: &[Message]| matches!(messages, [Message::ToggleMute(3)]);
+
+        // A tap mutes, and opens nothing.
+        assert!(send(10.0, 10.0, down()).is_empty());
+        assert!(send(10.0, 10.0, redraw()).is_empty());
+        assert!(muted(&send(10.0, 10.0, up())));
+        std::thread::sleep(HOLD + Duration::from_millis(20));
+        send(10.0, 10.0, redraw());
+        assert!(send(100.0, 52.0, down()).is_empty());
+        send(100.0, 52.0, up());
+
+        // Held, it opens the slider, and letting go does not mute.
+        send(10.0, 10.0, down());
+        std::thread::sleep(HOLD + Duration::from_millis(20));
+        send(10.0, 10.0, redraw());
+        assert!(send(10.0, 10.0, up()).is_empty());
+        // The slider is dragged, past the card's edge too, and stays for another go.
+        for _ in 0..2 {
+            let pressed = send(70.0, 52.0, down());
+            assert!(matches!(pressed[..], [Message::TrackVolumeChanged(3, volume)] if volume < 1.0), "{}", pressed.len());
+            let dragged = send(315.0, 110.0, moved(315.0, 110.0));
+            assert!(matches!(dragged[..], [Message::TrackVolumeChanged(3, 2.0)]));
+            assert!(matches!(send(315.0, 110.0, up())[..], [Message::TrackVolumeReleased]));
+        }
+        // A press elsewhere only closes it; the next one on the button mutes again.
+        assert!(send(10.0, 10.0, down()).is_empty());
+        assert!(send(10.0, 10.0, up()).is_empty());
+        send(10.0, 10.0, down());
+        assert!(muted(&send(10.0, 10.0, up())));
+    }
 
     #[test]
     fn a_menu_stays_inside_the_window() {

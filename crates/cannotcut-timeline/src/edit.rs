@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use crate::Grade;
 use crate::model::{
-    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MAX_FRAMES, Media, PITCHES, Rate, SPEEDS, Timeline, Track, TrackKind,
+    Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MAX_FRAMES, MOST_VOLUME, Media, PHOTO_SECONDS, PITCHES, Rate, SPEEDS, Timeline, Track, TrackKind,
     Vocals, VolumeProperty, is_in_folder, new_id, parent_folder, tidy_folder,
 };
 use crate::nest::Projects;
@@ -218,6 +218,11 @@ pub enum Edit {
         track: usize,
         muted: bool,
     },
+    /// Sets how loud a track's sound plays, on top of its clips' own volumes: 1 as it is.
+    SetTrackVolume {
+        track: usize,
+        volume: f32,
+    },
     /// Takes a track's pictures out of the film, or shows them again, which also switches on a
     /// track another program switched off. Hiding does not affect its sound.
     SetHidden {
@@ -411,6 +416,7 @@ impl Edit {
             Self::SetDips { .. } => "Dip under voice",
             Self::SetTransparency { on: true, .. } => "Use transparency",
             Self::SetTransparency { on: false, .. } => "Ignore transparency",
+            Self::SetTrackVolume { .. } => "Track volume",
             Self::SetMuted { muted: true, .. } => "Mute",
             Self::SetMuted { muted: false, .. } => "Unmute",
             Self::SetHidden { hidden: true, .. } => "Hide track",
@@ -462,10 +468,14 @@ pub struct NewClip {
 }
 
 impl NewClip {
-    /// All of `media`, on a timeline running at `timeline_rate`. None when the media's length
-    /// is unknown or less than one timeline frame.
+    /// All of `media`, on a timeline running at `timeline_rate`; of a photo, [`PHOTO_SECONDS`].
+    /// None when the media's length is unknown or less than one timeline frame.
     pub fn whole(name: impl Into<String>, media: Arc<Media>, timeline_rate: Rate) -> Option<Self> {
-        let duration = media.rate.rescale(media.available?.duration, timeline_rate);
+        let duration = if media.is_photo() {
+            ((PHOTO_SECONDS * timeline_rate.as_f64()).round() as i64).max(1)
+        } else {
+            media.rate.rescale(media.available?.duration, timeline_rate)
+        };
         (duration > 0).then(|| Self {
             name: name.into(),
             media,
@@ -792,6 +802,14 @@ impl Timeline {
                 if let Item::Clip(clip) = &mut Arc::make_mut(&mut self.tracks[track]).items[index] {
                     clip.transparency = *on;
                 }
+                Ok(None)
+            }
+            Edit::SetTrackVolume { track, volume } => {
+                let track = self.tracks.get_mut(*track).ok_or(EditError::NoSuchTrack(*track))?;
+                if !(0.0..=MOST_VOLUME).contains(volume) {
+                    return Err(EditError::OutOfBounds);
+                }
+                Arc::make_mut(track).volume = *volume;
                 Ok(None)
             }
             Edit::SetMuted { track, muted } => {
@@ -1178,6 +1196,13 @@ impl Timeline {
                 }
                 clip.start_from(start);
             }
+            if new.media.is_photo() {
+                continue;
+            }
+            // In place of a photo made longer at its start, which a film has nothing before.
+            if clip.source_start < 0 {
+                clip.start_from(0);
+            }
             let left = (new.duration - clip.source_start) as f64 / clip.speed;
             let longest = if left >= 1.0 {
                 clip.longest_at(clip.speed, rate).unwrap_or(clip.duration)
@@ -1240,7 +1265,9 @@ impl Timeline {
         clips: &[ClipId],
         name: impl Into<String>,
     ) -> Result<Timeline, EditError> {
-        let (_, start, _) = self.compound_place(clips)?;
+        let (onto, start, _) = self.compound_place(clips)?;
+        // The compound clip is heard at the volume of the track it goes on.
+        let outer = self.tracks[onto].volume;
         let mut inner = Timeline::new(name, self.rate);
         inner.tracks.clear();
         for track in self.tracks() {
@@ -1254,6 +1281,7 @@ impl Timeline {
             let mut copy = Track::new(track.kind, track.name.clone());
             copy.enabled = track.enabled;
             copy.muted = track.muted;
+            copy.volume = if outer > 0.0 { (track.volume / outer).min(MOST_VOLUME) } else { track.volume };
             copy.hidden = track.hidden;
             copy.magnetic = track.magnetic;
             copy.subtitles = track.subtitles;
@@ -1298,14 +1326,12 @@ impl Timeline {
         }
     }
 
-    fn has_no_clips(&self) -> bool {
-        self.tracks().all(|track| track.items().is_empty())
-    }
-
-    /// The rate the timeline runs at once `asset` is on it: the first clip with pictures decides
-    /// it, if there are no clips yet and no rate was chosen.
+    /// The rate the timeline runs at once `asset` is on it: the first clip with pictures that
+    /// move decides it, if there are no clips yet but photos and no rate was chosen.
     pub fn rate_with(&self, asset: &Asset) -> Rate {
-        if self.has_no_clips() && !self.rate_chosen && !asset.sound { asset.media.rate } else { self.rate }
+        let decides = !self.rate_chosen && !asset.sound && !asset.media.is_photo();
+        let undecided = || self.tracks().flat_map(Track::clips).all(|(_, clip)| clip.media.is_photo());
+        if decides && undecided() { asset.media.rate } else { self.rate }
     }
 
     /// The main track, which clips go on by themselves: the lowest magnetic video track, so that
@@ -1360,7 +1386,14 @@ impl Timeline {
         let mut clip = NewClip::from_asset(asset, rate)?;
         if let Some(part) = part {
             let frame = |seconds: f64| (seconds * rate.as_f64()).round() as i64;
-            let (start, end) = (frame(part.start).max(0), frame(part.end).min(clip.duration));
+            let start = frame(part.start).max(0);
+            // A photo lasts as long as it is asked to, or as it would by itself.
+            let most = match (clip.media.is_photo(), part.end == f64::MAX) {
+                (true, true) => start.saturating_add(clip.duration),
+                (true, false) => MAX_FRAMES,
+                (false, _) => clip.duration,
+            };
+            let end = frame(part.end).min(most);
             if end <= start {
                 return None;
             }
@@ -1388,7 +1421,8 @@ impl Timeline {
             Some(track) if track.magnetic => Placement::Insert,
             _ => Placement::Overwrite,
         };
-        self.place_asset(asset, None, track.map_or(0, Track::duration), mode)
+        let end = self.rate.rescale_nearest(track.map_or(0, Track::duration), self.rate_with(asset));
+        self.place_asset(asset, None, end, mode)
     }
 
     /// The edit that puts a shape at frame `at` for `duration` frames: right above the main
@@ -1463,7 +1497,11 @@ impl Timeline {
         Some(match edge {
             Edge::Start => {
                 // Each frame earlier takes `speed` frames of the media.
-                let media = (clip.source_start.max(0) as f64 / clip.speed).floor() as i64;
+                let media = if clip.media.is_photo() {
+                    MAX_FRAMES
+                } else {
+                    (clip.source_start.max(0) as f64 / clip.speed).floor() as i64
+                };
                 let before = match index.checked_sub(1) {
                     // The first item starts on frame zero.
                     None => 0,
@@ -2584,6 +2622,109 @@ mod tests {
         assert_eq!(ntsc.unwrap().duration, 150);
         let empty = asset("empty.wav", Rate::new(30, 1), 0, true);
         assert!(timeline.append_asset(&empty).is_none());
+    }
+
+    #[test]
+    fn a_tracks_volume_goes_on_top_of_its_clips() {
+        let mut timeline = Timeline::new("Film", RATE);
+        timeline.apply(&Edit::AddTrack { index: 1, kind: TrackKind::Audio, name: "Music".into() }).unwrap();
+        for (track, name) in [(0, "a.mp4"), (1, "b.wav")] {
+            let edit = timeline.place_asset(&asset(name, RATE, 90, track == 1), Some(track), 0, Placement::Overwrite);
+            timeline.apply(&edit.unwrap()).unwrap();
+        }
+        let ids: Vec<ClipId> = timeline.tracks().flat_map(Track::clips).map(|(_, clip)| clip.id).collect();
+        timeline.apply(&Edit::SetVolume { clip: ids[1], volume: 0.5 }).unwrap();
+        timeline.apply(&Edit::SetTrackVolume { track: 0, volume: 2.0 }).unwrap();
+        timeline.apply(&Edit::SetTrackVolume { track: 1, volume: 0.5 }).unwrap();
+        let loud = |timeline: &Timeline| {
+            let mut gains: Vec<(String, f32)> =
+                timeline.sounds(48_000).into_iter().map(|sound| (sound.name.clone(), sound.gain_at(100))).collect();
+            gains.sort_by(|one, other| one.0.cmp(&other.0));
+            gains
+        };
+        let wanted = [("a".to_string(), 2.0), ("b".to_string(), 0.25)];
+        assert_eq!(loud(&timeline), wanted);
+        // Keyed volumes are multiplied too.
+        let mut keyed = timeline.clone();
+        let mut keys = Keyframes::default();
+        keys.put(VolumeProperty, 0, 0.5);
+        keyed.apply(&Edit::SetVolumeKeys { clip: ids[1], keyframes: keys }).unwrap();
+        assert_eq!(loud(&keyed), wanted);
+        let again = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        assert_eq!(again.tracks().map(|track| track.volume).collect::<Vec<_>>(), [2.0, 0.5]);
+        // Put in one compound clip, on a track twice as loud, they sound as before.
+        let media = Arc::new(Media::inside(timeline.compound(&ids, "both").unwrap()));
+        timeline.apply(&Edit::Compound { clips: ids, media }).unwrap();
+        assert_eq!(loud(&timeline), wanted);
+        for volume in [-0.1, f32::NAN, 41.0] {
+            assert!(timeline.apply(&Edit::SetTrackVolume { track: 0, volume }).is_err());
+        }
+    }
+
+    fn photo(path: &str) -> Asset {
+        Asset::new(Arc::new(Media::from_photo(Path::new(path), RATE)), false)
+    }
+
+    #[test]
+    fn a_photo_comes_in_at_five_seconds_and_can_be_any_length() {
+        let mut timeline = Timeline::new("Film", RATE);
+        timeline.apply(&timeline.append_asset(&photo("a.JPG")).unwrap()).unwrap();
+        let clip = |timeline: &Timeline| timeline.tracks().flat_map(Track::clips).next().unwrap().1.clone();
+        let id = clip(&timeline).id;
+        assert_eq!(clip(&timeline).duration, 150);
+        timeline.apply(&Edit::Trim { clip: id, edge: Edge::End, frames: 3000, ripple: true }).unwrap();
+        timeline.apply(&Edit::Trim { clip: id, edge: Edge::Start, frames: -600, ripple: true }).unwrap();
+        let long = clip(&timeline);
+        assert_eq!((long.duration, long.source_start), (3750, -600));
+        // It shows its one picture all along.
+        assert!([0, 700, 3749].iter().all(|offset| long.media_frame(*offset, RATE) == 0));
+        // As long after being saved.
+        let again = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        assert_eq!(clip(&again).media, long.media);
+        assert_eq!((clip(&again).duration, clip(&again).source_start), (3750, -600));
+        // A film in its place starts at its beginning.
+        let film = asset("b.mp4", RATE, 9000, false);
+        timeline.apply(&Edit::Replace { clips: vec![id], old: None, with: film, start: None }).unwrap();
+        assert_eq!((clip(&timeline).duration, clip(&timeline).source_start), (3750, 0));
+        // And a photo in place of a film fits whatever part that showed.
+        timeline.apply(&Edit::Trim { clip: id, edge: Edge::Start, frames: 500, ripple: true }).unwrap();
+        timeline.apply(&Edit::Replace { clips: vec![id], old: None, with: photo("a.jpg"), start: None }).unwrap();
+        assert_eq!(clip(&timeline).duration, 3250);
+        let part = |range| match timeline.place_part(&photo("a.png"), Some(range), None, 0, Placement::Insert) {
+            Some(Edit::Many { edits, .. }) => edits.into_iter().find_map(|edit| match edit {
+                Edit::Place { clip, .. } => Some(clip.duration),
+                _ => None,
+            }),
+            _ => None,
+        };
+        assert_eq!((part(0.0..12.0), part(0.0..f64::MAX), part(2.0..f64::MAX)), (Some(360), Some(150), Some(150)));
+    }
+
+    #[test]
+    fn a_photo_leaves_the_rate_and_shape_to_the_first_film() {
+        let mut timeline = Timeline::new("Film", RATE);
+        timeline.apply(&timeline.append_asset(&photo("a.jpg")).unwrap()).unwrap();
+        assert_eq!((timeline.rate(), timeline.first_clip_rate()), (RATE, None));
+        assert_eq!(timeline.first_shot().unwrap().clip.name, "a");
+        let sixty = Rate::new(60, 1);
+        timeline.apply(&timeline.append_asset(&asset("b.mp4", sixty, 600, false)).unwrap()).unwrap();
+        assert_eq!((timeline.rate(), timeline.first_clip_rate()), (sixty, Some(sixty)));
+        let spans: Vec<_> = timeline.tracks().flat_map(Track::clips).map(|(at, clip)| (at, clip.duration)).collect();
+        assert_eq!(spans, [(0, 300), (300, 600)]);
+        assert_eq!(timeline.first_shot().unwrap().clip.name, "b");
+        assert_eq!(timeline.sounds(48_000).len(), 1);
+    }
+
+    #[test]
+    fn a_photo_saved_as_a_film_of_two_frames_is_a_photo_again() {
+        let mut timeline = Timeline::new("Film", RATE);
+        let old = Arc::new(Media::from_path(Path::new("a.png"), Rate::new(25, 1), 2));
+        let clip = NewClip { name: "a".into(), media: old, source_start: 0, duration: 2 };
+        timeline.apply(&Edit::Place { track: 0, at: 0, clip, mode: Placement::Insert }).unwrap();
+        let again = Timeline::from_otio(&timeline.to_otio()).unwrap();
+        let (_, clip) = again.tracks().flat_map(Track::clips).next().unwrap();
+        assert_eq!((clip.duration, clip.media.available), (2, None));
+        assert!(*again.trim_range(clip.id, Edge::End, true).unwrap().end() > 100_000);
     }
 
     fn asset(path: &str, rate: Rate, frames: i64, sound: bool) -> Asset {

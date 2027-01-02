@@ -227,6 +227,9 @@ fn write_track(track: &Track, index: usize, rate: Rate) -> Value {
     if track.muted {
         own.insert("muted".to_string(), json!(true));
     }
+    if track.volume != 1.0 {
+        own.insert("volume".to_string(), json!(track.volume));
+    }
     if track.hidden {
         own.insert("hidden".to_string(), json!(true));
     }
@@ -583,6 +586,12 @@ fn read_track(
             .as_ref()
             .and_then(|own| own.get("muted")?.as_bool())
             .unwrap_or(false),
+        volume: own
+            .as_ref()
+            .and_then(|own| own.get("volume")?.as_f64())
+            .map(|volume| volume as f32)
+            .filter(|volume| (0.0..=crate::MOST_VOLUME).contains(volume))
+            .unwrap_or(1.0),
         hidden: own
             .as_ref()
             .and_then(|own| own.get("hidden")?.as_bool())
@@ -709,7 +718,7 @@ fn read_media(reference: &Object, rate: Option<f64>, name: &str) -> Result<Media
         .or_else(|| available.and_then(|(_, duration)| Rate::from_f64(duration.1)))
         .or_else(|| Rate::from_f64(rate?))
         .ok_or_else(|| Error(format!("clip \"{name}\" has no usable frame rate")))?;
-    Ok(Media {
+    let mut media = Media {
         target,
         rate: media_rate,
         available: available.map(|(start, duration)| FrameRange {
@@ -721,7 +730,12 @@ fn read_media(reference: &Object, rate: Option<f64>, name: &str) -> Result<Media
         // Loaded by `Timeline::load`, which knows where the file is.
         project: None,
         title,
-    })
+    };
+    // Photos were once kept as films a frame or two long.
+    if media.is_photo() && media.available.is_some_and(|available| available.start == 0) {
+        media.available = None;
+    }
+    Ok(media)
 }
 
 /// Among what is kept of a text clip's media: what is not known of how its words look.

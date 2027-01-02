@@ -99,7 +99,7 @@ fn build() -> Value {
         ),
         tool(
             "media_info",
-            "Reads a video or sound file without adding it: its size, frame rate, number of frames, length and whether it has sound.",
+            "Reads a video, photo or sound file without adding it: its size, frame rate, number of frames, length and whether it has sound.",
             json!({ "path": text("The file's full path") }),
             &["path"],
         ),
@@ -114,7 +114,7 @@ fn build() -> Value {
         ),
         tool(
             "add_media",
-            "Adds a video or sound file as a clip: all of it, or the part given in seconds of the file (the rest stays behind its edges, so it can be trimmed out again). A video goes on the main track (0) at its end unless told otherwise, and the first one in an empty project sets the project's frame rate. A file with sound alone (wav, mp3, m4a, or an mp4 without pictures) goes on an audio track: the lowest, or a new one. Gives the new clip's number.",
+            "Adds a video, photo or sound file as a clip: all of it, or the part given in seconds of the file (the rest stays behind its edges, so it can be trimmed out again). A video goes on the main track (0) at its end unless told otherwise, and the first one in an empty project sets the project's frame rate. A photo lasts 5 seconds unless \"duration\" says otherwise, and can be trimmed as long as wanted. A file with sound alone (wav, mp3, m4a, or an mp4 without pictures) goes on an audio track: the lowest, or a new one. Gives the new clip's number.",
             json!({
                 "path": text("The file's full path (or one relative to the project's file)"),
                 "from": number("Where in the file to start, in seconds; its beginning when left out"),
@@ -393,10 +393,11 @@ fn build() -> Value {
         ),
         tool(
             "set_track",
-            "Mutes a track's sound or lets it be heard, hides its pictures or shows them, makes it magnetic (clips close up around edits) or free, or says whether it holds the subtitles.",
+            "Mutes a track's sound or lets it be heard, sets how loud the whole track is, hides its pictures or shows them, makes it magnetic (clips close up around edits) or free, or says whether it holds the subtitles.",
             json!({
                 "track": int("The track's index"),
                 "muted": flag("Silence its sound"),
+                "volume": number("How loud all its sound is, on top of each clip's own volume: 1 as it is, 0.5 half, 0 silent, up to 40"),
                 "hidden": flag("Leave its pictures out of the film; its sound stays"),
                 "magnetic": flag("Clips keep together"),
                 "subtitles": flag("Whether its text clips are the subtitles; worked out when never said"),

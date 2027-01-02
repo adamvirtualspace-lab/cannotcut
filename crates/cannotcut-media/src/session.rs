@@ -8,6 +8,7 @@ use ffmpeg::software::scaling;
 use ffmpeg::{Packet, codec, decoder, ffi, format, frame, media, threading};
 use ffmpeg_next as ffmpeg;
 
+use crate::turned::Turn;
 use crate::{ClipInfo, Colors, Error, Matrix, Options, Output, Pixels, Ratio};
 
 const FALLBACK_FRAME_RATE: ffi::AVRational = ffi::AVRational { num: 30, den: 1 };
@@ -159,6 +160,8 @@ pub(crate) struct Session {
     preview_size: (u32, u32),
     cache: PictureCache,
     info: ClipInfo,
+    /// For a photo kept sideways.
+    turn: Turn,
 }
 
 impl Session {
@@ -194,7 +197,8 @@ impl Session {
             .filter(|_| source.device.is_some())
             .map(|hardware| hardware.name);
 
-        let (width, height) = (decoder.width(), decoder.height());
+        let turn = Turn::of(path, source.parameters.id());
+        let (width, height) = turn.size((decoder.width(), decoder.height()));
         let info = ClipInfo {
             has_alpha: has_alpha(parameters_format(&source.parameters)),
             path: path.to_path_buf(),
@@ -228,6 +232,7 @@ impl Session {
             preview_size: fit_inside(width, height, options.max_preview),
             cache: PictureCache::new(options.cache_bytes),
             info,
+            turn,
         })
     }
 
@@ -318,13 +323,18 @@ impl Session {
     }
 
     fn seek_demuxer(&mut self, target: i64) -> Result<(), Error> {
-        let result = unsafe {
-            ffi::av_seek_frame(
-                self.input.as_mut_ptr(),
-                self.stream as i32,
-                target,
-                ffi::AVSEEK_FLAG_BACKWARD,
-            )
+        let result = if is_one_picture(&self.input) {
+            self.input = crate::open_input(&self.info.path)?;
+            0
+        } else {
+            unsafe {
+                ffi::av_seek_frame(
+                    self.input.as_mut_ptr(),
+                    self.stream as i32,
+                    target,
+                    ffi::AVSEEK_FLAG_BACKWARD,
+                )
+            }
         };
         if result < 0 {
             return Err(Error::new("seek", ffmpeg::Error::from(result)));
@@ -356,6 +366,7 @@ impl Session {
         loop {
             match decoder.receive_frame(&mut self.decoded) {
                 Ok(()) => {
+                    self.turn.apply(&mut self.decoded)?;
                     let pts = self
                         .decoded
                         .timestamp()
@@ -828,6 +839,13 @@ pub(crate) fn video_stream(input: &format::context::Input) -> Option<ffmpeg::Str
         }),
         best => best,
     }
+}
+
+/// Whether `input` is a photo's file. A seek in one can go past its only picture: it is opened
+/// anew instead.
+pub(crate) fn is_one_picture(input: &format::context::Input) -> bool {
+    let name = input.format().name().to_string();
+    name == "image2" || name.ends_with("_pipe")
 }
 
 pub(crate) fn init() {

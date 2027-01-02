@@ -42,7 +42,7 @@ pub use grade::{
 };
 pub use model::{
     Asset, CANVAS_SIDES, Clip, ClipId, Dips, Extras, FrameRange, Item, MOST_VOLUME, Media, PITCHES, Rate, SPEEDS, Timeline, Track,
-    TrackKind, VolumeProperty, FOLDER_SEPARATOR, Vocals, is_in_folder, parent_folder,
+    PHOTO_EXTENSIONS, PHOTO_SECONDS, TrackKind, VolumeProperty, FOLDER_SEPARATOR, Vocals, is_in_folder, parent_folder,
 };
 pub use otio::FORMAT;
 pub use steady::{BENDS, BENT, Bend, Move, Parts, Read, Shake, Smoothing, Steady};

@@ -89,7 +89,7 @@ pub(super) fn off_thread<T: Send + 'static>(
 }
 
 fn has_sound(clip: &Clip) -> bool {
-    clip.media.title.is_none()
+    clip.media.title.is_none() && !clip.media.is_photo()
 }
 
 fn told(measured: &Measured) -> String {
@@ -108,7 +108,7 @@ impl App {
 
     /// Finds out how loud the clip shown in the Audio tab is, when that is not known.
     pub(super) fn listen_to_clip(&mut self) -> Task<Message> {
-        let quiet = self.sound_tab.busy.is_none() && self.sound_tab.drag.is_none() && self.volume_drag.is_none();
+        let quiet = self.sound_tab.busy.is_none() && self.sound_tab.drag.is_none() && self.volume_drag.is_none() && self.track_volume_drag.is_none();
         if self.details_tab != DetailsTab::Audio || !quiet || self.playback.is_some() {
             return Task::none();
         }

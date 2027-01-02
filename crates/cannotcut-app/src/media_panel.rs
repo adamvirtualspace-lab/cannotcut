@@ -432,7 +432,7 @@ fn files_in(folder: &Path, into: &str, depth: usize, found: &mut Vec<(PathBuf, S
         };
         let path = entry.path();
         let ending = path.extension().unwrap_or_default().to_string_lossy().to_lowercase();
-        let known = [VIDEO_EXTENSIONS, SOUND_EXTENSIONS, &[PROJECT_EXTENSION]];
+        let known = [VIDEO_EXTENSIONS, PHOTO_EXTENSIONS, SOUND_EXTENSIONS, &[PROJECT_EXTENSION]];
         if kind.is_dir() {
             folders.push(path);
         } else if known.concat().contains(&ending.as_str()) && found.len() < MOST_FILES {
@@ -1149,7 +1149,7 @@ fn kind(asset: &Asset) -> (&'static str, Icon) {
     } else if asset.sound {
         ("Sound", Icon::Mute)
     } else {
-        ("Video", Icon::MediaFile)
+        (if asset.media.is_photo() { "Photo" } else { "Video" }, Icon::MediaFile)
     }
 }
 

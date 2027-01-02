@@ -483,8 +483,14 @@ impl Timeline {
     }
 
     /// The first clip with a media file, the main track's first, then in track order, looking
-    /// into nested projects: the one a film takes its shape from.
+    /// into nested projects: the one a film takes its shape from. A photo only counts where
+    /// there is nothing else.
     pub fn first_shot(&self) -> Option<Shot<'_>> {
+        self.first_shot_of(false).or_else(|| self.first_shot_of(true))
+    }
+
+    /// As [`first_shot`](Self::first_shot), photos counting or not.
+    pub(crate) fn first_shot_of(&self, photos: bool) -> Option<Shot<'_>> {
         let main = self.main_track().and_then(|main| self.track(main));
         main.into_iter()
             .chain(self.tracks())
@@ -494,6 +500,7 @@ impl Timeline {
             .find_map(|(_, clip)| match &clip.media.project {
                 // Words take the shape of the frame; they do not give it one.
                 None if clip.media.is_project() || clip.media.title.is_some() => None,
+                None if clip.media.is_photo() && !photos => None,
                 None => Some(Shot {
                     key: vec![clip.id],
                     clip,
@@ -504,7 +511,7 @@ impl Timeline {
                     pose: None,
                 }),
                 Some(nested) => {
-                    let mut shot = nested.timeline.first_shot()?;
+                    let mut shot = nested.timeline.first_shot_of(photos)?;
                     shot.key.insert(0, clip.id);
                     shot.folder = shot.folder.or(nested.folder.as_deref());
                     Some(shot)
@@ -551,9 +558,9 @@ impl Timeline {
         let sounding = self
             .tracks()
             .filter(|track| track.enabled && !track.muted);
-        for (start, clip, crossed) in sounding
-            .flat_map(with_crossfades)
-            .filter(|(_, clip, _)| clip.enabled)
+        for (volume, (start, clip, crossed)) in sounding
+            .flat_map(|track| with_crossfades(track).map(|placed| (track.volume, placed)))
+            .filter(|(_, (_, clip, _))| clip.enabled)
         {
             // Into a crossfade it carries on past its end, fading.
             let end = start + clip.duration;
@@ -580,8 +587,8 @@ impl Timeline {
             let from = to_sample(clip.source_start);
             let speed = clip.speed;
             match &clip.media.project {
-                // A project that would not load, and words, are not heard.
-                None if clip.media.is_project() || clip.media.title.is_some() => {}
+                // A project that would not load, words and photos are not heard.
+                None if clip.media.is_project() || clip.media.title.is_some() || clip.media.is_photo() => {}
                 None => sounds.push(Sound {
                     key: vec![clip.id],
                     name: clip.name.clone(),
@@ -590,7 +597,7 @@ impl Timeline {
                     begins,
                     ends,
                     media_sample: from,
-                    gain: if clip.volume_keys.is_empty() { clip.volume } else { 1.0 },
+                    gain: volume * if clip.volume_keys.is_empty() { clip.volume } else { 1.0 },
                     swells: own_swells().collect(),
                     speed,
                     pitch: clip.pitch,
@@ -625,7 +632,7 @@ impl Timeline {
                             begins: outer(first),
                             ends: outer(last),
                             media_sample: inner.media_sample + skipped,
-                            gain: inner.gain * own,
+                            gain: inner.gain * own * volume,
                             swells,
                             speed: inner.speed * speed,
                             pitch: inner.pitch + clip.pitch,

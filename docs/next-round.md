@@ -1,17 +1,22 @@
 # Next round for cannotcut
 
-Collected 2 January 2027, while editing Devlog 12. **1 and 2 are built** (2 January); the rest waits for "execute".
+Collected 2 January 2027, while editing Devlog 12. **1, 2 and 6 are built** (2 January); the rest waits for "execute".
 
 | # | What | From | Size |
 |---|---|---|---|
-| 1 | Emoji in colour | Adam | medium |
-| 2 | Transition out | Adam | medium |
+| ~~1~~ | Emoji in colour (built) | Adam | medium |
+| ~~2~~ | Transition out (built) | Adam | medium |
 | 3 | Voice cleanup: softer P and S | Adam | medium |
 | 4 | Clips that stay with their picture | Claude | large |
 | 5 | Subtitles with the spoken word highlighted | Claude | medium |
-| 6 | Photos that come in at a useful length | Claude | small |
+| ~~6~~ | Photos that come in at a useful length (built) | Claude | small |
 
-Suggested order: ~~2~~, ~~1~~, 6, 3, 5, 4.
+Suggested order: ~~2~~, ~~1~~, ~~6~~, 3, 5, 4.
+
+## Also built: a volume for each track
+
+Hold a track's mute button for a slider from 0 to 200% (a typed number can go to 4000%). It goes on top of
+each clip's own volume, in playback and in the film. `Track::volume`, `Edit::SetTrackVolume`, `hold_menu`.
 
 ## 1. Emoji in colour (built)
 
@@ -86,8 +91,17 @@ clips laid exactly on top. Changing a word means changing both.
 - One clip per line. The Subtitles tab edits it as now.
 - Word times come from a captions file that has them, or are spread evenly over the line.
 
-## 6. Photos that come in at a useful length
+## 6. Photos that come in at a useful length (built)
 
 **Now:** a PNG can be added, but it is 2 frames long. For the cafe photos I turned each one into a video first.
 
 **Wanted:** photos come in at 5 seconds and can be made as long as you like.
+
+**Built:** a photo is media without an end (`Media::is_photo`, by the file's ending: PNG, JPEG, WebP, BMP,
+TIFF).
+- It can be made longer at either end. Photos in older projects can too, but keep the length they had.
+- The frame rate and the film's shape come from the first video, not from a photo before it.
+- Seeking in a one-picture file can go past the picture: exports drew black, and the viewer showed no large
+  JPEG. Such a file is opened anew instead (`is_one_picture`).
+- JPEGs a phone kept sideways are turned upright (`cannotcut-media/src/turned.rs`).
+- HEIC (iPhone) and AVIF are not offered: not tried.

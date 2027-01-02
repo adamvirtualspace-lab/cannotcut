@@ -53,7 +53,7 @@ use cannotcut_timeline::{
     Affine, Asset, ClipId, Edge, Edit, EditError, History, Media as TimelineMedia, Nested, NewClip, Placement,
     Framing, Keyframes, Projects, Property, Rate, Reveal, SPEEDS, Shot, Timeline, Plate, Title, TitleFont, TrackKind,
     Recipe, Slot, Style, StyleProperty, TEXT_PROPERTIES, TextAnimation, TextProperty, Transform,
-    CANVAS_SIDES, MOST_VOLUME, Transition, Vocals, VolumeProperty,
+    CANVAS_SIDES, MOST_VOLUME, PHOTO_EXTENSIONS, Transition, Vocals, VolumeProperty,
 };
 use iced::futures::channel::mpsc;
 use iced::keyboard::{self, key};
@@ -68,7 +68,7 @@ use iced::{
 use iced::widget::button::{self};
 use iced_runtime::image::{Allocation, allocate};
 use color_wheel::Ink;
-use context_menu::context_menu;
+use context_menu::{context_menu, hold_menu};
 use frame_view::FrameView;
 use about::{ABOUT_SCROLL, AboutPage};
 use dock::Part;
@@ -231,6 +231,9 @@ const PLAY_MARGIN: f32 = 4.0;
 const WAVEFORM_RATE: u32 = 100;
 /// How far the volume's slider goes; a typed number, or matching loudness, can go further.
 const MAX_VOLUME: f32 = 4.0;
+/// How far a whole track's slider goes, so that as it is sits in the middle.
+const MAX_TRACK_VOLUME: f32 = 2.0;
+const TRACK_VOLUME_WIDTH: f32 = 170.0;
 /// How long a file that would not open is left before it is tried again.
 const OPEN_AGAIN: Duration = Duration::from_secs(4);
 /// Wide enough for "200%", so the slider beside it stays put.
@@ -524,6 +527,9 @@ enum Message {
     AddTrack(bool),
     /// Silence a track, or let it be heard again.
     ToggleMute(usize),
+    /// A track's volume slider is being dragged, and then let go of.
+    TrackVolumeChanged(usize, f32),
+    TrackVolumeReleased,
     /// Take a track's pictures out of the film, or show them again.
     ToggleHidden(usize),
     /// A track goes, with everything on it.
@@ -1262,6 +1268,8 @@ struct App {
     band_shown: usize,
     /// The volume the slider stands at while it is dragged.
     volume_drag: Option<f32>,
+    /// A track's volume while its slider is dragged.
+    track_volume_drag: Option<(usize, f32)>,
     /// The length being dragged for the selected clip's transition, in frames.
     transition_drag: Option<(Edge, i64)>,
     /// Which end of a clip the transitions in the list are for.
@@ -1631,6 +1639,7 @@ impl App {
             waveform_queue: VecDeque::new(),
             reading_waveform: false,
             volume_drag: None,
+            track_volume_drag: None,
             grade_drag: None,
             grade_open: vec![cannotcut_timeline::Section::Basic],
             curve_channel: 0,
@@ -2880,7 +2889,8 @@ impl App {
         let mut shown = Waveforms::new();
         let folder = self.project_folder.as_deref();
         for track in self.history.timeline().tracks() {
-            for (_, clip) in track.clips() {
+            // Photos have no sound.
+            for (_, clip) in track.clips().filter(|(_, clip)| !clip.media.is_photo()) {
                 let (Some(target), Some(path)) = (&clip.media.target, clip.media.file(folder))
                 else {
                     continue;
@@ -3757,6 +3767,20 @@ impl App {
                 let muted = self.history.timeline().track(track).map(|track| !track.muted);
                 if let Some(muted) = muted {
                     return self.sound_edit(&Edit::SetMuted { track, muted });
+                }
+            }
+            Message::TrackVolumeChanged(track, volume) => {
+                // Shown on the track while dragging; heard once let go.
+                let mut timeline = self.history.timeline().clone();
+                if timeline.apply(&Edit::SetTrackVolume { track, volume }).is_ok() {
+                    self.track_volume_drag = Some((track, volume));
+                    self.preview = Some(Preview { timeline, look_at: None });
+                }
+            }
+            Message::TrackVolumeReleased => {
+                self.preview = None;
+                if let Some((track, volume)) = self.track_volume_drag.take() {
+                    return self.sound_edit(&Edit::SetTrackVolume { track, volume });
                 }
             }
             Message::RemoveTrack(index) => return self.edit(&Edit::RemoveTrack { index }),
@@ -5407,6 +5431,11 @@ impl App {
             NumberKey::Volume => {
                 then(self, Message::VolumeChanged(value.clamp(0.0, MOST_VOLUME)), Message::VolumeReleased)
             }
+            NumberKey::TrackVolume(track) => then(
+                self,
+                Message::TrackVolumeChanged(track, value.clamp(0.0, MOST_VOLUME)),
+                Message::TrackVolumeReleased,
+            ),
             NumberKey::Pitch => then(self, SoundAction::Pitch(value).into(), SoundAction::Released.into()),
             NumberKey::FadeIn => then(self, SoundAction::Fade(Edge::Start, value).into(), SoundAction::Released.into()),
             NumberKey::FadeOut => then(self, SoundAction::Fade(Edge::End, value).into(), SoundAction::Released.into()),
@@ -7252,11 +7281,16 @@ impl App {
                 .style(magnet_style);
             let (which, about, style): (_, _, fn(&Theme, button::Status) -> button::Style) =
                 if track.muted {
-                    (Icon::Muted, "Muted: tap to hear the track", theme::danger)
+                    (Icon::Muted, "Muted: tap to hear the track, hold for its volume", theme::danger)
                 } else {
-                    (Icon::Mute, "Mute the track", theme::quiet)
+                    (Icon::Mute, "Mute the track. Hold for its volume", theme::quiet)
                 };
-            let ink = if track.muted { theme::ON_DANGER } else { theme::TEXT };
+            let changed = track.volume != 1.0;
+            let ink = match (track.muted, changed) {
+                (true, _) => theme::ON_DANGER,
+                (false, true) => theme::accent(),
+                (false, false) => theme::TEXT,
+            };
             let toggle = icon_button(which, ink)
                 .on_press(Message::ToggleMute(index))
                 .style(style);
@@ -7283,7 +7317,7 @@ impl App {
                 "The only track cannot be deleted"
             };
             let buttons = container(
-                row![hint(magnet, magnet_about), hint(toggle, about), eye, hint(remove, remove_about)]
+                row![hint(magnet, magnet_about), hold_menu(hint(toggle, about), track_volume(index, track.volume, self.number_draft.as_ref())), eye, hint(remove, remove_about)]
                     .spacing(HEADER_SPACING)
                     .align_y(Center),
             )
@@ -7650,6 +7684,25 @@ fn more_menu<'a>(entries: Vec<(String, Option<Message>)>) -> Element<'a, Message
         .into()
 }
 
+/// How loud a whole track is, shown once its mute button was held: a slider, its value, and
+/// the way back to as it was.
+fn track_volume<'a>(
+    track: usize,
+    volume: f32,
+    draft: Option<&(number_box::NumberKey, String)>,
+) -> Element<'a, Message> {
+    let to = move |volume| Message::TrackVolumeChanged(track, volume);
+    let slider = iced::widget::slider(0.0..=MAX_TRACK_VOLUME, volume.min(MAX_TRACK_VOLUME), to)
+        .default(1.0_f32)
+        .step(0.01_f32)
+        .width(TRACK_VOLUME_WIDTH)
+        .on_release(Message::TrackVolumeReleased);
+    let shown = format!("{:.0}%", volume * 100.0);
+    let number = number_box::number_box(number_box::NumberKey::TrackVolume(track), shown, draft, 52.0);
+    let row = row![icons::icon(Icon::Mute, 16.0, theme::TEXT_DIM), slider, number].spacing(8).align_y(Center);
+    container(row).padding([8, 10]).style(theme::card).into()
+}
+
 /// Stands in for a control that is not on show; rows leave no gap for it.
 fn nothing<'a>() -> Element<'a, Message> {
     Element::from(None::<Element<'a, Message>>)
@@ -7745,8 +7798,8 @@ async fn pick_replacement(
     if sound {
         dialog = dialog.add_filter("Sound", SOUND_EXTENSIONS);
     } else {
-        let every = [VIDEO_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
-        dialog = dialog.add_filter("Video or project", &every);
+        let every = [VIDEO_EXTENSIONS, PHOTO_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
+        dialog = dialog.add_filter("Video, photo or project", &every);
     }
     dialog = dialog.add_filter("All files", &["*"]);
     if let Some(folder) = old.as_deref().and_then(Path::parent).filter(|folder| folder.is_dir()) {
@@ -7756,11 +7809,12 @@ async fn pick_replacement(
 }
 
 async fn pick_clips(dialog: rfd::AsyncFileDialog) -> Vec<PathBuf> {
-    let every = [VIDEO_EXTENSIONS, SOUND_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
+    let every = [VIDEO_EXTENSIONS, PHOTO_EXTENSIONS, SOUND_EXTENSIONS, &[PROJECT_EXTENSION]].concat();
     dialog
-        .set_title("Import video, sound or projects")
-        .add_filter("Video, sound or project", &every)
+        .set_title("Import videos, photos, sound or projects")
+        .add_filter("Video, photo, sound or project", &every)
         .add_filter("Video", VIDEO_EXTENSIONS)
+        .add_filter("Photo", PHOTO_EXTENSIONS)
         .add_filter("Sound", SOUND_EXTENSIONS)
         .add_filter("Project", &[PROJECT_EXTENSION])
         .add_filter("All files", &["*"])

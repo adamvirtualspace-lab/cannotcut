@@ -230,7 +230,7 @@ fn placement(args: &Args, track: &Track) -> Result<Placement, String> {
 fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     let path = resolve(host, args.need_text("path")?)?;
     if path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("otio")) {
-        return Err("a project goes in as a compound clip from the editor's own media panel; add_media takes video and sound files".to_string());
+        return Err("a project goes in as a compound clip from the editor's own media panel; add_media takes videos, photos and sound files".to_string());
     }
     let timeline = host.timeline();
     let asset = import(&path, timeline.rate())?;
@@ -243,7 +243,9 @@ fn add_media(host: &mut dyn Host, args: &Args) -> Result<Value, String> {
     if asset.sound && found.is_some_and(|found| found.kind != TrackKind::Audio) {
         return Err("that is a video track: a file with sound alone goes on an audio track".to_string());
     }
+    // The first video after photos can change the rate frames are counted at.
     let at = args.int("at")?.unwrap_or_else(|| found.map_or(0, Track::duration));
+    let at = if timeline.duration() > 0 { timeline.rate().rescale_nearest(at, timeline.rate_with(&asset)) } else { at };
     let mode = found.map_or(Ok(Placement::Overwrite), |found| placement(args, found))?;
     let start = args.number("from")?;
     if start.is_some_and(|start| start < 0.0) {
@@ -484,6 +486,12 @@ fn set_track(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     if let Some(muted) = args.flag("muted")? {
         edits.push(Edit::SetMuted { track, muted });
     }
+    if let Some(volume) = args.number("volume")? {
+        if !(0.0..=f64::from(MOST_VOLUME)).contains(&volume) {
+            return Err(format!("volume must be from 0 (silent) to {MOST_VOLUME} ({MOST_VOLUME} times as loud)"));
+        }
+        edits.push(Edit::SetTrackVolume { track, volume: volume as f32 });
+    }
     if let Some(hidden) = args.flag("hidden")? {
         edits.push(Edit::SetHidden { track, hidden });
     }
@@ -493,7 +501,7 @@ fn set_track(timeline: &Timeline, args: &Args) -> Result<Edit, String> {
     if let Some(on) = args.flag("subtitles")? {
         edits.push(Edit::SetSubtitles { track, on: Some(on) });
     }
-    one_or_many("Track", edits, "give \"muted\", \"hidden\", \"magnetic\" or \"subtitles\"")
+    one_or_many("Track", edits, "give \"muted\", \"volume\", \"hidden\", \"magnetic\" or \"subtitles\"")
 }
 
 fn one_or_many(label: &'static str, mut edits: Vec<Edit>, none: &str) -> Result<Edit, String> {
